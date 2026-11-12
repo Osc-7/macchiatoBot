@@ -1,98 +1,61 @@
 # Example config: copy to config.yaml beside this file and customize.
 # Put secrets in repo-root .env; use ${ENV_VAR} in values where noted.
-# LLM: set llm.active to a provider key; add entries under llm.providers and/or files in llm.providers.d.
+# LLM providers live in llm/providers.d/*.yaml. Set llm.active to one of those keys.
 # CLI /model lists providers; switch using the same label or key shown in the list.
 # Optional provider_include merges YAML after providers_dir; duplicate keys use the later file.
+# Daemon polls config.yaml / providers_dir / provider_include mtimes and hot-reloads llm.providers.
+# /model add persists to providers_dir/_runtime.yaml. catalog_watch_seconds: 0 disables the watcher.
 
 llm:
-  active: "default"            # default chat provider key
-  vision_provider: null        # recognize_image; null picks first provider with vision: true
-  summary_model: null          # light summarization; null uses active provider model
+  active: deepseek_flash          # provider key from llm/providers.d
+  vision_provider: gemini_37_flash  # recognize_image; null picks first provider with vision: true
+  summary_model: null               # light summarization; null uses active provider model
   temperature: 0.7
-  max_tokens: 4096
+  max_tokens: 65536
   request_timeout_seconds: 300
   stream: true
   providers_dir: llm/providers.d
-  # provider_include: []
-  # Daemon polls config.yaml / providers_dir / provider_include mtimes and hot-reloads llm.providers.
-  # /model add persists to providers_dir/_runtime.yaml. 0 disables the watcher; /model reload still works.
   catalog_watch_seconds: 30
-
-  # Keep at least one inline provider if providers_dir is empty; directory entries override same keys here.
-  providers:
-    default:
-      base_url: "https://api.openai.com/v1"
-      api_key: "${OPENAI_API_KEY}"
-      model: "gpt-4o-mini"
-      # Optional pricing per 1M tokens; cost_yuan uses cny_per_currency_unit.
-      pricing:
-        currency: "USD"
-        cny_per_currency_unit: 7.25
-        input_per_million: 0.15
-        output_per_million: 0.60
-      vendor_params: {}
-      capabilities:
-        vision: true
-        function_calling: true
-        parallel_tool_calls: true
 
 # Multimodal: use attach_media so images attach on the next LLM turn.
 multimodal:
-  enabled: false
-  model: null   # e.g. qwen-vl-max-latest; null uses active provider model id
+  enabled: true
+  model: qwen-vl-max-latest   # null uses the active provider model id
   max_image_size_mb: 8
   request_timeout_seconds: 120
 
-canvas:
-  enabled: false
-  api_key: null  # or CANVAS_API_KEY in .env
-  base_url: "https://oc.sjtu.edu.cn/api/v1"
-  default_days_ahead: 60
-  include_submitted: false
-
-# SJTU jAccount: log in, export session cookies JSON, set path below.
-sjtu_jw:
-  cookies_path: "./data/sjtu_jw_cookies.json"
-
-# Shuiyuan Discourse: set user_api_key or SHUIYUAN_USER_API_KEY in .env.
-# Key helper: uv run python -m frontend.shuiyuan_integration.user_api_key
-# Connector for notifications: uv run python -m frontend.shuiyuan_integration.connector
-shuiyuan:
-  owner_username: null  # bot only responds when @this user and invocation_trigger matches
-  invocation_trigger: ""
-  # Empty allowed_topic_ids: notify mode. Non-empty: poll listed topics only, higher rate-limit risk.
-  allowed_topic_ids: []
-  enabled: false
-  user_api_key: null
-  site_url: "https://shuiyuan.sjtu.edu.cn"
-  # Connector notify cursor: db_base_dir/connector_notify_stream.json
-  db_base_dir: "./data/shuiyuan"  # per-user DB under users/<username>/
-  memory:
-    chat_limit_per_user: 100
-    thread_posts_count: 50
-    tool_max_posts: 50  # max posts returned by Shuiyuan search tools
-  rate_limit:
-    replies_per_minute: 5
-  # Connector ↔ daemon 流式 IPC 单次读超时。长工具/权限等待期间若无 JSON 行会断开。
-  automation_ipc_timeout_seconds: 1800
-
 # Declarative jobs; automation_daemon maps them to JobDefinition entries.
+# memory_owner selects whose memory the job runs under: "cli:root" or "feishu:ou_xxx".
+# core_mode: full keeps the normal persona; background is the short cron prompt.
 automation:
   jobs:
-    - name: "daily_memory_sync"
-      description: "Scheduled task: review reflection and memory files, persist important long-term facts to memory, reply with actions and outcome only."
+    - name: daily_memory_sync
+      description: >
+        这是自动化定时任务。请查看反思文件和记忆文件，将尚未同步过的核心、长期的理解存到记忆中，然后仅输出“操作 + 结果”。
       daily_time: "15:00"
-      memory_owner: "cli:root"
+      memory_owner: cli:root
+      core_mode: full
+      enabled: true
+    - name: morning_update
+      description: >
+        这是自动化定时任务。先查看今日日程和任务，用列表提示用户。推荐活动只允许来自：①任务系统里未完成的正式待办；
+        ②最近 7 天内用户明确提过、且仍有效的事项。硬规则：a) 超过 7 天未获用户回应的软性事项视为过期，不再推荐，
+        也不要从历史摘要里复活；b) 每条推荐必须能指出具体 artifact 路径、实验目录或原始消息出处，指不出就不写；
+        c) 禁止把不同实验、模型名或数字拼成新名词，禁止发明不存在的集合；d) 没有合格推荐就只报日程/任务和一句简短状态，
+        不硬凑建议；e) 正式待办超过 14 天无进展且无明确 deadline，在结尾问用户是否关闭或延期，不要每天复读。
+      daily_time: "07:00"
+      memory_owner: cli:root
+      core_mode: full
       enabled: true
 
 time:
-  timezone: "Asia/Shanghai"
-  sleep_start: "23:00"
-  sleep_end: "08:00"
+  timezone: Asia/Shanghai
+  sleep_start: "02:00"   # 按自己的作息改
+  sleep_end: "11:00"
 
-# Required for plan_tasks.
+# Required for plan_tasks. Weekday hours below are a real uneven schedule; edit them.
 planning:
-  timezone: "Asia/Shanghai"
+  timezone: Asia/Shanghai
   lookahead_days: 7
   min_block_minutes: 30
   break_minutes_after_task: 15   # minutes between tasks
@@ -100,16 +63,16 @@ planning:
   # weekday: 1 = Monday through 7 = Sunday
   working_hours:
     - weekday: 1
-      start: "09:00"
+      start: "09:30"
       end: "22:00"
     - weekday: 2
-      start: "09:00"
+      start: "11:00"
       end: "22:00"
     - weekday: 3
-      start: "09:00"
+      start: "08:00"
       end: "22:00"
     - weekday: 4
-      start: "09:00"
+      start: "09:30"
       end: "22:00"
     - weekday: 5
       start: "09:00"
@@ -127,43 +90,69 @@ planning:
     overdue_bonus: 0.2
 
 storage:
-  type: "json"
-  data_dir: "./data"
-  events_file: "events.json"
-  tasks_file: "tasks.json"
+  type: json
+  data_dir: ./data
+  events_file: events.json
+  tasks_file: tasks.json
 
-# Read is on by default; enable write/modify explicitly for safety.
 file_tools:
   enabled: true
   allow_read: true
-  allow_write: false
-  allow_modify: false
-  base_dir: "."       # relative paths resolve here; absolute paths bypass the jail root
+  allow_write: true
+  allow_modify: true
+  base_dir: .       # relative paths resolve here; absolute paths bypass the jail root
 
 command_tools:
   enabled: true
   allow_run: true
+  default_timeout_seconds: 30
+  max_timeout_seconds: 300
+  default_output_limit: 12000
+  max_output_limit: 200000
+  allow_run_for_subagent: true
+  subagent_command_whitelist:
+    - ls
+    - pwd
+    - cat
+    - head
+    - tail
+    - grep
+    - find
+    - echo
+    - which
+    - file
+    - stat
+    - wc
+    - date
+    - whoami
+    - id
+    - env
+    - printenv
+  shell_path: /bin/bash
+  init_commands:
+    - export AGENT_BROWSER_IDLE_TIMEOUT_MS=1200000
+  snapshot_enabled: false
+  snapshot_dir: ./data/bash_snapshots
+  workspace_base_dir: ./data/workspace
+  workspace_isolation_enabled: true   # false: shared cwd, weaker cd guard
+  workspace_admin_memory_owners:
+    - cli:root
+    # - feishu:ou_xxx
+  base_dir: .
   # Optional Linux per-tenant OS user for bash; needs root and util-linux runuser.
   # bash_os_user_enabled: false
   # bash_runuser_path: "/sbin/runuser"
   # bash_os_tenant_user_prefix: "m_"
   # bash_os_user_home_base_dir: "/home"
   # bash_os_auto_provision_users: true
-  # workspace_admin_memory_owners grants sudo/admin capability to the same logic Linux user
-  # (for example cli:root -> m_cli_root), not to a shared admin account.
-  allow_run_for_subagent: false
+  # bash_os_admin_system_users is legacy and is not how bash users are chosen anymore.
   # 后台 bash job 主动通知配置
   # bash_job_notify_poll_seconds: 3
   # bash_job_status_min_interval_seconds: 5
   # bash_job_notify_inject_enabled: true
   # agent_wake_inject_enabled: true
-  # subagent_command_whitelist: ["ls", "pwd", "cat", "head", "tail", "grep", "find", "echo", "which", "file", "stat", "wc", "date", "whoami", "id", "env", "printenv"]
-  workspace_base_dir: "./data/workspace"
-  workspace_isolation_enabled: true   # false: shared cwd, weaker cd guard
-  # workspace_admin_memory_owners: ["cli:root"]
   # bash_extra_write_roots: []
   # acl_base_dir: "./data/acl"
-  # base_dir: "."
   # bash_real_home_path_suffixes: [".local/share/pnpm"]
 
 permissions:
@@ -178,155 +167,145 @@ agent:
   # 会话空闲多久后被内核淘汰（秒）。14400 = 4 小时；太短会让长任务丢上下文。
   session_expired_seconds: 14400
   subagent_max_seconds: 900
-  subagent_max_tokens: 500000
-  # subagent_max_context_tokens: null
+  subagent_max_tokens: null          # null = no cumulative token cap
+  subagent_max_context_tokens: null
   subagent_max_iterations: 200
   enable_debug: true
   working_set_size: 30
 
 tools:
   core_tools:
-    - "search_tools"
-    - "call_tool"
-    - "bash"
-    - "request_permission"
-    - "ask_user"
+    - search_tools
+    - call_tool
+    - bash
+    - request_permission
   pinned_tools:
-    - "load_skill"
-    - "web_search"
-    - "read_file"
-    - "write_file"
-    - "modify_file"
-    - "extract_web_content"
-    - "attach_media"
-    - "memory_search"
-    - "memory_store"
-    - "memory_update"
-    - "list_scheduled_jobs"
-    - "delete_scheduled_job"
+    - load_skill
+    - web_search
+    - read_file
+    - write_file
+    - modify_file
+    - extract_web_content
+    - attach_media
+    - attach_image_to_reply
+    - attach_file_to_reply
+    - memory_search
+    - memory_store
+    - memory_update
+    - list_scheduled_jobs
+    - delete_scheduled_job
+    - schedule_wake
+    - list_scheduled_wakes
+    - cancel_scheduled_wake
+    - create_subagent
+    - create_parallel_subagents
+    - list_agents
+    - send_message_to_agent
+    - reply_to_message
+    - get_subagent_status
+    - reap_subagent
+    - cancel_subagent
+    - wait_subagent
+    - wait_for_agent_message
+    - goal_create
+    - goal_update
+    - goal_complete
+    - goal_cancel
+    - goal_list
   templates:
     default:
-      exposure: "pinned"
+      exposure: pinned
       extra: []
-    shuiyuan:
-      exposure: "empty"
-      extra:
-        - "shuiyuan_search"
-        - "shuiyuan_get_topic"
-        - "shuiyuan_browse_topic"
-        - "shuiyuan_get_latest"
-        - "shuiyuan_get_top"
-        - "shuiyuan_get_categories"
-        - "shuiyuan_get_category_topics"
-        - "shuiyuan_post_retort"
-        - "attach_image_to_reply"
     cron:
-      exposure: "empty"
+      exposure: empty
       extra:
-        - "parse_time"
-        - "add_event"
-        - "add_task"
-        - "get_events"
-        - "get_tasks"
-        - "update_event"
-        - "update_task"
-        - "delete_schedule_data"
-        - "get_free_slots"
-        - "plan_tasks"
-        - "sync_sources"
-        - "get_sync_status"
-        - "get_digest"
-        - "list_notifications"
-        - "ack_notification"
-        - "configure_automation_policy"
-        - "get_automation_activity"
-        - "create_scheduled_job"
-        - "list_scheduled_jobs"
-        - "delete_scheduled_job"
-        - "notify_owner"
-
-# External MCP servers register tools into the agent. Built-in schedule tools use the in-process registry unless inject_builtin_schedule_mcp is true.
-mcp:
-  enabled: true
-  inject_builtin_schedule_mcp: false
-  call_timeout_seconds: 30
-  servers:
-    # Tavily: set TAVILY_API_KEY in .env, then enable this server.
-    - name: "tavily"
-      location: local          # local | remote
-      attach_on: boot          # boot | manual | remote_use
-      enabled: false
-      transport: "stdio"
-      command: "npx"
-      args: ["-y", "tavily-mcp@latest"]
-      env:
-        NODE_NO_WARNINGS: "1"
-        NODE_ENV: "production"
-      cwd: "."
-      tool_name_prefix: "tavily"
-      init_timeout_seconds: 20
-      call_timeout_seconds: 45
-    # Remote: declare name only; worker starts the process from
-    # {workspace}/.macchiato/mcp.yaml with the same name after /remote-use.
-    # - name: "local_chrome"
-    #   location: remote
-    #   attach_on: remote_use
-    #   enabled: true
-    #   tool_name_prefix: "chrome"
-    - name: "kimi-cu"
-      location: remote
-      attach_on: remote_use
-      enabled: true
-      tool_name_prefix: "kimi-cu"
+        - parse_time
+        - add_event
+        - add_task
+        - get_events
+        - get_tasks
+        - update_event
+        - update_task
+        - delete_schedule_data
+        - get_free_slots
+        - plan_tasks
+        - sync_sources
+        - get_sync_status
+        - get_digest
+        - list_notifications
+        - ack_notification
+        - configure_automation_policy
+        - get_automation_activity
+        - create_scheduled_job
+        - list_scheduled_jobs
+        - delete_scheduled_job
+        - notify_owner
 
 skills:
   enabled: []  # empty lists all skills under cli_dir; non-empty filters the index
-  cli_dir: "~/.agents/skills"
+  cli_dir: ~/.agents/skills
+
+error_reporting:
+  enabled: true
+  notify_chat_id: null          # 为空时回退到 feishu.automation_activity_chat_id
+  dedupe_seconds: 300
+  public_fallback_enabled: true
+  fallback_reply_enabled: true
 
 feishu:
   enabled: false
-  app_id: ""
-  app_secret: ""
+  app_id: "${FEISHU_APP_ID}"
+  app_secret: "${FEISHU_APP_SECRET}"
   verification_token: ""
   encrypt_key: ""         # required when payload encryption is on; card buttons need matching setup
   base_url: "https://open.feishu.cn"  # Lark international: https://open.larksuite.com
-  domain: "feishu"        # feishu or lark
+  domain: feishu          # feishu or lark
   automation_ipc_timeout_seconds: 1800
-  automation_activity_enabled: false
-  automation_activity_chat_id: ""  # or FEISHU_AUTOMATION_CHAT_ID
+  automation_activity_enabled: true
+  automation_activity_chat_id: ""  # or FEISHU_AUTOMATION_CHAT_ID, e.g. oc_xxx
   tool_trace_cards_enabled: true
   reply_format: markdown_card
   assistant_reply_stream: true
   assistant_cardkit_stream: true
   # 远程登录审批白名单（优先级低于环境变量
   # MACCHIATO_REMOTE_LOGIN_APPROVER_OPEN_IDS / MACCHIATO_REMOTE_LOGIN_APPROVER_USER_IDS）
-  remote_login_approver_open_ids: []
+  remote_login_approver_open_ids: []   # ou_xxx
   remote_login_approver_user_ids: []
+  dangerous_mode_allowed_usernames: []  # dashboard login names allowed to use /dangerously
+  dangerous_mode_allowed_open_ids: []   # ou_xxx
+  # dangerous_mode_allowed_user_ids: []
 
 memory:
   enabled: true
   # 工作记忆上限；8000 会在长会话里过早压缩，丢掉关键上下文
   max_working_tokens: 500000
   working_summary_threshold: 0.8
-  working_summary_hard_ratio: null
-  working_keep_recent: 4
-  context_window_ratio: 0.75
-  max_tool_result_tokens: 30000
-  tool_result_overflow_dir: ".tool_results"
-  memory_base_dir: "./data/memory"
-  recall_top_n: 5
+  working_summary_hard_ratio: 2.5
+  working_keep_recent: 3
+  context_window_ratio: 0.65
+  max_tool_result_tokens: 15000
+  tool_result_overflow_dir: .tool_results
+  memory_base_dir: ./data/memory
+  # MEMORY.md 注入上限（字符）；0/不设 = 全量注入
+  memory_md_inject_chars: 0
+  idle_timeout_minutes: 60
+  recall_top_n: 15
   recall_score_threshold: 0.3
   force_recall: false
-  qmd_enabled: false
-  qmd_command: "qmd"
+  recent_topic_max_chapters_per_base: 8
+  recent_topic_merge_batch: 4
+  cron_write_recent_topic: false
+  recent_topic_write_on_compress: true
+  qmd_enabled: true   # requires the qmd binary on PATH; set false if it is not installed
+  qmd_command: qmd
 
 logging:
-  session_log_dir: "./logs/sessions"
+  session_log_dir: ./logs/sessions
   enable_session_log: true
   enable_detailed_log: true
-  max_system_prompt_log_len: 2000  # max chars stored per system prompt when detailed log is on; raise to keep more
+  max_system_prompt_log_len: 500  # max chars stored per system prompt when detailed log is on
 
 ui:
-  show_draft: "summary"  # off | summary | full
+  show_draft: summary  # off | summary | full
   draft_max_chars: 500
   dim_draft: true

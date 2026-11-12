@@ -91,3 +91,8 @@ config/llm/providers.d/right_code.yaml
 config/llm/providers.d/sjtu.yaml
 # Plans & roadmaps (local working docs, not committed)
 plan/
+
+# Local configuration export and generated DSH vendor artifacts
+config/config.sanitized.yaml
+integrations/dsh-harness/lib/upstream/
+integrations/dsh-harness/lib/vendor.json

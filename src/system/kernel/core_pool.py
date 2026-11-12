@@ -60,7 +60,10 @@ def _infer_owner_from_session_id(session_id: str) -> tuple[str, str]:
         return "shuiyuan", rest or "unknown"
     if sid.startswith("cron:"):
         rest = sid[5:].strip()
-        return "cron", rest or "unknown"
+        # make_cron_task 使用 cron:<job>:<date>；日期前的第二个冒号不能进入
+        # user_id，否则 Linux tenant 的 memory_owner_key 校验会拒绝整个 Core。
+        safe = rest.replace(":", "_").strip()
+        return "cron", safe or "unknown"
     if ":" in sid:
         prefix, rest = sid.split(":", 1)
         return prefix.strip(), (rest.strip() or "root")

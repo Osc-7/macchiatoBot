@@ -60,7 +60,7 @@ class CallToolTool(BaseTool):
             ],
             usage_notes=[
                 "name 必须是已注册的工具名称。",
-                "arguments 需符合目标工具参数定义。",
+                "arguments 需符合目标工具参数定义，并且包含 purpose。",
             ],
             tags=["工具", "执行"],
         )
@@ -100,16 +100,29 @@ class CallToolTool(BaseTool):
                 return ToolResult(
                     success=False,
                     error="PERMISSION_DENIED",
-                    message=(
-                        f"权限拒绝：工具 '{name}' 不在该 Core 的权限范围内"
-                    ),
+                    message=(f"权限拒绝：工具 '{name}' 不在该 Core 的权限范围内"),
                 )
 
         # 透传 __execution_context__，否则内层工具（如 create_subagent）无法获取
         # 调用方的 session_id，导致 parent_session_id 为空。
         exec_ctx = kwargs.get("__execution_context__")
-        if exec_ctx is not None and "__execution_context__" not in arguments:
-            arguments = {**arguments, "__execution_context__": exec_ctx}
+        require_inner = isinstance(exec_ctx, dict) and bool(
+            exec_ctx.get("require_tool_purpose")
+        )
+        nested_ctx = arguments.get("__execution_context__")
+        if isinstance(nested_ctx, dict):
+            ctx = dict(nested_ctx)
+        elif isinstance(exec_ctx, dict):
+            ctx = dict(exec_ctx)
+        else:
+            ctx = None
+        if ctx is not None:
+            inner_purpose = arguments.get("purpose")
+            if isinstance(inner_purpose, str) and inner_purpose.strip():
+                ctx["tool_purpose"] = inner_purpose.strip()
+            arguments = {**arguments, "__execution_context__": ctx}
+        if require_inner:
+            arguments = {**arguments, "__require_purpose__": True}
 
         arguments = apply_workspace_path_resolution_to_tool_args(
             name, arguments, get_config()

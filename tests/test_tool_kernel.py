@@ -342,7 +342,10 @@ class TestAgentKernelMode:
                     ToolCall(
                         id="c1",
                         name="search_tools",
-                        arguments={"query": "隐藏"},
+                        arguments={
+                            "query": "隐藏",
+                            "purpose": "查找隐藏能力对应的工具",
+                        },
                     )
                 ],
             ),
@@ -352,7 +355,14 @@ class TestAgentKernelMode:
                     ToolCall(
                         id="c2",
                         name="call_tool",
-                        arguments={"name": "hidden_tool", "arguments": {"input": "ok"}},
+                        arguments={
+                            "name": "hidden_tool",
+                            "arguments": {
+                                "input": "ok",
+                                "purpose": "执行隐藏能力以完成测试",
+                            },
+                            "purpose": "按搜索结果调用隐藏工具",
+                        },
                     )
                 ],
             ),

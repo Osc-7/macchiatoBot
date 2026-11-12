@@ -98,6 +98,8 @@ class ToolDefinition:
         Returns:
             OpenAI 工具定义字典
         """
+        from agent_core.tools.purpose import purpose_schema_property
+
         properties = {}
         required = []
 
@@ -105,6 +107,10 @@ class ToolDefinition:
             properties[param.name] = param.to_json_schema()
             if param.required:
                 required.append(param.name)
+
+        if "purpose" not in properties:
+            properties["purpose"] = purpose_schema_property()
+            required.append("purpose")
 
         return {
             "type": "function",

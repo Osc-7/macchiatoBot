@@ -30,7 +30,6 @@ from agent_core.tools import (
     VersionedToolRegistry,
 )
 
-
 # ============== 测试工具 ==============
 
 
@@ -207,7 +206,11 @@ class TestContextManagement:
 class TestMissingToolReasoningRetry:
     @pytest.mark.asyncio
     async def test_retry_tool_call_response_missing_reasoning(self, mock_config):
-        from agent_core.kernel_interface import ReturnAction, ToolCallAction, ToolResultEvent
+        from agent_core.kernel_interface import (
+            ReturnAction,
+            ToolCallAction,
+            ToolResultEvent,
+        )
 
         tool = MockTool(name="tool_a")
         agent = AgentCore(config=mock_config, tools=[tool], max_iterations=5)
@@ -268,7 +271,9 @@ class TestMissingToolReasoningRetry:
             assert action.message == "done"
 
     @pytest.mark.asyncio
-    async def test_abort_when_tool_call_reasoning_missing_after_retry(self, mock_config):
+    async def test_abort_when_tool_call_reasoning_missing_after_retry(
+        self, mock_config
+    ):
         from agent_core.kernel_interface import ReturnAction
 
         tool = MockTool(name="tool_a")
@@ -383,18 +388,24 @@ class TestToolCallExecution:
     """测试工具调用执行"""
 
     @pytest.mark.asyncio
-    async def test_execute_tool_call_with_dict_args(self, agent):
+    async def test_execute_tool_call_with_dict_args(self, agent, mock_tools):
         """测试使用字典参数执行工具调用"""
         tool_call = ToolCall(
             id="call_123",
             name="tool_a",
-            arguments={"input": "test_value"},
+            arguments={
+                "input": "test_value",
+                "purpose": "核对这次测试调用是否按参数执行",
+            },
         )
 
         result = await agent._execute_tool_call(tool_call)
 
         assert result.success is True
         assert result.message == "Mock tool executed"
+        assert "purpose" not in mock_tools[0].execute_kwargs
+        assert "__require_purpose__" not in mock_tools[0].execute_kwargs
+        assert result.metadata["purpose"] == "核对这次测试调用是否按参数执行"
 
     @pytest.mark.asyncio
     async def test_execute_tool_call_injects_session_id(self, agent, mock_tools):
@@ -405,7 +416,10 @@ class TestToolCallExecution:
         tool_call = ToolCall(
             id="call_123",
             name="tool_a",
-            arguments={"input": "test_value"},
+            arguments={
+                "input": "test_value",
+                "purpose": "核对这次测试调用是否按参数执行",
+            },
         )
 
         result = await agent._execute_tool_call(tool_call)
@@ -450,7 +464,10 @@ class TestToolCallExecution:
             ToolCall(
                 id="call_123",
                 name="tool_a",
-                arguments={"input": "test_value"},
+                arguments={
+                    "input": "test_value",
+                    "purpose": "核对这次测试调用是否按参数执行",
+                },
             )
         )
 
@@ -487,7 +504,10 @@ class TestToolCallExecution:
             ToolCall(
                 id="call_123",
                 name="memory_store",
-                arguments={"file_path": "doc.pdf"},
+                arguments={
+                    "file_path": "doc.pdf",
+                    "purpose": "把相对路径解析到当前会话工作区",
+                },
             )
         )
 
@@ -500,7 +520,7 @@ class TestToolCallExecution:
         tool_call = ToolCall(
             id="call_123",
             name="tool_a",
-            arguments='{"input": "test_value"}',
+            arguments='{"input": "test_value", "purpose": "核对这次测试调用是否按参数执行"}',
         )
 
         result = await agent._execute_tool_call(tool_call)
@@ -619,7 +639,10 @@ class TestProcessInput:
                 ToolCall(
                     id="call_1",
                     name="tool_a",
-                    arguments={"input": "test"},
+                    arguments={
+                        "input": "test",
+                        "purpose": "执行测试工具以完成用户请求",
+                    },
                 ),
             ],
         )
@@ -658,7 +681,16 @@ class TestProcessInput:
 
         response1 = LLMResponse(
             content=None,
-            tool_calls=[ToolCall(id="call_1", name="tool_a", arguments={"input": "x"})],
+            tool_calls=[
+                ToolCall(
+                    id="call_1",
+                    name="tool_a",
+                    arguments={
+                        "input": "x",
+                        "purpose": "执行测试工具以完成用户请求",
+                    },
+                )
+            ],
         )
         response2 = LLMResponse(content="已根据图片继续分析。", tool_calls=[])
 
@@ -706,7 +738,16 @@ class TestProcessInput:
 
         response1 = LLMResponse(
             content=None,
-            tool_calls=[ToolCall(id="call_1", name="tool_a", arguments={"input": "x"})],
+            tool_calls=[
+                ToolCall(
+                    id="call_1",
+                    name="tool_a",
+                    arguments={
+                        "input": "x",
+                        "purpose": "执行测试工具以完成用户请求",
+                    },
+                )
+            ],
         )
         response2 = LLMResponse(content="done", tool_calls=[])
 
@@ -736,7 +777,10 @@ class TestProcessInput:
                 ToolCall(
                     id="call_1",
                     name="tool_a",
-                    arguments={"input": "a"},
+                    arguments={
+                        "input": "a",
+                        "purpose": "执行测试工具以完成用户请求",
+                    },
                 ),
             ],
         )
@@ -748,7 +792,10 @@ class TestProcessInput:
                 ToolCall(
                     id="call_2",
                     name="tool_b",
-                    arguments={"input": "b"},
+                    arguments={
+                        "input": "b",
+                        "purpose": "执行第二个测试工具",
+                    },
                 ),
             ],
         )
@@ -779,7 +826,10 @@ class TestProcessInput:
                 ToolCall(
                     id="call_1",
                     name="tool_a",
-                    arguments={"input": "test"},
+                    arguments={
+                        "input": "test",
+                        "purpose": "执行测试工具以完成用户请求",
+                    },
                 ),
             ],
         )
@@ -849,8 +899,7 @@ class TestProcessInput:
         wake_mock.assert_not_called()
         msgs = agent.context.get_messages()
         assert any(
-            m.get("role") == "user"
-            and "目标" in str(m.get("content") or "")
+            m.get("role") == "user" and "目标" in str(m.get("content") or "")
             for m in msgs
         )
 
@@ -963,7 +1012,11 @@ class TestAgentIntegration:
                     ToolCall(
                         id="call_1",
                         name="add_event",
-                        arguments={"title": "测试会议", "start_time": "明天下午3点"},
+                        arguments={
+                            "title": "测试会议",
+                            "start_time": "明天下午3点",
+                            "purpose": "创建用户要求的测试会议",
+                        },
                     ),
                 ],
             ),
@@ -1197,9 +1250,7 @@ class TestManualCompressContext:
 
         if with_summary_llm:
             llm = MagicMock()
-            llm.chat = AsyncMock(
-                return_value=MagicMock(content="折叠后的会话摘要")
-            )
+            llm.chat = AsyncMock(return_value=MagicMock(content="折叠后的会话摘要"))
             agent._summary_llm_client = llm
         else:
             agent._summary_llm_client = None
@@ -1355,10 +1406,14 @@ class TestEffectiveMaxTokens:
         msgs = [{"role": "user", "content": "abcd" * 10_000}]  # ~10k tokens
 
         self._set_window(agent, window=1_000_000, max_tokens=65536)
-        big_window_budget = agent._compute_effective_max_tokens(self._payload(messages=msgs))
+        big_window_budget = agent._compute_effective_max_tokens(
+            self._payload(messages=msgs)
+        )
 
         self._set_window(agent, window=64_000, max_tokens=65536)
-        small_window_budget = agent._compute_effective_max_tokens(self._payload(messages=msgs))
+        small_window_budget = agent._compute_effective_max_tokens(
+            self._payload(messages=msgs)
+        )
 
         assert big_window_budget == 65536
         assert small_window_budget is not None
@@ -1464,9 +1519,9 @@ class TestRunLoopToolResultOverflow:
         assert len(tool_msgs) == 1
         tool_content = tool_msgs[0]["content"]
         # 截断后的 content 估算 token 应受 max_tool_result_tokens 约束
-        assert estimate_tokens(tool_content) <= 5_000, (
-            f"tool message content estimate={estimate_tokens(tool_content)} 超过上限 5000"
-        )
+        assert (
+            estimate_tokens(tool_content) <= 5_000
+        ), f"tool message content estimate={estimate_tokens(tool_content)} 超过上限 5000"
         # 应含截断 marker（指向工作区相对路径）
         assert "已截断" in tool_content
         assert ".tool_results/" in tool_content
@@ -1491,9 +1546,7 @@ class TestRunLoopToolResultOverflow:
 
         small_tool = MockTool(
             name="small_tool",
-            execute_result=ToolResult(
-                success=True, message="done", data={"x": "tiny"}
-            ),
+            execute_result=ToolResult(success=True, message="done", data={"x": "tiny"}),
         )
         cfg = Config(
             llm=LLMConfig(api_key="k", model="test-model"),
@@ -1549,7 +1602,9 @@ class TestRunLoopToolResultOverflow:
         overflow_dir = tmp_path / "workspace" / "cli" / "bob" / ".tool_results"
         assert not overflow_dir.exists() or not any(overflow_dir.iterdir())
         # tool message 内容里也不应有截断标记
-        tool_msgs = [m for m in agent._context.get_messages() if m.get("role") == "tool"]
+        tool_msgs = [
+            m for m in agent._context.get_messages() if m.get("role") == "tool"
+        ]
         assert len(tool_msgs) == 1
         assert "已截断" not in tool_msgs[0]["content"]
 

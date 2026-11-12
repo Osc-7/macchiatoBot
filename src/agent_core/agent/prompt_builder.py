@@ -221,4 +221,8 @@ def build_agent_system_prompt(agent: Any) -> str:
     if runtime_section:
         prompt += "\n\n" + runtime_section
 
+    prompt += (
+        "\n\n每次工具调用都必须填写 purpose：用一句话说明这次调用要完成什么、依据是什么。"
+        "不要写「调用工具」。"
+    )
     return prompt

@@ -379,27 +379,28 @@ class BashSecurity:
 
     @staticmethod
     def _split_command_segments(command: str) -> List[str]:
-        # 在引号不配对时不要崩：shlex 会抛 ValueError("No closing quotation")，
-        # 之前直通到工具层成了「未处理异常」，直接把回合打断。
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
-        lexer.whitespace_split = True
-        segments: list[list[str]] = [[]]
+        # 引号不配对时 shlex 会抛 ValueError。不要返回空列表，否则越界写入和 eval
+        # 都检测不到；把原文留成一段，后续检查仍能看到这条命令。
         try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+            lexer.whitespace_split = True
+            segments: list[list[str]] = [[]]
             for token in lexer:
                 if token in _WORKSPACE_SEGMENT_OPERATORS:
                     if segments[-1]:
                         segments.append([])
                     continue
                 segments[-1].append(token)
+            return [" ".join(seg).strip() for seg in segments if seg]
         except ValueError:
-            return []
-        return [" ".join(seg).strip() for seg in segments if seg]
+            text = (command or "").strip()
+            return [text] if text else []
 
     @staticmethod
     def _tokenize_segment(segment: str) -> List[str]:
-        lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>")
-        lexer.whitespace_split = True
         try:
+            lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>")
+            lexer.whitespace_split = True
             return list(lexer)
         except ValueError:
             return []

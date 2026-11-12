@@ -156,6 +156,8 @@ def _expand_tag_filter(tags: Optional[List[str]]) -> set[str]:
 
 
 def _tool_params_meta(definition: Any) -> List[Dict[str, Any]]:
+    from agent_core.tools.purpose import PURPOSE_DESCRIPTION
+
     params_meta: List[Dict[str, Any]] = []
     for param in definition.parameters:
         params_meta.append(
@@ -164,6 +166,15 @@ def _tool_params_meta(definition: Any) -> List[Dict[str, Any]]:
                 "type": param.type,
                 "required": param.required,
                 "description": param.description,
+            }
+        )
+    if not any(item["name"] == "purpose" for item in params_meta):
+        params_meta.append(
+            {
+                "name": "purpose",
+                "type": "string",
+                "required": True,
+                "description": PURPOSE_DESCRIPTION,
             }
         )
     return params_meta
@@ -293,6 +304,8 @@ class VersionedToolRegistry:
         执行工具。工具内部未捕获的异常将被包装为 ToolResult(success=False)，
         保证调用方始终收到结构化结果，不因工具 bug 导致整个 kernel 循环崩溃。
         """
+        from agent_core.tools.purpose import attach_purpose, take_purpose
+
         tool = self.get(tool_name)
         if tool is None:
             return ToolResult(
@@ -300,19 +313,24 @@ class VersionedToolRegistry:
                 error="TOOL_NOT_FOUND",
                 message=f"工具 '{tool_name}' 不存在",
             )
+        purpose, rejection = take_purpose(kwargs)
+        if rejection is not None:
+            return rejection
         try:
-            return await tool.execute(**kwargs)
+            result = await tool.execute(**kwargs)
         except Exception as exc:
             import logging as _log
 
             _log.getLogger(__name__).exception(
                 "Tool '%s' raised an unhandled exception", tool_name
             )
-            return ToolResult(
+            result = ToolResult(
                 success=False,
                 error="TOOL_EXCEPTION",
                 message=f"工具 '{tool_name}' 执行时发生未捕获异常: {exc}",
             )
+        attach_purpose(result, purpose)
+        return result
 
     def search(
         self,

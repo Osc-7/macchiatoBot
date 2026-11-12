@@ -106,6 +106,8 @@ class ToolRegistry:
         Raises:
             ValueError: 工具不存在
         """
+        from agent_core.tools.purpose import attach_purpose, take_purpose
+
         tool = self.get(name)
         if tool is None:
             return ToolResult(
@@ -113,7 +115,12 @@ class ToolRegistry:
                 error="TOOL_NOT_FOUND",
                 message=f"工具 '{name}' 不存在",
             )
-        return await tool.execute(**kwargs)
+        purpose, rejection = take_purpose(kwargs)
+        if rejection is not None:
+            return rejection
+        result = await tool.execute(**kwargs)
+        attach_purpose(result, purpose)
+        return result
 
     def has(self, name: str) -> bool:
         """

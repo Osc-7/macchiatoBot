@@ -110,7 +110,9 @@ class SessionLogger:
                 else:
                     record["system_prompt"] = system_prompt
             if messages is not None:
-                from agent_core.agent.tool_result_overflow import sanitize_binary_payloads
+                from agent_core.agent.tool_result_overflow import (
+                    sanitize_binary_payloads,
+                )
 
                 record["messages"] = sanitize_binary_payloads(messages)
         self._write_record(record)
@@ -129,7 +131,10 @@ class SessionLogger:
                 try:
                     args = json.loads(args) if args else {}
                 except json.JSONDecodeError:
-                    args = {"_raw_preview": args[:500] + ("...(截断)" if len(args) > 500 else "")}
+                    args = {
+                        "_raw_preview": args[:500]
+                        + ("...(截断)" if len(args) > 500 else "")
+                    }
             row: Dict[str, Any] = {
                 "id": tc.id,
                 "name": tc.name,
@@ -174,7 +179,12 @@ class SessionLogger:
                 args = json.loads(args) if args else {}
             except json.JSONDecodeError:
                 # 解析失败时仅记录预览，避免超长原始 JSON 刷屏
-                args = {"_raw_preview": args[:500] + ("...(截断)" if len(args) > 500 else "")}
+                args = {
+                    "_raw_preview": args[:500]
+                    + ("...(截断)" if len(args) > 500 else "")
+                }
+        from agent_core.tools.purpose import purpose_from_arguments
+
         self._write_record(
             {
                 "event": "tool_call",
@@ -183,6 +193,7 @@ class SessionLogger:
                 "iteration": iteration,
                 "tool_call_id": tool_call.id,
                 "name": tool_call.name,
+                "purpose": purpose_from_arguments(args),
                 "arguments": args,
             }
         )

@@ -39,6 +39,7 @@ from system.kernel.summary_prompt import (
     COMPRESS_SUMMARY_USER_APPEND,
     SUMMARY_USER_APPEND,
 )
+
 if TYPE_CHECKING:
     from agent_core.agent.agent import AgentCore
 
@@ -189,88 +190,178 @@ class AgentKernel:
                         data=None,
                     )
                 else:
-                    if action.tool_name == "switch_workspace":
-                        from agent_core.remote.workspace_switch import (
-                            kernel_admit_workspace_request,
+                    try:
+                        if action.tool_name == "switch_workspace":
+                            from agent_core.remote.workspace_switch import (
+                                kernel_admit_workspace_request,
+                            )
+                            from agent_core.tools.base import ToolResult as _ToolResult
+
+                            denied = kernel_admit_workspace_request(parsed_args)
+                            if isinstance(denied, _ToolResult):
+                                result = denied
+                                action = await gen.asend(
+                                    ToolResultEvent(
+                                        tool_call_id=action.tool_call_id,
+                                        result=result,
+                                    )
+                                )
+                                continue
+                        # 注入执行上下文：让 bash / file_tools 等能感知当前 CoreProfile。
+                        profile_mode = (
+                            profile.effective_permission_mode()
+                            if profile is not None
+                            else "full"
+                        )
+                        source = getattr(agent, "_source", "")
+                        user_id = getattr(agent, "_user_id", "")
+                        bash_workspace_admin = bool(
+                            getattr(profile, "bash_workspace_admin", False)
+                        )
+                        cfg = getattr(agent, "_config", None)
+                        if cfg is not None:
+                            from agent_core.agent.workspace_paths import (
+                                is_bash_workspace_admin,
+                            )
+
+                            bash_workspace_admin = is_bash_workspace_admin(
+                                cfg.command_tools,
+                                source,
+                                user_id,
+                                profile,
+                            )
+                        _ctx = {
+                            "profile_mode": profile_mode,
+                            "tool_template": (
+                                getattr(profile, "tool_template", "default")
+                                if profile is not None
+                                else "default"
+                            ),
+                            "allow_dangerous_commands": (
+                                getattr(profile, "allow_dangerous_commands", False)
+                                if profile is not None
+                                else False
+                            ),
+                            "approval_bypass_enabled": (
+                                getattr(profile, "approval_bypass_enabled", False)
+                                if profile is not None
+                                else False
+                            ),
+                            "bash_workspace_admin": bash_workspace_admin,
+                            "source": source,
+                            "user_id": user_id,
+                            "session_id": getattr(agent, "_session_id", ""),
+                            "parent_session_id": getattr(agent, "_parent_session_id", ""),
+                        }
+                        _jmo = getattr(agent, "_job_memory_owner", None)
+                        if _jmo:
+                            _ctx["memory_owner"] = _jmo
+                        if channel_metadata:
+                            for _k in ("feishu_chat_id", "feishu_open_id"):
+                                _v = channel_metadata.get(_k)
+                                if _v is not None and str(_v).strip():
+                                    _ctx[_k] = str(_v).strip()
+                        from agent_core.permissions.auto_review import (
+                            bind_review_chat,
+                            build_review_snapshot,
+                            consume_review_halt,
+                            consume_review_notice,
+                            reset_review_chat,
+                            set_review_chat,
+                        )
+
+                        _ctx["turn_id"] = turn_id
+                        _ctx["require_tool_purpose"] = True
+                        _ctx["tool_purpose"] = str(parsed_args.get("purpose") or "").strip()
+                        context = getattr(agent, "_context", None)
+                        messages = (
+                            getattr(context, "messages", None)
+                            if context is not None
+                            else None
+                        )
+                        _ctx["review_snapshot"] = build_review_snapshot(messages)
+                        parsed_args["__execution_context__"] = _ctx
+                        parsed_args["__require_purpose__"] = True
+                        if cfg is not None:
+                            parsed_args = apply_workspace_path_resolution_to_tool_args(
+                                action.tool_name, parsed_args, cfg
+                            )
+                        perms = (
+                            getattr(cfg, "permissions", None) if cfg is not None else None
+                        )
+                        profile_reviewer = (
+                            getattr(profile, "approvals_reviewer", None)
+                            if profile is not None
+                            else None
+                        )
+                        if profile_reviewer in ("user", "auto_review"):
+                            reviewer = profile_reviewer
+                        else:
+                            reviewer = (
+                                getattr(perms, "approvals_reviewer", "user") or "user"
+                            )
+                        _ctx["approvals_reviewer"] = reviewer
+                        from agent_core.permissions.review_gate import preview_review_gate
+
+                        gate = preview_review_gate(
+                            action.tool_name,
+                            parsed_args,
+                            _ctx,
+                            registry=agent_registry,
+                        )
+                        _ctx["review_required"] = gate.required
+                        _ctx["review_trigger"] = gate.trigger
+                        await _emit_trace_hooks(
+                            hooks,
+                            {
+                                "type": "tool_review_gate",
+                                "turn_id": turn_id,
+                                "tool_call_id": action.tool_call_id,
+                                "name": action.tool_name,
+                                "review_required": gate.required,
+                                "review_trigger": gate.trigger,
+                            },
+                        )
+                        chat_token = set_review_chat(
+                            bind_review_chat(agent, cfg)
+                            if reviewer == "auto_review"
+                            else None
+                        )
+                        try:
+                            result = await agent_registry.execute(
+                                action.tool_name, **parsed_args
+                            )
+                        finally:
+                            reset_review_chat(chat_token)
+                        if not isinstance(getattr(result, "metadata", None), dict):
+                            result.metadata = {}
+                        result.metadata["review_required"] = gate.required
+                        result.metadata["review_trigger"] = gate.trigger
+                        if consume_review_halt():
+                            result.metadata["_halt_turn"] = True
+                        notice = consume_review_notice()
+                        if notice is not None:
+                            result.metadata["review_decision"] = notice.decision
+                            result.metadata["review_rationale"] = notice.rationale
+                        tool_names_called.add(action.tool_name)
+                        delegated = result.metadata.get("_delegated_tool_name")
+                        if isinstance(delegated, str) and delegated:
+                            tool_names_called.add(delegated)
+                    except Exception as exc:
+                        logger.exception(
+                            "AgentKernel: tool call raised tool=%s call_id=%s",
+                            action.tool_name,
+                            action.tool_call_id,
                         )
                         from agent_core.tools.base import ToolResult as _ToolResult
 
-                        denied = kernel_admit_workspace_request(parsed_args)
-                        if isinstance(denied, _ToolResult):
-                            result = denied
-                            action = await gen.asend(
-                                ToolResultEvent(
-                                    tool_call_id=action.tool_call_id,
-                                    result=result,
-                                )
-                            )
-                            continue
-                    # 注入执行上下文：让 bash / file_tools 等能感知当前 CoreProfile。
-                    profile_mode = (
-                        profile.effective_permission_mode()
-                        if profile is not None
-                        else "full"
-                    )
-                    source = getattr(agent, "_source", "")
-                    user_id = getattr(agent, "_user_id", "")
-                    bash_workspace_admin = bool(
-                        getattr(profile, "bash_workspace_admin", False)
-                    )
-                    cfg = getattr(agent, "_config", None)
-                    if cfg is not None:
-                        from agent_core.agent.workspace_paths import (
-                            is_bash_workspace_admin,
+                        result = _ToolResult(
+                            success=False,
+                            error="TOOL_CALL_FAILED",
+                            message=(
+                                f"工具 '{action.tool_name}' 的调用没有完成: {exc}"
+                            ),
                         )
-
-                        bash_workspace_admin = is_bash_workspace_admin(
-                            cfg.command_tools,
-                            source,
-                            user_id,
-                            profile,
-                        )
-                    _ctx = {
-                        "profile_mode": profile_mode,
-                        "tool_template": (
-                            getattr(profile, "tool_template", "default")
-                            if profile is not None
-                            else "default"
-                        ),
-                        "allow_dangerous_commands": (
-                            getattr(profile, "allow_dangerous_commands", False)
-                            if profile is not None
-                            else False
-                        ),
-                        "approval_bypass_enabled": (
-                            getattr(profile, "approval_bypass_enabled", False)
-                            if profile is not None
-                            else False
-                        ),
-                        "bash_workspace_admin": bash_workspace_admin,
-                        "source": source,
-                        "user_id": user_id,
-                        "session_id": getattr(agent, "_session_id", ""),
-                        "parent_session_id": getattr(agent, "_parent_session_id", ""),
-                    }
-                    _jmo = getattr(agent, "_job_memory_owner", None)
-                    if _jmo:
-                        _ctx["memory_owner"] = _jmo
-                    if channel_metadata:
-                        for _k in ("feishu_chat_id", "feishu_open_id"):
-                            _v = channel_metadata.get(_k)
-                            if _v is not None and str(_v).strip():
-                                _ctx[_k] = str(_v).strip()
-                    parsed_args["__execution_context__"] = _ctx
-                    if cfg is not None:
-                        parsed_args = apply_workspace_path_resolution_to_tool_args(
-                            action.tool_name, parsed_args, cfg
-                        )
-                    result = await agent_registry.execute(
-                        action.tool_name, **parsed_args
-                    )
-                    tool_names_called.add(action.tool_name)
-                    delegated = result.metadata.get("_delegated_tool_name")
-                    if isinstance(delegated, str) and delegated:
-                        tool_names_called.add(delegated)
                 action = await gen.asend(
                     ToolResultEvent(
                         tool_call_id=action.tool_call_id,
@@ -477,7 +568,9 @@ class AgentKernel:
         return (cumulative or full), (delta or cumulative or full)
 
     @classmethod
-    def _write_chapter_entry(cls, agent: "AgentCore", delta: str, *, round_no: int) -> None:
+    def _write_chapter_entry(
+        cls, agent: "AgentCore", delta: str, *, round_no: int
+    ) -> None:
         """压缩成功后把「本段新增」写入 recent_topic 章节，并触发限格合并。
 
         仅 full 模式、非 cron 会话写入；QMD embed 走后台线程，不阻塞 turn。
@@ -506,7 +599,9 @@ class AgentKernel:
             )
             ltm.merge_oldest_chapters(
                 ltm.base_session_id(session_id),
-                max_chapters=int(getattr(mem_cfg, "recent_topic_max_chapters_per_base", 8) or 8),
+                max_chapters=int(
+                    getattr(mem_cfg, "recent_topic_max_chapters_per_base", 8) or 8
+                ),
                 merge_batch=int(getattr(mem_cfg, "recent_topic_merge_batch", 4) or 4),
             )
             ltm.embed_async()

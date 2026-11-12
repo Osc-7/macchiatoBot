@@ -263,7 +263,8 @@ class BashTool(BaseTool):
         )
 
     async def execute(self, **kwargs) -> ToolResult:
-        exec_ctx = kwargs.pop("__execution_context__", None) or {}
+        exec_ctx = dict(kwargs.pop("__execution_context__", None) or {})
+        exec_ctx.pop("_operation_read_roots", None)
 
         param_err = self._validate_params(kwargs)
         if param_err is not None:
@@ -849,7 +850,7 @@ class BashTool(BaseTool):
         source = str(exec_ctx.get("source") or "cli")
         user_id = str(exec_ctx.get("user_id") or "root")
         cfg = get_config()
-        roots: list[str] = []
+        roots: list[str] = list(exec_ctx.get("_operation_read_roots") or [])
         for mode in ("read", "write"):
             for raw in (
                 *load_user_path_prefixes(
@@ -924,8 +925,10 @@ class BashTool(BaseTool):
 
         perm_id = kwargs.get("permission_id")
         perm_str = str(perm_id).strip() if perm_id is not None else ""
-        confirmed = bool(perm_str) and consume_bash_danger_grant(
-            perm_str, check_command
+        confirmed = consume_bash_danger_grant(
+            perm_str or None,
+            check_command,
+            session_id=str(exec_ctx.get("session_id") or ""),
         )
 
         security = self._security_for(exec_ctx, remote_state)
@@ -954,7 +957,13 @@ class BashTool(BaseTool):
                 return self._permission_failure_result(
                     broker_result.error, broker_result.message, command, broker_result
                 )
-            # 应用用户批准的 path grants 到 security 的写入根
+            # 审查许可仅供当前命令使用，不能污染缓存的 BashSecurity 或 owner ACL。
+            from copy import copy
+
+            security = copy(security)
+            security._workspace_extra_write_roots = list(
+                security._workspace_extra_write_roots
+            )
             for grant in broker_result.applied_grants:
                 if grant.access_mode == "write":
                     try:
@@ -963,11 +972,9 @@ class BashTool(BaseTool):
                         )
                     except Exception:
                         pass
-            if getattr(security, "_workspace_jail_root", None):
-                security.refresh_write_roots_from_config(
-                    str(exec_ctx.get("source") or "cli"),
-                    str(exec_ctx.get("user_id") or "root"),
-                )
+            exec_ctx["_operation_read_roots"] = [
+                grant.path_prefix for grant in broker_result.applied_grants
+            ]
             verdict = security.check(
                 check_command,
                 profile=profile,

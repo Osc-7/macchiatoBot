@@ -91,9 +91,7 @@ class CoreLifecycleLogger:
             }
         )
 
-    def on_turn_start(
-        self, turn_id: int, text: str, *, request_id: str = ""
-    ) -> None:
+    def on_turn_start(self, turn_id: int, text: str, *, request_id: str = "") -> None:
         if request_id:
             self._current_request_id = request_id
         self._write(
@@ -169,7 +167,9 @@ class CoreLifecycleLogger:
                 else:
                     record["system_prompt"] = system_prompt
             if messages is not None:
-                from agent_core.agent.tool_result_overflow import sanitize_binary_payloads
+                from agent_core.agent.tool_result_overflow import (
+                    sanitize_binary_payloads,
+                )
 
                 record["messages"] = sanitize_binary_payloads(messages)
         self._write(record)
@@ -187,7 +187,10 @@ class CoreLifecycleLogger:
                 try:
                     args = json.loads(args) if args else {}
                 except (json.JSONDecodeError, TypeError):
-                    args = {"_raw_preview": args[:500] + ("...(截断)" if len(args) > 500 else "")}
+                    args = {
+                        "_raw_preview": args[:500]
+                        + ("...(截断)" if len(args) > 500 else "")
+                    }
             tool_calls.append(
                 {
                     "id": getattr(tc, "id", ""),
@@ -235,7 +238,12 @@ class CoreLifecycleLogger:
             try:
                 args = json.loads(args) if args else {}
             except (json.JSONDecodeError, TypeError):
-                args = {"_raw_preview": args[:500] + ("...(截断)" if len(args) > 500 else "")}
+                args = {
+                    "_raw_preview": args[:500]
+                    + ("...(截断)" if len(args) > 500 else "")
+                }
+        from agent_core.tools.purpose import purpose_from_arguments
+
         self._write(
             {
                 "event": "tool_call",
@@ -245,6 +253,7 @@ class CoreLifecycleLogger:
                 "iteration": iteration,
                 "tool_call_id": getattr(tool_call, "id", ""),
                 "name": getattr(tool_call, "name", ""),
+                "purpose": purpose_from_arguments(args),
                 "arguments": args,
             }
         )

@@ -143,6 +143,8 @@ class CoreProfile:
     # 危险放行模式：为 True 时，PermissionBroker 对该 Core 产生的审批请求直接放行，
     # 不再进入 human-in-the-loop 等待（仅应授予受信任用户）。
     approval_bypass_enabled: bool = False
+    # 越界审批者。None 表示沿用 config.permissions.approvals_reviewer。
+    approvals_reviewer: Optional[Literal["user", "auto_review"]] = None
 
     visible_memory_scopes: List[str] = field(
         default_factory=lambda: ["working", "long_term", "content", "chat"]
@@ -187,7 +189,13 @@ class CoreProfile:
         3. 如果 allowed_tools 为 None → True（无白名单限制）
         4. 否则检查 allowed_tools 白名单
         """
-        _CORE_TOOLS = {"search_tools", "call_tool", "bash", "request_permission", "ask_user"}
+        _CORE_TOOLS = {
+            "search_tools",
+            "call_tool",
+            "bash",
+            "request_permission",
+            "ask_user",
+        }
 
         if tool_name in self.deny_tools:
             return False
@@ -254,6 +262,10 @@ class CoreProfile:
             tool_template=tool_template,
             tools_config=getattr(config, "tools", None),
         )
+        perms = getattr(config, "permissions", None)
+        reviewer = getattr(perms, "approvals_reviewer", None)
+        if reviewer not in ("user", "auto_review"):
+            reviewer = "user"
         return cls(
             mode="full",
             allowed_tools=None,
@@ -264,6 +276,7 @@ class CoreProfile:
             session_expired_seconds=getattr(agent_cfg, "session_expired_seconds", 3600),
             tool_template=resolved_template,
             tool_exposure_mode=exposure,
+            approvals_reviewer=reviewer,
         )
 
     @classmethod

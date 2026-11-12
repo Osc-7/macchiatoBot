@@ -80,6 +80,7 @@ class PermissionRequest:
     path_grants: List[PathGrant] = field(default_factory=list)
     timeout_seconds: float = 300.0
     auto_execute_after_approval: bool = False
+    escalate_to_user: bool = False
     exec_ctx: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -174,6 +175,42 @@ class PermissionBroker:
                 note="auto-approved-by-danger-mode",
             )
 
+        if self._is_auto_review_enabled(request) and not request.escalate_to_user:
+            return await self._review_with_model(request)
+
+        if request.escalate_to_user and self._is_auto_review_enabled(request):
+            from agent_core.permissions.auto_review import (
+                action_fingerprint,
+                consume_review_failure,
+            )
+
+            session_id = str((request.exec_ctx or {}).get("session_id") or "")
+            fingerprint = action_fingerprint(request.command or "", request.path_grants)
+            if self._is_unattended_source(request.exec_ctx):
+                src, _uid = _source_user(request.exec_ctx)
+                return PermissionBrokerResult(
+                    allowed=False,
+                    permission_id=f"unattended-{uuid.uuid4().hex[:12]}",
+                    error="PERMISSION_DENIED",
+                    message=(
+                        f"{src} 渠道无人值守，无法把被拒动作升级给人类。"
+                        "请换一条不越界的做法。"
+                    ),
+                    note="unattended-source-auto-deny",
+                )
+            if not consume_review_failure(session_id, fingerprint):
+                return PermissionBrokerResult(
+                    allowed=False,
+                    permission_id=f"review-{uuid.uuid4().hex[:12]}",
+                    error="ESCALATE_WITHOUT_REVIEW",
+                    message=(
+                        "没有与这次命令或路径匹配的自动审查失败记录，不能直接升级给人类。"
+                        "请先调用原工具接受自动审查；未获放行后，再用相同命令或路径设置 "
+                        "escalate_to_user=true。"
+                    ),
+                    note="escalate-without-denial",
+                )
+
         if self._is_unattended_source(request.exec_ctx):
             src, _uid = _source_user(request.exec_ctx)
             return PermissionBrokerResult(
@@ -250,6 +287,40 @@ class PermissionBroker:
             message="已批准",
             applied_grants=applied,
             persist_acl=persist,
+            note=decision.note,
+        )
+
+    def _is_auto_review_enabled(self, request: PermissionRequest) -> bool:
+        """会话里的 /auto 优先于配置文件默认值。"""
+        reviewer = str((request.exec_ctx or {}).get("approvals_reviewer") or "").strip()
+        if reviewer not in ("user", "auto_review"):
+            perms = getattr(self._config, "permissions", None)
+            reviewer = str(getattr(perms, "approvals_reviewer", "user") or "user")
+        return reviewer == "auto_review"
+
+    async def _review_with_model(
+        self, request: PermissionRequest
+    ) -> PermissionBrokerResult:
+        from agent_core.permissions.auto_review import review_request
+
+        decision = await review_request(request, config=self._config)
+        permission_id = f"review-{uuid.uuid4().hex[:12]}"
+        if not decision.allowed:
+            return PermissionBrokerResult(
+                allowed=False,
+                permission_id=permission_id,
+                error=decision.error,
+                message=decision.message,
+                note=decision.note,
+            )
+        # 自动审查只批准当前动作。把 grants 交还调用方作本次局部校验，
+        # 不登记到 owner 级进程白名单，也不修改持久 ACL。
+        return PermissionBrokerResult(
+            allowed=True,
+            permission_id=permission_id,
+            message=decision.message,
+            applied_grants=list(request.path_grants or []),
+            persist_acl=False,
             note=decision.note,
         )
 

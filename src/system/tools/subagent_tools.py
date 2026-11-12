@@ -31,7 +31,10 @@ import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
-from system.multi_agent.constants import METADATA_KEY_AGENT_MESSAGE, P2P_REQUEST_FRONTEND_TAG
+from system.multi_agent.constants import (
+    METADATA_KEY_AGENT_MESSAGE,
+    P2P_REQUEST_FRONTEND_TAG,
+)
 
 if TYPE_CHECKING:
     from system.kernel.core_pool import CoreEntry, CorePool
@@ -113,9 +116,7 @@ def _inherit_tool_policy_from_parent(
         merged = _merge_allowed_tools_for_subagent(None, add_bash=add_bash)
         return merged, [], "default", False, False, False, "sub", memory_owner
     prof = entry.profile
-    merged = _merge_allowed_tools_for_subagent(
-        prof.allowed_tools, add_bash=add_bash
-    )
+    merged = _merge_allowed_tools_for_subagent(prof.allowed_tools, add_bash=add_bash)
     deny = list(prof.deny_tools) if prof.deny_tools else []
     tmpl = (prof.tool_template or "default").strip() or "default"
     perm_mode = prof.effective_permission_mode()
@@ -215,19 +216,15 @@ async def _run_subagent_task(
     allow_run_for_subagent = bool(
         cmd_cfg and getattr(cmd_cfg, "allow_run_for_subagent", False)
     )
-    subagent_max_seconds = getattr(
-        agent_cfg, "subagent_max_seconds", 600
-    )
-    subagent_max_tokens = getattr(
-        agent_cfg, "subagent_max_tokens", 500_000
-    )
+    subagent_max_seconds = getattr(agent_cfg, "subagent_max_seconds", 600)
+    subagent_max_tokens = getattr(agent_cfg, "subagent_max_tokens", 500_000)
     subagent_max_context_tokens = getattr(
         agent_cfg, "subagent_max_context_tokens", None
     )
-    subagent_max_iterations_default = getattr(
-        agent_cfg, "subagent_max_iterations", 15
+    subagent_max_iterations_default = getattr(agent_cfg, "subagent_max_iterations", 15)
+    max_iter_override = (
+        max_iterations if max_iterations else subagent_max_iterations_default
     )
-    max_iter_override = max_iterations if max_iterations else subagent_max_iterations_default
 
     # 构造 subagent 的 CoreProfile（mode="sub" 防递归孵化；permission_mode 继承父会话）
     # 未传 allowed_tools 时继承父会话工具模板与白/黑名单；显式传参仍以调用方为准
@@ -264,6 +261,12 @@ async def _run_subagent_task(
             tools_config=getattr(config, "tools", None),
         )
         profile.approval_bypass_enabled = inherit_bypass
+        parent_entry = core_pool.get_entry(parent_session_id)
+        parent_review = getattr(
+            getattr(parent_entry, "profile", None), "approvals_reviewer", None
+        )
+        if parent_review in ("user", "auto_review"):
+            profile.approvals_reviewer = parent_review
         profile.bash_workspace_admin = inherit_bash_admin
         profile.permission_mode = inherit_perm_mode  # type: ignore[assignment]
     else:
@@ -284,19 +287,18 @@ async def _run_subagent_task(
         )
         if parent_prof is not None:
             profile.deny_tools = list(parent_prof.deny_tools or [])
-            profile.approval_bypass_enabled = bool(
-                parent_prof.approval_bypass_enabled
-            )
+            profile.approval_bypass_enabled = bool(parent_prof.approval_bypass_enabled)
+            parent_review = getattr(parent_prof, "approvals_reviewer", None)
+            if parent_review in ("user", "auto_review"):
+                profile.approvals_reviewer = parent_review
             profile.bash_workspace_admin = bool(parent_prof.bash_workspace_admin)
             profile.permission_mode = parent_prof.effective_permission_mode()  # type: ignore[assignment]
-            profile.allow_dangerous_commands = bool(
-                parent_prof.allow_dangerous_commands
-            ) or allow_run_for_subagent
+            profile.allow_dangerous_commands = (
+                bool(parent_prof.allow_dangerous_commands) or allow_run_for_subagent
+            )
     parent_entry_for_switch = core_pool.get_entry(parent_session_id)
     parent_prof_for_switch = (
-        parent_entry_for_switch.profile
-        if parent_entry_for_switch is not None
-        else None
+        parent_entry_for_switch.profile if parent_entry_for_switch is not None else None
     )
     if parent_prof_for_switch is None:
         profile.allow_workspace_switch = False
@@ -403,16 +405,17 @@ async def _run_subagent_task(
                 )
                 mcp_line = format_remote_mcp_notice_line(mcp_rows) or None
             except Exception as mcp_exc:
-                logger.debug(
-                    "subagent remote mcp attach skipped: %s", mcp_exc
-                )
+                logger.debug("subagent remote mcp attach skipped: %s", mcp_exc)
             remote_bound = True
             logger.info(
                 "subagent remote workspace inherited subagent_id=%s parent_session_id=%s login=%s",
                 subagent_id,
                 parent_session_id,
                 parent_remote.login,
-                extra={"subagent_id": subagent_id, "parent_session_id": parent_session_id},
+                extra={
+                    "subagent_id": subagent_id,
+                    "parent_session_id": parent_session_id,
+                },
             )
             try:
                 from agent_core.remote.workspace_notice import (
@@ -462,7 +465,10 @@ async def _run_subagent_task(
                 subagent_id,
                 parent_session_id,
                 exc,
-                extra={"subagent_id": subagent_id, "parent_session_id": parent_session_id},
+                extra={
+                    "subagent_id": subagent_id,
+                    "parent_session_id": parent_session_id,
+                },
             )
 
     try:
@@ -492,7 +498,10 @@ async def _run_subagent_task(
                 subagent_id,
                 parent_session_id,
                 subagent_max_seconds,
-                extra={"subagent_id": subagent_id, "parent_session_id": parent_session_id},
+                extra={
+                    "subagent_id": subagent_id,
+                    "parent_session_id": parent_session_id,
+                },
             )
             core_pool.on_sub_fail(sub_session_id, timeout_msg)
             return
@@ -614,7 +623,7 @@ class CreateSubagentTool(BaseTool):
                         "⚠️ 权限配置说明：\n"
                         "- 系统会**自动加入** send_message_to_agent、reply_to_message，确保子 Agent 在需要澄清时能联系父 Agent\n"
                         "- bash 可由配置 command_tools.allow_run_for_subagent 开启，开启后仅可执行白名单内只读命令（禁止管道、重定向与危险命令）\n"
-                        "- 常用组合示例：[\"read_file\", \"search_tools\"] 用于代码/文档分析；[\"read_file\", \"bash\"] 需配置开启子 Agent 命令行后使用"
+                        '- 常用组合示例：["read_file", "search_tools"] 用于代码/文档分析；["read_file", "bash"] 需配置开启子 Agent 命令行后使用'
                     ),
                     required=False,
                     items={"type": "string"},
@@ -675,7 +684,7 @@ class CreateSubagentTool(BaseTool):
 
         allowed_tools: Optional[List[str]] = kwargs.get("allowed_tools")
         context: Optional[str] = kwargs.get("context")
-        
+
         # max_iterations：优先使用传入值，否则从配置读取，最后兜底 50
         max_iterations_param = kwargs.get("max_iterations")
         if max_iterations_param is not None:
@@ -683,9 +692,7 @@ class CreateSubagentTool(BaseTool):
         else:
             config = get_config()
             max_iterations = getattr(
-                getattr(config, "agent", None),
-                "subagent_max_iterations",
-                50  # 兜底值
+                getattr(config, "agent", None), "subagent_max_iterations", 50  # 兜底值
             )
 
         # 从 __execution_context__ 读取父 session_id
@@ -834,6 +841,7 @@ class CreateParallelSubagentsTool(BaseTool):
     async def execute(self, **kwargs: Any) -> ToolResult:
         from agent_core.config import get_config
         import json as _json
+
         tasks_raw = kwargs.get("tasks")
         # LLM 有时会把 tasks 序列化成 JSON 字符串，尝试解析
         if isinstance(tasks_raw, str):
@@ -865,9 +873,7 @@ class CreateParallelSubagentsTool(BaseTool):
         # 从配置读取默认 max_iterations
         config = get_config()
         default_max_iterations = getattr(
-            getattr(config, "agent", None),
-            "subagent_max_iterations",
-            50  # 兜底值
+            getattr(config, "agent", None), "subagent_max_iterations", 50  # 兜底值
         )
 
         subagent_ids = []
@@ -882,7 +888,7 @@ class CreateParallelSubagentsTool(BaseTool):
             sub_session_id = f"sub:{subagent_id}"
             allowed_tools = item.get("allowed_tools")
             context = item.get("context")
-            
+
             # max_iterations：优先使用传入值，否则从配置读取
             max_iterations_param = item.get("max_iterations")
             if max_iterations_param is not None:
@@ -925,12 +931,20 @@ class CreateParallelSubagentsTool(BaseTool):
             len(subagent_ids),
             parent_session_id,
             subagent_ids,
-            extra={"parent_session_id": parent_session_id, "subagent_ids": subagent_ids, "count": len(subagent_ids)},
+            extra={
+                "parent_session_id": parent_session_id,
+                "subagent_ids": subagent_ids,
+                "count": len(subagent_ids),
+            },
         )
 
         return ToolResult(
             success=True,
-            data={"subagent_ids": subagent_ids, "count": len(subagent_ids), "status": "running"},
+            data={
+                "subagent_ids": subagent_ids,
+                "count": len(subagent_ids),
+                "status": "running",
+            },
             message=(
                 f"已并行创建 {len(subagent_ids)} 个子 Agent："
                 f"{subagent_ids}。各自完成后将依次通知。"
@@ -1054,7 +1068,9 @@ class SendMessageToAgentTool(BaseTool):
 
         if not target_session_id:
             return ToolResult(
-                success=False, message="缺少 session_id 参数", error="MISSING_SESSION_ID"
+                success=False,
+                message="缺少 session_id 参数",
+                error="MISSING_SESSION_ID",
             )
         if not content:
             return ToolResult(
@@ -1092,8 +1108,8 @@ class SendMessageToAgentTool(BaseTool):
                 f"[{sender_label}（message_id={message_id}，需要回复）]\n\n{content}\n\n"
                 f"—— 这是一条 Agent 间消息，对方正在阻塞等待你的工具返回（不是用户闲聊）。"
                 f"直接输出文字对方收不到，必须调用 "
-                f"reply_to_message(correlation_id=\"{message_id}\", "
-                f"sender_session_id=\"{sender_session_id}\", content=\"<要告诉对方的话>\")。"
+                f'reply_to_message(correlation_id="{message_id}", '
+                f'sender_session_id="{sender_session_id}", content="<要告诉对方的话>")。'
                 f"答不上来或需要更多信息也要回一条说明原因，否则对方只会超时。"
             )
         else:
@@ -1267,7 +1283,9 @@ class ReplyToMessageTool(BaseTool):
 
         if not correlation_id:
             return ToolResult(
-                success=False, message="缺少 correlation_id 参数", error="MISSING_CORRELATION_ID"
+                success=False,
+                message="缺少 correlation_id 参数",
+                error="MISSING_CORRELATION_ID",
             )
         if not sender_session_id:
             return ToolResult(
@@ -1294,9 +1312,7 @@ class ReplyToMessageTool(BaseTool):
             correlation_id=correlation_id,
         )
 
-        inject_text = (
-            f"[来自 [{my_session_id}] 的回复（correlation_id={correlation_id}）]\n\n{content}"
-        )
+        inject_text = f"[来自 [{my_session_id}] 的回复（correlation_id={correlation_id}）]\n\n{content}"
 
         request = KernelRequest.create(
             text=inject_text,
@@ -1428,7 +1444,7 @@ class WaitSubagentTool(BaseTool):
                 ToolParameter(
                     name="wait_mode",
                     type="string",
-                    description='`any`（默认）| `all`：任一终态即返回，或全部终态才返回',
+                    description="`any`（默认）| `all`：任一终态即返回，或全部终态才返回",
                     required=False,
                 ),
                 ToolParameter(
@@ -1500,7 +1516,9 @@ class WaitSubagentTool(BaseTool):
         def _mark_wait_tool_delivered_terminal(aids: List[str]) -> None:
             """父本会话已通过阻塞式 wait_subagent 收到终态；抑制迟到 [子任务 x 完成] inject。"""
             for a in aids:
-                self._core_pool.mark_parent_got_terminal_via_wait_subagent_tool(f"sub:{a}")
+                self._core_pool.mark_parent_got_terminal_via_wait_subagent_tool(
+                    f"sub:{a}"
+                )
 
         sched = self._core_pool._scheduler
         if sched is None:
@@ -1564,7 +1582,9 @@ class WaitSubagentTool(BaseTool):
                     # 已全部终态，取列表顺序上第一个已终态的作为主结果
                     first_aid: Optional[str] = None
                     for a in id_list:
-                        st = sched.peek_subagent_terminal_status(f"sub:{a}").get("status")
+                        st = sched.peek_subagent_terminal_status(f"sub:{a}").get(
+                            "status"
+                        )
                         if _is_subagent_terminal_status(
                             str(st) if st is not None else None
                         ):
@@ -1842,7 +1862,9 @@ class ListAgentsTool(BaseTool):
         prof = caller_entry.profile
         mode = getattr(prof, "mode", None) or "full"
         if mode == "sub" and scope == "namespace":
-            if not getattr(cfg.agent, "list_agents_allow_namespace_for_subagent", False):
+            if not getattr(
+                cfg.agent, "list_agents_allow_namespace_for_subagent", False
+            ):
                 return ToolResult(
                     success=False,
                     message=(
@@ -1923,7 +1945,10 @@ class GetSubagentStatusTool(BaseTool):
                 },
                 {
                     "description": "只读拉取完整输出（不收割）",
-                    "params": {"subagent_id": "5c1d8838-453", "include_full_result": True},
+                    "params": {
+                        "subagent_id": "5c1d8838-453",
+                        "include_full_result": True,
+                    },
                 },
             ],
             usage_notes=[
@@ -1939,7 +1964,9 @@ class GetSubagentStatusTool(BaseTool):
         subagent_id = (kwargs.get("subagent_id") or "").strip()
         if not subagent_id:
             return ToolResult(
-                success=False, message="缺少 subagent_id 参数", error="MISSING_SUBAGENT_ID"
+                success=False,
+                message="缺少 subagent_id 参数",
+                error="MISSING_SUBAGENT_ID",
             )
 
         include_full_result = bool(kwargs.get("include_full_result", False))
@@ -1964,9 +1991,7 @@ class GetSubagentStatusTool(BaseTool):
             )
 
         exec_ctx = kwargs.get("__execution_context__") or {}
-        denied = _guard_subagent_parent(
-            self._core_pool, exec_ctx=exec_ctx, entry=entry
-        )
+        denied = _guard_subagent_parent(self._core_pool, exec_ctx=exec_ctx, entry=entry)
         if denied is not None:
             return denied
 
@@ -1989,7 +2014,11 @@ class GetSubagentStatusTool(BaseTool):
         if entry.sub_error is not None:
             data["error"] = entry.sub_error
 
-        msg_suffix = "（完整结果，只读）" if include_full_result and entry.sub_result is not None else ""
+        msg_suffix = (
+            "（完整结果，只读）"
+            if include_full_result and entry.sub_result is not None
+            else ""
+        )
         return ToolResult(
             success=True,
             data=data,
@@ -2051,7 +2080,9 @@ class ReapSubagentTool(BaseTool):
         subagent_id = (kwargs.get("subagent_id") or "").strip()
         if not subagent_id:
             return ToolResult(
-                success=False, message="缺少 subagent_id 参数", error="MISSING_SUBAGENT_ID"
+                success=False,
+                message="缺少 subagent_id 参数",
+                error="MISSING_SUBAGENT_ID",
             )
 
         sub_session_id = f"sub:{subagent_id}"
@@ -2081,9 +2112,7 @@ class ReapSubagentTool(BaseTool):
             )
 
         exec_ctx = kwargs.get("__execution_context__") or {}
-        denied = _guard_subagent_parent(
-            self._core_pool, exec_ctx=exec_ctx, entry=entry
-        )
+        denied = _guard_subagent_parent(self._core_pool, exec_ctx=exec_ctx, entry=entry)
         if denied is not None:
             return denied
 
@@ -2179,7 +2208,9 @@ class CancelSubagentTool(BaseTool):
         subagent_id = (kwargs.get("subagent_id") or "").strip()
         if not subagent_id:
             return ToolResult(
-                success=False, message="缺少 subagent_id 参数", error="MISSING_SUBAGENT_ID"
+                success=False,
+                message="缺少 subagent_id 参数",
+                error="MISSING_SUBAGENT_ID",
             )
 
         sub_session_id = f"sub:{subagent_id}"
@@ -2198,7 +2229,11 @@ class CancelSubagentTool(BaseTool):
 
         cancelled = await self._core_pool.cancel_sub(sub_session_id)
         final_status = self._core_pool.get_sub_info(sub_session_id)
-        status_str = final_status.sub_status if final_status and final_status.sub_status else "unknown"
+        status_str = (
+            final_status.sub_status
+            if final_status and final_status.sub_status
+            else "unknown"
+        )
         parent_session_id = info.parent_session_id if info else ""
 
         logger.info(
@@ -2207,7 +2242,11 @@ class CancelSubagentTool(BaseTool):
             parent_session_id,
             cancelled,
             status_str,
-            extra={"subagent_id": subagent_id, "parent_session_id": parent_session_id, "status": status_str},
+            extra={
+                "subagent_id": subagent_id,
+                "parent_session_id": parent_session_id,
+                "status": status_str,
+            },
         )
 
         return ToolResult(

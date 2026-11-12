@@ -166,6 +166,12 @@ command_tools:
   # base_dir: "."
   # bash_real_home_path_suffixes: [".local/share/pnpm"]
 
+permissions:
+  approvals_reviewer: user   # user | auto_review；会话内可用 /ask /auto /yolo 覆盖
+  auto_review_provider: deepseek_flash
+  auto_review_timeout_seconds: 8
+  auto_review_max_tokens: 256
+
 agent:
   # 一次回合最多多少次模型调用。默认 10 会让任何多步任务中途被截断。
   max_iterations: 300

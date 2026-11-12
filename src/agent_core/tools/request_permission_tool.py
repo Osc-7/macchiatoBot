@@ -73,6 +73,9 @@ class RequestPermissionTool(BaseTool):
 
 调用后进程会等待人类在前端选择允许/拒绝；超时默认视为拒绝。
 
+auto 审查拒绝、超时或失败后，如果这个动作仍然必须执行，把 escalate_to_user 设为 true 再调用本工具。
+这会跳过自动审查、改请人类决定，避免对同一命令反复审查。人类批准后，用返回的 permission_id 重试原工具一次。
+
 注意：bash、read_file、write_file、modify_file 已能在命中权限边界时自动申请并在批准后继续执行。
 优先直接调用目标工具；只有当你需要先解释一组复杂授权或没有具体目标工具可调用时，才使用本工具。
 
@@ -102,6 +105,15 @@ class RequestPermissionTool(BaseTool):
                     description="等待秒数，默认 300",
                     required=False,
                 ),
+                ToolParameter(
+                    name="escalate_to_user",
+                    type="boolean",
+                    description=(
+                        "仅在自动审查未获放行（拒绝、超时或失败）、且仍需执行时设为 true。"
+                        "跳过自动审查，改请人类批准这一次。不要用它绕过首次审查。"
+                    ),
+                    required=False,
+                ),
             ],
             examples=[],
             usage_notes=[
@@ -109,6 +121,7 @@ class RequestPermissionTool(BaseTool):
                 "仅在需要先解释复杂授权或没有具体目标工具可调用时主动使用",
                 "file_read：适用于 read_file 读取用户根外路径被拒绝时申请只读前缀，不会附带写权限",
                 "持久白名单 / 仅本次放行：仅人类在飞书卡片上选；Agent 无 persist 参数，以工具返回 data.persist_acl 为准",
+                "escalate_to_user=true 只用于自动审查未获放行后的升级，details 必须与被拒的命令或路径一致",
             ],
             tags=["权限", "审批"],
         )
@@ -159,6 +172,7 @@ class RequestPermissionTool(BaseTool):
                 )
 
         bc = _bash_command_from_details(details)
+        escalate = bool(kwargs.get("escalate_to_user"))
         broker = PermissionBroker(cfg)
         broker_result = await broker.request(
             PermissionRequest(
@@ -175,6 +189,7 @@ class RequestPermissionTool(BaseTool):
                 path_grants=grants,
                 timeout_seconds=timeout,
                 auto_execute_after_approval=False,
+                escalate_to_user=escalate,
                 exec_ctx=dict(exec_ctx),
             )
         )
@@ -226,18 +241,25 @@ class RequestPermissionTool(BaseTool):
                 data={"permission_id": broker_result.permission_id},
             )
 
-        if kind_l in ("bash_dangerous_command", "bash_dangerous"):
+        if bc:
             from agent_core.permissions.bash_danger_approvals import (
                 register_bash_danger_grant,
             )
 
-            if bc:
-                register_bash_danger_grant(broker_result.permission_id, bc)
+            register_bash_danger_grant(
+                broker_result.permission_id,
+                bc,
+                session_id=str(exec_ctx.get("session_id") or ""),
+            )
 
         grants_payload = [g.to_payload() for g in broker_result.applied_grants]
         prefix_msg = ""
         if broker_result.applied_grants:
-            label = "已持久化" if broker_result.persist_acl else "本次进程内允许"
+            label = (
+                "仅当前动作获批，未加入路径白名单"
+                if broker_result.note == "auto-review-allow"
+                else "已持久化" if broker_result.persist_acl else "本次进程内允许"
+            )
             prefix_msg = (
                 " "
                 + label

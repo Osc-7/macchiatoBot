@@ -557,9 +557,7 @@ class AgentCore:
                 metadata={"kind": "goal_check"},
             )
         except Exception as exc:
-            logger.warning(
-                "AgentCore: schedule goal check wake failed: %s", exc
-            )
+            logger.warning("AgentCore: schedule goal check wake failed: %s", exc)
 
     def list_models(self) -> List[Dict[str, Any]]:
         """列出当前 LLMClient 可用的 provider 及其能力，给 CLI / IPC 用。"""
@@ -861,7 +859,9 @@ class AgentCore:
         goal = self._goal_store.create_goal(title=title, description=description)
         return goal.to_dict()
 
-    def list_user_goals(self, *, include_completed: bool = False) -> List[Dict[str, Any]]:
+    def list_user_goals(
+        self, *, include_completed: bool = False
+    ) -> List[Dict[str, Any]]:
         """列出当前会话的 Agent 工作目标。"""
         return [
             g.to_dict()
@@ -1066,7 +1066,9 @@ class AgentCore:
             )
 
             total = estimate_tokens(self._build_system_prompt())
-            normalized_messages, _ = normalize_tool_sequence(self._context.get_messages())
+            normalized_messages, _ = normalize_tool_sequence(
+                self._context.get_messages()
+            )
             total += estimate_messages_tokens(normalized_messages)
 
             snapshot = self._working_set.build_snapshot(self._tool_registry)
@@ -1423,8 +1425,12 @@ class AgentCore:
                             messages=payload.messages,
                             tools=payload.tools,
                             tool_choice="auto",
-                            on_content_delta=hooks.on_assistant_delta if hooks else None,
-                            on_reasoning_delta=hooks.on_reasoning_delta if hooks else None,
+                            on_content_delta=(
+                                hooks.on_assistant_delta if hooks else None
+                            ),
+                            on_reasoning_delta=(
+                                hooks.on_reasoning_delta if hooks else None
+                            ),
                             max_tokens_override=effective_max_tokens,
                         )
                     except Exception as llm_exc:
@@ -1663,7 +1669,24 @@ class AgentCore:
                     self._add_assistant_message_with_tool_calls(response)
                     self._last_prompt_tokens = None
 
+                    from agent_core.tools.purpose import purpose_from_arguments
+
+                    pending_halt = ""
                     for tool_call in response.tool_calls:
+                        if pending_halt:
+                            skipped = ToolResult(
+                                success=False,
+                                error="REVIEW_HALT",
+                                message="本轮已因审查熔断停止，该调用未执行",
+                            )
+                            self._context.add_tool_result(tool_call.id, skipped)
+                            await self._persist_chat_message(
+                                role="tool",
+                                content=skipped.to_json(),
+                                tool_name=tool_call.name,
+                            )
+                            continue
+                        call_purpose = purpose_from_arguments(tool_call.arguments)
                         # Trace 事件（发出调用前记录）
                         await self._emit_trace(
                             hooks,
@@ -1673,6 +1696,7 @@ class AgentCore:
                                 "iteration": iteration,
                                 "tool_call_id": tool_call.id,
                                 "name": tool_call.name,
+                                "purpose": call_purpose,
                                 "arguments": tool_call.arguments,
                             },
                         )
@@ -1701,6 +1725,13 @@ class AgentCore:
                             tool_event, ToolResultEvent
                         ), f"run_loop: expected ToolResultEvent, got {type(tool_event)}"
                         result = tool_event.result
+                        halt_message_this = ""
+                        if isinstance(
+                            getattr(result, "metadata", None), dict
+                        ) and result.metadata.get("_halt_turn"):
+                            halt_message_this = (
+                                result.message or "审查连续拒绝，本轮已停止"
+                            )
 
                         # Trace 事件（收到结果后记录，含耗时）
                         tr_payload: Dict[str, Any] = {
@@ -1714,6 +1745,19 @@ class AgentCore:
                             "duration_ms": duration_ms,
                             "error": result.error,
                         }
+                        if isinstance(getattr(result, "metadata", None), dict):
+                            if "review_required" in result.metadata:
+                                tr_payload["review_required"] = bool(
+                                    result.metadata.get("review_required")
+                                )
+                                tr_payload["review_trigger"] = (
+                                    result.metadata.get("review_trigger") or ""
+                                )
+                            review_decision = result.metadata.get("review_decision")
+                            review_rationale = result.metadata.get("review_rationale")
+                            if review_decision:
+                                tr_payload["review_decision"] = review_decision
+                                tr_payload["review_rationale"] = review_rationale or ""
                         data_preview = result.data_preview_str(6000)
                         if data_preview:
                             tr_payload["data_preview"] = data_preview
@@ -1750,6 +1794,12 @@ class AgentCore:
                             content=store_result.to_json(),
                             tool_name=tool_call.name,
                         )
+                        if halt_message_this:
+                            pending_halt = halt_message_this
+
+                    if pending_halt:
+                        yield ReturnAction(message=pending_halt, status="error")
+                        return
 
                     continue
 
@@ -1874,7 +1924,11 @@ class AgentCore:
                 )
                 if self._session_logger:
                     self._session_logger.on_assistant_message(turn_id, fallback)
-                yield ReturnAction(message=fallback, status="fallback", attachments=list(self._outgoing_attachments))
+                yield ReturnAction(
+                    message=fallback,
+                    status="fallback",
+                    attachments=list(self._outgoing_attachments),
+                )
                 return
 
             except asyncio.CancelledError:
@@ -2113,9 +2167,7 @@ class AgentCore:
             anthropic_message_content=getattr(
                 response, "anthropic_message_content", None
             ),
-            gemini_message_content=getattr(
-                response, "gemini_message_content", None
-            ),
+            gemini_message_content=getattr(response, "gemini_message_content", None),
             responses_reasoning_items=getattr(
                 response, "responses_reasoning_items", None
             ),
@@ -2194,7 +2246,10 @@ class AgentCore:
             "source": self._source,
             "user_id": self._user_id,
             "session_id": self._session_id,
+            "require_tool_purpose": True,
+            "tool_purpose": str(kwargs.get("purpose") or "").strip(),
         }
+        kwargs["__require_purpose__"] = True
         from agent_core.agent.tool_path_resolution import (
             apply_workspace_path_resolution_to_tool_args,
         )
@@ -2316,9 +2371,7 @@ class AgentCore:
         from agent_core.agent.tool_result_clearing import apply_scrub_to_context
 
         try:
-            outcome = apply_scrub_to_context(
-                self._context, max_tokens=int(max_tokens)
-            )
+            outcome = apply_scrub_to_context(self._context, max_tokens=int(max_tokens))
         except Exception as exc:
             logger.warning("_maybe_scrub_oversized_tool_results failed: %s", exc)
             return 0
@@ -2744,9 +2797,7 @@ class AgentCore:
         self._working_memory.compression_round = getattr(
             checkpoint, "compression_round", 0
         )
-        self._goal_store.load_from_checkpoint(
-            getattr(checkpoint, "active_goals", None)
-        )
+        self._goal_store.load_from_checkpoint(getattr(checkpoint, "active_goals", None))
 
     async def _sync_external_session_updates(self) -> None:
         """同步其他终端在同一 session 里新增的 user/assistant 消息。"""

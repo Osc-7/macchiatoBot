@@ -1554,6 +1554,37 @@ class ErrorReportingConfig(BaseModel):
     )
 
 
+class PermissionsConfig(BaseModel):
+    """越界动作的审批者。"""
+
+    approvals_reviewer: Literal["user", "auto_review"] = Field(
+        default="user",
+        description=(
+            "越界审批由谁决定：user 等待人类；"
+            "auto_review 由内核做一次不带工具的 LLM 审查"
+        ),
+    )
+    auto_review_timeout_seconds: float = Field(
+        default=8.0,
+        gt=0,
+        le=60,
+        description="单次审查补全的超时秒数。超时则动作不执行，且不记为安全拒绝",
+    )
+    auto_review_max_tokens: int = Field(
+        default=256,
+        ge=32,
+        le=1024,
+        description="审查补全的输出 token 上限",
+    )
+    auto_review_provider: Optional[str] = Field(
+        default=None,
+        description=(
+            "审查专用 provider 名，必须是不开启思考的快速模型。"
+            "开启 auto_review 时必填；不会回退到当前会话模型"
+        ),
+    )
+
+
 class Config(BaseModel):
     """应用配置"""
 
@@ -1577,6 +1608,10 @@ class Config(BaseModel):
     )
     storage: StorageConfig = Field(default_factory=StorageConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
+    permissions: PermissionsConfig = Field(
+        default_factory=PermissionsConfig,
+        description="越界审批：人类确认或内核 auto-review",
+    )
     tools: ToolsConfig = Field(
         default_factory=ToolsConfig,
         description="工具模板与初始暴露配置",
@@ -2128,7 +2163,9 @@ def resolve_runtime_providers_path(config_path: Optional[Path] = None) -> Path:
             if pd:
                 providers_dir_raw = str(pd).strip() or None
     except Exception as exc:  # noqa: BLE001
-        logger.debug("resolve_runtime_providers_path: read %s failed: %s", cfg_path, exc)
+        logger.debug(
+            "resolve_runtime_providers_path: read %s failed: %s", cfg_path, exc
+        )
 
     if providers_dir_raw:
         resolved = _resolve_llm_providers_dir(providers_dir_raw, cfg_path)
@@ -2139,7 +2176,9 @@ def resolve_runtime_providers_path(config_path: Optional[Path] = None) -> Path:
         if resolved is not None:
             return resolved / RUNTIME_PROVIDERS_FILENAME
 
-    return (cfg_path.parent / "llm" / "providers.d" / RUNTIME_PROVIDERS_FILENAME).resolve()
+    return (
+        cfg_path.parent / "llm" / "providers.d" / RUNTIME_PROVIDERS_FILENAME
+    ).resolve()
 
 
 def persist_runtime_provider(

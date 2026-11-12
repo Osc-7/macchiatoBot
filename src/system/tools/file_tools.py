@@ -16,17 +16,17 @@ from typing import Any, Awaitable, Callable, Optional, Tuple
 from agent_core.agent.session_capabilities import (
     resolve_session_capabilities_from_exec_ctx,
 )
-from agent_core.remote.pathmap import normalize_remote_workspace_relative_path
-from agent_core.remote.worker_registry import get_remote_worker_registry
-from agent_core.remote.workspace_state import get_remote_workspace_state
-from agent_core.permissions.broker import PathGrant, PermissionBroker, PermissionRequest
-from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
-from agent_core.config import Config, FileToolsConfig, get_config
 from agent_core.agent.session_paths import expand_user_path_str_for_session
 from agent_core.agent.tool_path_resolution import (
     resolve_path_string_for_tool,
     resolve_workspace_root_for_exec_ctx,
 )
+from agent_core.config import Config, FileToolsConfig, get_config
+from agent_core.permissions.broker import PathGrant, PermissionBroker, PermissionRequest
+from agent_core.remote.pathmap import normalize_remote_workspace_relative_path
+from agent_core.remote.worker_registry import get_remote_worker_registry
+from agent_core.remote.workspace_state import get_remote_workspace_state
+from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
 from agent_core.tools.permission_path_infer import (
     infer_readable_prefix_from_details,
     infer_writable_prefix_from_details,
@@ -124,11 +124,11 @@ def _redirect_memory_md_if_needed(path_str: str, exec_ctx: dict, config: Config)
     try:
         if getattr(config.command_tools, "workspace_isolation_enabled", False):
             return _MEMORY_MD_WORKSPACE_RELATIVE
-        from agent_core.config import MemoryConfig
         from agent_core.agent.memory_paths import (
             effective_memory_namespace_from_execution_context,
             resolve_memory_owner_paths,
         )
+        from agent_core.config import MemoryConfig
 
         src, uid = effective_memory_namespace_from_execution_context(exec_ctx)
         mem_cfg = getattr(config, "memory", None) or MemoryConfig()
@@ -162,6 +162,8 @@ def _resolve_mutation_path_for_file_tool(
     exec_ctx: dict,
     ft_cfg: FileToolsConfig,
     config: Config,
+    *,
+    operation_grants: tuple[PathGrant, ...] = (),
 ) -> tuple[Optional[Path], Optional[str]]:
     """
     解析写入/修改路径。开启工作区隔离时，仅允许当前 frontend/user 的工作区内路径。
@@ -174,6 +176,9 @@ def _resolve_mutation_path_for_file_tool(
     if getattr(config.command_tools, "workspace_isolation_enabled", False):
         caps = resolve_session_capabilities_from_exec_ctx(config, exec_ctx)
         allowed = list(caps.writable_roots)
+        allowed.extend(
+            Path(g.path_prefix) for g in operation_grants if g.access_mode == "write"
+        )
         if not any(_is_path_within_root(resolved, r) for r in allowed):
             return None, (
                 "文件写入/修改仅允许在当前工作区、临时目录或可写白名单内（含 canonical memory）"
@@ -186,6 +191,8 @@ def _resolve_read_path_for_file_tool(
     exec_ctx: dict,
     ft_cfg: FileToolsConfig,
     config: Config,
+    *,
+    operation_grants: tuple[PathGrant, ...] = (),
 ) -> tuple[Optional[Path], Optional[str]]:
     """解析读取路径。隔离模式下，普通租户仅允许读自己的 owner root、tmp、memory 与审批白名单。"""
     resolved, err = resolve_path_string_for_tool(
@@ -197,6 +204,7 @@ def _resolve_read_path_for_file_tool(
         return resolved, None
     caps = resolve_session_capabilities_from_exec_ctx(config, exec_ctx)
     allowed = list(caps.readable_roots)
+    allowed.extend(Path(g.path_prefix) for g in operation_grants)
     if not any(_is_path_within_root(resolved, r) for r in allowed):
         return None, (
             "文件读取仅允许在当前用户根目录、临时目录、canonical memory 或已批准白名单内；"
@@ -250,7 +258,7 @@ async def _request_file_path_permission(
     summary: str,
     exec_ctx: dict,
     config: Config,
-) -> Optional[ToolResult]:
+) -> tuple[tuple[PathGrant, ...], Optional[ToolResult]]:
     grant = _infer_path_grant(
         path_str=path_str,
         access_mode=access_mode,
@@ -258,7 +266,7 @@ async def _request_file_path_permission(
         config=config,
     )
     if grant is None:
-        return ToolResult(
+        return (), ToolResult(
             success=False,
             error="FORBIDDEN_PATH",
             message="无法推断可申请的人类授权路径前缀",
@@ -276,8 +284,8 @@ async def _request_file_path_permission(
         )
     )
     if result.allowed:
-        return None
-    return ToolResult(
+        return tuple(result.applied_grants), None
+    return (), ToolResult(
         success=False,
         error=result.error or "PERMISSION_DENIED",
         message=result.message or "人类未批准该文件操作",
@@ -520,19 +528,25 @@ class ReadFileTool(BaseTool):
         )
         if err:
             if _is_authorizable_path_error(err):
-                permission_result = await _request_file_path_permission(
-                    tool_name="read_file",
-                    kind="file_read",
-                    path_str=path_str,
-                    access_mode="read",
-                    summary=f"读取工作区外文件: {path_str}",
-                    exec_ctx=exec_ctx,
-                    config=self._config,
+                operation_grants, permission_result = (
+                    await _request_file_path_permission(
+                        tool_name="read_file",
+                        kind="file_read",
+                        path_str=path_str,
+                        access_mode="read",
+                        summary=f"读取工作区外文件: {path_str}",
+                        exec_ctx=exec_ctx,
+                        config=self._config,
+                    )
                 )
                 if permission_result is not None:
                     return permission_result
                 resolved, err = _resolve_read_path_for_file_tool(
-                    path_str, exec_ctx, self._ft_config, self._config
+                    path_str,
+                    exec_ctx,
+                    self._ft_config,
+                    self._config,
+                    operation_grants=operation_grants,
                 )
                 if err is None and resolved is not None:
                     pass
@@ -832,19 +846,25 @@ class WriteFileTool(BaseTool):
         )
         if err:
             if _is_authorizable_path_error(err):
-                permission_result = await _request_file_path_permission(
-                    tool_name="write_file",
-                    kind="file_write",
-                    path_str=path_str,
-                    access_mode="write",
-                    summary=f"写入工作区外文件: {path_str}，共 {len(str(content))} 字符",
-                    exec_ctx=exec_ctx,
-                    config=self._config,
+                operation_grants, permission_result = (
+                    await _request_file_path_permission(
+                        tool_name="write_file",
+                        kind="file_write",
+                        path_str=path_str,
+                        access_mode="write",
+                        summary=f"写入工作区外文件: {path_str}，共 {len(str(content))} 字符",
+                        exec_ctx=exec_ctx,
+                        config=self._config,
+                    )
                 )
                 if permission_result is not None:
                     return permission_result
                 resolved, err = _resolve_mutation_path_for_file_tool(
-                    path_str, exec_ctx, self._ft_config, self._config
+                    path_str,
+                    exec_ctx,
+                    self._ft_config,
+                    self._config,
+                    operation_grants=operation_grants,
                 )
                 if err is not None or resolved is None:
                     return ToolResult(
@@ -1322,19 +1342,25 @@ class ModifyFileTool(BaseTool):
         )
         if err:
             if _is_authorizable_path_error(err):
-                permission_result = await _request_file_path_permission(
-                    tool_name="modify_file",
-                    kind="file_write",
-                    path_str=path_str,
-                    access_mode="write",
-                    summary=f"修改工作区外文件: {path_str}",
-                    exec_ctx=exec_ctx,
-                    config=self._config,
+                operation_grants, permission_result = (
+                    await _request_file_path_permission(
+                        tool_name="modify_file",
+                        kind="file_write",
+                        path_str=path_str,
+                        access_mode="write",
+                        summary=f"修改工作区外文件: {path_str}",
+                        exec_ctx=exec_ctx,
+                        config=self._config,
+                    )
                 )
                 if permission_result is not None:
                     return permission_result
                 resolved, err = _resolve_mutation_path_for_file_tool(
-                    path_str, exec_ctx, self._ft_config, self._config
+                    path_str,
+                    exec_ctx,
+                    self._ft_config,
+                    self._config,
+                    operation_grants=operation_grants,
                 )
                 if err is not None or resolved is None:
                     return ToolResult(

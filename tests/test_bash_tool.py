@@ -170,6 +170,12 @@ class TestBashSecurity:
         v = sec.check("eval 'rm -rf /'")
         assert v.needs_confirmation
 
+    def test_unclosed_quote_does_not_raise(self):
+        sec = self._sec()
+        v = sec.check("""python3 -c "print('shutdown""")
+        assert v.needs_confirmation
+        assert "shutdown" in " ".join(v.risk_reasons)
+
     def test_eval_in_filename_not_flagged(self):
         sec = self._sec()
         for cmd in [

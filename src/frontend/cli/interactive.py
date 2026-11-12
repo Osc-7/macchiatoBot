@@ -9,24 +9,24 @@ import inspect
 import json
 import os
 import shlex
+import shutil
 import signal
 import sys
-import shutil
 import threading
 import time
 from typing import Any, List, Optional
 
 from agent_core.interfaces import AgentHooks, AgentRunInput
-from system.automation.repositories import _automation_base_dir
 from agent_core.utils.cli_style import (
+    accent,
     hint,
     label,
-    accent,
-    t,
     prompt_prefix,
-    thin_separator,
     status_bar,
+    t,
+    thin_separator,
 )
+from system.automation.repositories import _automation_base_dir
 
 _PromptSession: Any = None
 HTML: Any = None
@@ -96,12 +96,16 @@ def print_help():
 
 - `/quit` / `exit` &nbsp;&nbsp;退出程序
 - `/clear` &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;清空对话历史
+- `/goal` &nbsp;列出当前 Agent 工作目标（`/goal list` 相同）
 - `/goal <instruction>` &nbsp;创建 Agent 工作目标并开始执行
-- `/goal list` &nbsp;列出当前活跃目标
-- `/compress [N]` &nbsp;&nbsp;主动折叠上下文为摘要；可选 `N` 指定保留最近几轮
+- `/compact [N]` &nbsp;&nbsp;主动折叠上下文为摘要（`/compress` 仍可用）；可选 `N` 指定保留最近几轮
 - `/help` &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;显示此帮助
 - `/usage` / `/stats` &nbsp;&nbsp;本会话 token 用量
 - `/interrupt` / `/cancel` / `/stop` &nbsp;&nbsp;中断当前正在执行的内核任务
+- `/retry` / `/continue` &nbsp;&nbsp;暂停之后让模型从中断处继续
+- `/status` &nbsp;&nbsp;会话、模型、审批，以及是否仍在执行
+- `/context` &nbsp;&nbsp;当前上下文占了多少窗口
+- `/tasks` &nbsp;&nbsp;列出待办
 - `/session` &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;显示当前会话
 - `/session whoami` &nbsp;显示当前 user/source/session
 - `/session list` &nbsp;列出当前已加载会话
@@ -117,8 +121,12 @@ def print_help():
 - `/remote-use <login> [path] [--profile dev]` &nbsp;&nbsp;切换到远程工作区模式
 - `/remote-status` &nbsp;&nbsp;查看当前远程工作区状态
 - `/remote-release` &nbsp;&nbsp;释放远程工作区，恢复云端工作区
-- `/skill` &nbsp;&nbsp;列出当前工作区可用技能
-- `/skill <name>` &nbsp;&nbsp;强制加载技能（等同 load_skill；参数一律当技能名）
+- `/schedule` &nbsp;&nbsp;列出当前会话定时唤醒和全部定时任务
+- `/wake` &nbsp;&nbsp;只列出当前会话的 schedule_wake
+- `/jobs` / `/cron` &nbsp;&nbsp;只列出定时任务
+- `/mcp` &nbsp;&nbsp;列出已声明的 MCP（`/mcp list` 相同）
+- `/skill` / `/skill list` &nbsp;&nbsp;列出当前工作区可用技能
+- `/skill <name>` &nbsp;&nbsp;强制加载技能（等同 load_skill）
 - `/dangerously on|off|status` &nbsp;&nbsp;切换危险放行模式（跳过人工审批）
 
 ## 示例对话
@@ -140,12 +148,16 @@ def print_help():
         print("可用命令:")
         print("  /quit 或 exit        退出程序")
         print("  /clear               清空对话历史")
+        print("  /goal                列出当前 Agent 工作目标")
         print("  /goal <instruction>  创建 Agent 工作目标并开始执行")
-        print("  /goal list           列出当前活跃目标")
-        print("  /compress [N]        主动折叠上下文为摘要（可选 N 指定保留最近几轮）")
+        print("  /compact [N]         主动折叠上下文为摘要（/compress 仍可用）")
         print("  /help                显示此帮助")
         print("  /usage 或 /stats     本会话 token 用量")
         print("  /interrupt           中断当前正在执行的内核任务")
+        print("  /retry               暂停之后让模型从中断处继续")
+        print("  /status              会话、模型、审批和是否在执行")
+        print("  /context             上下文窗口占用")
+        print("  /tasks               列出待办")
         print("  /session             查看当前会话")
         print("  /session whoami")
         print("  /session list")
@@ -157,9 +169,14 @@ def print_help():
         print("  /remote-use          切换到远程工作区")
         print("  /remote-status       查看远程工作区状态")
         print("  /remote-release      释放远程工作区")
-        print("  /skill               列出可用技能")
+        print("  /schedule            列出定时唤醒和定时任务")
+        print("  /wake                只列出当前会话的定时唤醒")
+        print("  /jobs 或 /cron       只列出定时任务")
+        print("  /mcp                 列出已声明的 MCP")
+        print("  /skill               列出可用技能（/skill list 相同）")
         print("  /skill <name>        强制加载技能（等同 load_skill）")
-        print("  /dangerously         切换危险放行模式")
+        print("  /ask /auto /yolo     切换审批：人工 / 快速审查 / 跳过审批")
+        print("  /mode status         查看当前审批模式")
         print()
         print("示例对话:")
         print("  • 明天下午3点有个团队会议")
@@ -200,7 +217,9 @@ def print_token_usage_data(u: dict):
     miss = int(u.get("prompt_cache_miss_tokens") or 0)
     cache_md = ""
     if hit > 0 or miss > 0:
-        cache_md = f"\n- **输入缓存命中 token**: `{hit}`\n- **输入缓存未命中 token**: `{miss}`"
+        cache_md = (
+            f"\n- **输入缓存命中 token**: `{hit}`\n- **输入缓存未命中 token**: `{miss}`"
+        )
 
     md = f"""
 # Token 用量统计
@@ -282,7 +301,9 @@ def _print_compress_result(res: dict) -> None:
         print("  上下文压缩")
         print("=" * 50)
         print(f"  状态:           {status}")
-        print(f"  消息数:         {before} → {after}（保留 {int(res.get('kept', after))} 条）")
+        print(
+            f"  消息数:         {before} → {after}（保留 {int(res.get('kept', after))} 条）"
+        )
         print(f"  摘要长度:       {summary_chars} 字符")
         print(f"  触发时上下文:   {cur_tokens:,} token  /  阈值 {threshold:,} token")
         print(f"  当前模型:       {model}")
@@ -752,23 +773,19 @@ async def run_interactive_loop(agent: Any) -> str:
                 print(thin_separator())
                 continue
 
-            if cmd_lower.split()[:1] == ["compress"]:
+            if cmd_lower.split()[:1] in (["compact"], ["compress"]):
                 parts_c = cmd_text.strip().split()
                 keep_arg: Optional[int] = None
                 if len(parts_c) >= 2:
                     try:
                         keep_arg = max(1, int(parts_c[1]))
                     except (TypeError, ValueError):
-                        print(
-                            hint(
-                                "  用法: /compress [N]   N 为保留最近几轮（正整数）"
-                            )
-                        )
+                        print(hint("  用法: /compact [N]   N 为保留最近几轮（正整数）"))
                         print(thin_separator())
                         continue
                 fn = getattr(agent, "compress_context", None)
                 if not callable(fn):
-                    print(hint("  当前 agent 不支持 /compress 指令。"))
+                    print(hint("  当前 agent 不支持 /compact 指令。"))
                     print(thin_separator())
                     continue
                 try:
@@ -785,18 +802,13 @@ async def run_interactive_loop(agent: Any) -> str:
                 parts_g = cmd_text.strip().split(maxsplit=1)
                 sub_g = parts_g[1].strip() if len(parts_g) > 1 else ""
                 sub_gl = sub_g.lower()
-                if not sub_g or sub_gl in ("help", "-h", "?"):
+                if sub_gl in ("help", "-h", "?"):
+                    print(hint("  /goal                列出当前活跃目标"))
                     print(hint("  /goal <instruction>  创建目标并开始执行"))
-                    print(hint("  /goal list           列出活跃目标"))
                     print(thin_separator())
                     continue
-                create_fn = getattr(agent, "create_goal", None)
-                list_fn = getattr(agent, "list_goals", None)
-                if not callable(create_fn):
-                    print(hint("  当前 agent 不支持 /goal（需连接 daemon IPC）。"))
-                    print(thin_separator())
-                    continue
-                if sub_gl in ("list", "ls"):
+                if not sub_g or sub_gl in ("list", "ls"):
+                    list_fn = getattr(agent, "list_goals", None)
                     if not callable(list_fn):
                         print(hint("  当前 agent 不支持 /goal list。"))
                         print(thin_separator())
@@ -807,20 +819,15 @@ async def run_interactive_loop(agent: Any) -> str:
                         print(accent("  列出目标失败: ") + str(exc))
                         print(thin_separator())
                         continue
-                    goals = (res or {}).get("goals") if isinstance(res, dict) else []
-                    if not goals:
-                        print(hint("  当前没有活跃的 Agent 目标。"))
-                    else:
-                        print(hint("  当前 Agent 目标："))
-                        for g in goals:
-                            if not isinstance(g, dict):
-                                continue
-                            print(
-                                hint(
-                                    f"    - {g.get('id', '—')} [{g.get('status', '?')}] "
-                                    f"{g.get('title', '')}"
-                                )
-                            )
+                    from frontend.feishu.slash_commands import _format_goal_list_result
+
+                    for line in _format_goal_list_result(res or {}).splitlines():
+                        print(hint(f"  {line}" if line else ""))
+                    print(thin_separator())
+                    continue
+                create_fn = getattr(agent, "create_goal", None)
+                if not callable(create_fn):
+                    print(hint("  当前 agent 不支持 /goal（需连接 daemon IPC）。"))
                     print(thin_separator())
                     continue
                 try:
@@ -831,7 +838,9 @@ async def run_interactive_loop(agent: Any) -> str:
                     continue
                 if isinstance(res, dict) and res.get("goal"):
                     g = res["goal"]
-                    print(hint(f"  已创建目标 {g.get('id', '—')}: {g.get('title', '')}"))
+                    print(
+                        hint(f"  已创建目标 {g.get('id', '—')}: {g.get('title', '')}")
+                    )
                     if res.get("autostart_queued"):
                         print(hint("  Agent 已开始执行此目标。"))
                 else:
@@ -886,7 +895,13 @@ async def run_interactive_loop(agent: Any) -> str:
                     print(hint("  当前 agent 不支持远程工作区指令。"))
                 else:
                     state = res.get("state") if isinstance(res, dict) else None
-                    print(hint(_format_remote_state_cli(state if isinstance(state, dict) else {})))
+                    print(
+                        hint(
+                            _format_remote_state_cli(
+                                state if isinstance(state, dict) else {}
+                            )
+                        )
+                    )
                 print(thin_separator())
                 continue
 
@@ -900,7 +915,9 @@ async def run_interactive_loop(agent: Any) -> str:
                 if res is None:
                     print(hint("  当前 agent 不支持远程工作区指令。"))
                 else:
-                    released = bool(res.get("released")) if isinstance(res, dict) else False
+                    released = (
+                        bool(res.get("released")) if isinstance(res, dict) else False
+                    )
                     if released:
                         note = ""
                         if isinstance(res, dict):
@@ -932,15 +949,29 @@ async def run_interactive_loop(agent: Any) -> str:
                 if state is None:
                     print(hint("  当前 agent 不支持远程工作区指令。"))
                 else:
-                    print(hint(_format_remote_state_cli(state if isinstance(state, dict) else {})))
+                    print(
+                        hint(
+                            _format_remote_state_cli(
+                                state if isinstance(state, dict) else {}
+                            )
+                        )
+                    )
                 print(thin_separator())
                 continue
 
             if cmd_lower == "skill" or cmd_lower.startswith("skill "):
                 skill_name = (
-                    cmd_text.split(maxsplit=1)[1].strip() if " " in cmd_text.strip() else ""
+                    cmd_text.split(maxsplit=1)[1].strip()
+                    if " " in cmd_text.strip()
+                    else ""
                 )
-                if not skill_name:
+                skill_l = skill_name.lower()
+                if skill_l in ("help", "-h", "?"):
+                    print(hint("  /skill 或 /skill list  列出技能"))
+                    print(hint("  /skill <name>          强制加载"))
+                    print(thin_separator())
+                    continue
+                if not skill_name or skill_l in ("list", "ls"):
                     try:
                         res = await _call_method("list_skills")
                     except Exception as exc:
@@ -982,44 +1013,46 @@ async def run_interactive_loop(agent: Any) -> str:
                 print(thin_separator())
                 continue
 
-            # ── /dangerously ────────────────────────────────────────────
-            if cmd_lower.split()[:1] in (["dangerously"], ["danger"], ["dangerous"]):
-                parts_d = cmd_text.strip().split()
-                action = parts_d[1].strip().lower() if len(parts_d) > 1 else "status"
-                if action not in {"on", "off", "status"}:
-                    print(hint("  用法: /dangerously on|off|status"))
+            # ── /ask /auto /yolo /mode /dangerously ─────────────────────
+            if cmd_lower.split()[:1] in (
+                ["ask"],
+                ["auto"],
+                ["yolo"],
+                ["mode"],
+                ["dangerously"],
+                ["danger"],
+                ["dangerous"],
+            ):
+                from frontend.feishu.slash_commands import (
+                    _handle_permission_mode_command,
+                )
+
+                class _CliPermClient:
+                    def __init__(self, call):
+                        self._call = call
+                        self.feishu_open_id = ""
+                        self.feishu_user_id = ""
+                        self.username = ""
+                        self.allow_dangerous_toggle = True
+
+                    async def set_dangerous_mode(self, *, enabled: bool):
+                        return await self._call("set_dangerous_mode", enabled=enabled)
+
+                    async def get_review_mode(self):
+                        return await self._call("get_review_mode")
+
+                    async def set_review_mode(self, *, mode: str):
+                        return await self._call("set_review_mode", mode=mode)
+
+                handled_perm, reply_perm = await _handle_permission_mode_command(
+                    _CliPermClient(_call_method),
+                    cmd_lower.split()[0],
+                    cmd_text.strip().split(),
+                )
+                if handled_perm:
+                    print(hint(f"  {reply_perm}"))
                     print(thin_separator())
                     continue
-                try:
-                    if action == "status":
-                        status = await _call_method("get_dangerous_mode")
-                    else:
-                        status = await _call_method("set_dangerous_mode", enabled=(action == "on"))
-                except Exception as exc:
-                    print(accent(f"  查询/切换失败: {exc}"))
-                    print(thin_separator())
-                    continue
-                if not isinstance(status, dict):
-                    print(hint("  当前 agent 不支持 dangerous mode 指令。"))
-                    print(thin_separator())
-                    continue
-                enabled_now = bool(status.get("dangerous_mode_enabled"))
-                sid = str(status.get("session_id") or getattr(agent, "active_session_id", ""))
-                if enabled_now:
-                    msg = (
-                        "Dangerous mode is ENABLED.\n"
-                        "Human approval is bypassed for permission checks in this session.\n"
-                        f"Session: {sid}"
-                    )
-                else:
-                    msg = (
-                        "Dangerous mode is DISABLED.\n"
-                        "Human approval is required again.\n"
-                        f"Session: {sid}"
-                    )
-                print(hint(f"  {msg}"))
-                print(thin_separator())
-                continue
 
             # ── /new [id] ───────────────────────────────────────────────
             if cmd_lower.split()[:1] == ["new"]:
@@ -1118,11 +1151,7 @@ async def run_interactive_loop(agent: Any) -> str:
                     if not models:
                         print(hint("  未找到可用 provider。"))
                     else:
-                        print(
-                            hint(
-                                    "* = Current active model  |  V = vision_provider"
-                                )
-                        )
+                        print(hint("* = Current active model  |  V = vision_provider"))
                         print(
                             hint(
                                 "Usage: /model <model name> (e.g., /model Qwen3.5 Plus)"
@@ -1136,11 +1165,7 @@ async def run_interactive_loop(agent: Any) -> str:
                         print()
                         h_show = "Model Name"
                         h_cap = "Capabilities"
-                        print(
-                            hint(
-                                f"    {'':2}{'':2}  {h_show:<42} {h_cap}"
-                            )
-                        )
+                        print(hint(f"    {'':2}{'':2}  {h_show:<42} {h_cap}"))
                         for m in models:
                             mark = " *" if m.get("is_active") else "  "
                             vp = " V" if m.get("is_vision_provider") else "  "
@@ -1156,11 +1181,7 @@ async def run_interactive_loop(agent: Any) -> str:
                             if m.get("function_calling"):
                                 caps_bits.append("tools")
                             cap_s = ",".join(caps_bits) if caps_bits else "—"
-                            print(
-                                hint(
-                                    f"   {mark}{vp}  {display:<42} {cap_s}"
-                                )
-                            )
+                            print(hint(f"   {mark}{vp}  {display:<42} {cap_s}"))
                     print(thin_separator())
                     continue
                 target = sub
@@ -1182,6 +1203,50 @@ async def run_interactive_loop(agent: Any) -> str:
                     )
                 else:
                     print(hint(f"  已请求切换至: {target}"))
+                print(thin_separator())
+                continue
+
+            if cmd_lower in ("retry", "continue"):
+                from frontend.feishu.slash_commands import CONTINUE_AFTER_PAUSE_TEXT
+
+                queue = await _call_method("terminal_queue")
+                inflight = (
+                    queue.get("inflight_sessions") if isinstance(queue, dict) else {}
+                )
+                sid = str(getattr(agent, "active_session_id", "") or "")
+                if (
+                    sid
+                    and isinstance(inflight, dict)
+                    and int(inflight.get(sid, 0) or 0) > 0
+                ):
+                    print(hint("  当前会话还在执行。先 /stop，再 /retry。"))
+                    print(thin_separator())
+                    continue
+                print(hint("  让模型从中断处继续。"))
+                user_input = CONTINUE_AFTER_PAUSE_TEXT
+                is_slash_cmd = False
+
+            if is_slash_cmd:
+                from frontend.feishu.slash_commands import try_handle_slash_command
+
+                try:
+                    handled_slash, reply_slash = await try_handle_slash_command(
+                        agent, raw_input
+                    )
+                except Exception as exc:
+                    print(accent(f"  命令失败: {exc}"))
+                    print(thin_separator())
+                    continue
+                if handled_slash:
+                    text = (reply_slash or "").strip()
+                    if text:
+                        for line in text.splitlines():
+                            print(hint(f"  {line}" if line else ""))
+                    print(thin_separator())
+                    continue
+                unknown = cmd_text.split()[0] if cmd_text else ""
+                print(hint(f"  未知命令: /{unknown}"))
+                print(hint("  输入 /help 查看可用命令。"))
                 print(thin_separator())
                 continue
 
@@ -1317,12 +1382,7 @@ async def run_interactive_loop(agent: Any) -> str:
 
                 def on_stream_delta(delta: str) -> None:
                     """每段 LLM 输出都是正式回复，Rich Live Markdown 流式渲染。"""
-                    nonlocal \
-                        stream_started, \
-                        stream_buffer, \
-                        live, \
-                        last_render_ts, \
-                        last_text_output_ts
+                    nonlocal stream_started, stream_buffer, live, last_render_ts, last_text_output_ts
                     if not delta:
                         return
                     stream_buffer += delta
@@ -1407,8 +1467,22 @@ async def run_interactive_loop(agent: Any) -> str:
                         ok = "成功" if event.get("success") else "失败"
                         msg = _short(event.get("message", ""))
                         ms = event.get("duration_ms")
+                        review_decision = str(event.get("review_decision") or "")
+                        review_label = {
+                            "allow": "审查放行",
+                            "deny": "审查拒绝",
+                            "timeout": "审查超时",
+                            "error": "审查失败",
+                            "oversize": "需人工审查",
+                        }.get(review_decision, "")
+                        review_note = ""
+                        if review_label:
+                            rationale = _short(event.get("review_rationale", ""))
+                            review_note = f" [{review_label}] {rationale}".rstrip()
                         _print_with_spinner(
-                            hint(f"  → 工具结果: {name} {ok}（{ms}ms） {msg}")
+                            hint(
+                                f"  → 工具结果: {name} {ok}（{ms}ms）{review_note} {msg}"
+                            )
                         )
                     elif event_type == "chat_history_summarized":
                         _flush_reasoning_buffer()
@@ -1460,11 +1534,20 @@ async def run_interactive_loop(agent: Any) -> str:
                         print(hint(f"  Q{qi + 1}: {text}"))
                         if isinstance(options, list) and options:
                             for oi, opt in enumerate(options):
-                                opt_label = str(opt.get("label") or opt.get("value") or f"{oi}")
-                                opt_text = str(opt.get("text") or opt.get("label") or "")
-                                print(hint(f"    [{oi}] {opt_label}") + (
-                                    f" - {opt_text}" if opt_text and opt_text != opt_label else ""
-                                ))
+                                opt_label = str(
+                                    opt.get("label") or opt.get("value") or f"{oi}"
+                                )
+                                opt_text = str(
+                                    opt.get("text") or opt.get("label") or ""
+                                )
+                                print(
+                                    hint(f"    [{oi}] {opt_label}")
+                                    + (
+                                        f" - {opt_text}"
+                                        if opt_text and opt_text != opt_label
+                                        else ""
+                                    )
+                                )
                             opt_range = f"0-{len(options) - 1}"
                         else:
                             opt_range = "无选项"
@@ -1476,32 +1559,42 @@ async def run_interactive_loop(agent: Any) -> str:
                             except (EOFError, KeyboardInterrupt):
                                 choice = "q"
                             if choice.lower() == "q":
-                                answers_out.append({
-                                    "question_id": qid,
-                                    "selected_option": None,
-                                    "custom_text": None,
-                                })
+                                answers_out.append(
+                                    {
+                                        "question_id": qid,
+                                        "selected_option": None,
+                                        "custom_text": None,
+                                    }
+                                )
                                 break
                             if isinstance(options, list) and options:
                                 try:
                                     idx = int(choice)
                                     if 0 <= idx < len(options):
                                         sel = options[idx]
-                                        val = str(sel.get("value") or sel.get("label") or f"{idx}")
-                                        answers_out.append({
-                                            "question_id": qid,
-                                            "selected_option": val,
-                                            "custom_text": None,
-                                        })
+                                        val = str(
+                                            sel.get("value")
+                                            or sel.get("label")
+                                            or f"{idx}"
+                                        )
+                                        answers_out.append(
+                                            {
+                                                "question_id": qid,
+                                                "selected_option": val,
+                                                "custom_text": None,
+                                            }
+                                        )
                                         break
                                 except (TypeError, ValueError):
                                     pass
                             if allow_custom and choice:
-                                answers_out.append({
-                                    "question_id": qid,
-                                    "selected_option": None,
-                                    "custom_text": choice,
-                                })
+                                answers_out.append(
+                                    {
+                                        "question_id": qid,
+                                        "selected_option": None,
+                                        "custom_text": choice,
+                                    }
+                                )
                                 break
                             print(hint("    无效输入，请重试。"))
                         print()
@@ -1578,9 +1671,11 @@ async def run_interactive_loop(agent: Any) -> str:
                         if choice in ("y", "yes"):
                             persist = False
                             try:
-                                persist_in = _prompt_sync(
-                                    "  是否持久化该路径授权? [y/N]: "
-                                ).strip().lower()
+                                persist_in = (
+                                    _prompt_sync("  是否持久化该路径授权? [y/N]: ")
+                                    .strip()
+                                    .lower()
+                                )
                                 persist = persist_in in ("y", "yes")
                             except (EOFError, KeyboardInterrupt):
                                 pass
@@ -1619,6 +1714,7 @@ async def run_interactive_loop(agent: Any) -> str:
                         print(hint("    无效输入，请重试。"))
 
                 is_processing = True
+
                 def on_workspace_notice(message: str) -> None:
                     text = (message or "").strip()
                     if not text:
@@ -1642,9 +1738,7 @@ async def run_interactive_loop(agent: Any) -> str:
                 )
                 _raw_result = await processing_task
                 resp_text = getattr(_raw_result, "output_text", None)
-                response = (
-                    resp_text if isinstance(resp_text, str) else str(_raw_result)
-                )
+                response = resp_text if isinstance(resp_text, str) else str(_raw_result)
                 _stop_spinner()
                 _flush_reasoning_buffer()
                 if spinner_task is not None:

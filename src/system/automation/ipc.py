@@ -76,6 +76,40 @@ def _ipc_error_info(exc: BaseException) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _scheduled_job_briefs(
+    *, enabled_only: bool = False, limit: int = 100
+) -> List[Dict[str, Any]]:
+    """JobDefinition 仓库的紧凑列表，供 /schedule 与 IPC 使用。"""
+    from system.automation.calendar import schedule_fields_for_job
+    from system.automation.repositories import JobDefinitionRepository
+
+    items = JobDefinitionRepository().get_all()
+    if enabled_only:
+        items = [job for job in items if job.enabled]
+    items.sort(key=lambda job: job.updated_at, reverse=True)
+    items = items[: max(1, int(limit))]
+    briefs: List[Dict[str, Any]] = []
+    for job in items:
+        fields = schedule_fields_for_job(job)
+        payload = job.payload_template if isinstance(job.payload_template, dict) else {}
+        text = str(payload.get("instruction") or payload.get("name") or "")
+        text = " ".join(text.split())
+        if len(text) > 80:
+            text = text[:77] + "…"
+        briefs.append(
+            {
+                "job_name": job.job_name,
+                "enabled": bool(job.enabled),
+                "job_type": job.job_type,
+                "schedule_desc": fields["schedule_desc"],
+                "next_run_at": fields["next_run_at"],
+                "remaining_runs": fields["remaining_runs"],
+                "instruction_preview": text,
+            }
+        )
+    return briefs
+
+
 def default_socket_path() -> str:
     test_dir = os.environ.get("SCHEDULE_AGENT_TEST_DATA_DIR")
     if test_dir:
@@ -586,6 +620,64 @@ class AutomationIPCServer:
             )
             return result
 
+        if method == "list_scheduled_wakes":
+            from agent_core.tools.agent_wake import list_wakes
+
+            items = [
+                wake
+                for wake in list_wakes(session_id=active_session)
+                if not wake.get("fired")
+            ]
+            return {
+                "wakes": items,
+                "count": len(items),
+                "session_id": active_session,
+            }
+
+        if method == "list_scheduled_jobs":
+            enabled_only = bool(params.get("enabled_only", False))
+            limit_raw = params.get("limit", 100)
+            try:
+                limit = max(1, int(limit_raw))
+            except (TypeError, ValueError):
+                limit = 100
+            jobs = _scheduled_job_briefs(enabled_only=enabled_only, limit=limit)
+            return {"jobs": jobs, "total_returned": len(jobs)}
+
+        if method == "list_user_tasks":
+            query_type = str(params.get("query_type") or "todo").strip().lower()
+            if query_type not in {"todo", "completed", "overdue", "all"}:
+                query_type = "todo"
+            from system.tools.storage_tools import GetTasksTool
+
+            result = await GetTasksTool().execute(query_type=query_type)
+            tasks = result.data if isinstance(result.data, list) else []
+            briefs: List[Dict[str, Any]] = []
+            for task in tasks:
+                row = (
+                    task.model_dump(mode="json")
+                    if hasattr(task, "model_dump")
+                    else task
+                )
+                if not isinstance(row, dict):
+                    continue
+                briefs.append(
+                    {
+                        "id": row.get("id"),
+                        "title": row.get("title"),
+                        "status": str(row.get("status") or ""),
+                        "priority": str(row.get("priority") or ""),
+                        "due_date": row.get("due_date") or "",
+                        "overdue": bool(getattr(task, "is_overdue", False)),
+                    }
+                )
+            return {
+                "ok": bool(result.success),
+                "tasks": briefs,
+                "query_type": query_type,
+                "message": result.message,
+            }
+
         if method == "get_token_usage":
             usage = self._gateway.get_token_usage(session_id=active_session)
             return {"usage": usage}
@@ -688,6 +780,16 @@ class AutomationIPCServer:
 
         if method == "session_get_dangerous_mode":
             return self._gateway.get_dangerous_mode_status(session_id=active_session)
+
+        if method == "session_set_review_mode":
+            mode = str(params.get("mode") or "").strip()
+            return await self._gateway.set_review_mode(
+                mode=mode,
+                session_id=active_session,
+            )
+
+        if method == "session_get_review_mode":
+            return self._gateway.get_review_mode_status(session_id=active_session)
 
         if method == "get_turn_count":
             turn_count = self._gateway.get_turn_count(session_id=active_session)
@@ -1177,6 +1279,32 @@ class AutomationIPCClient:
         )
         return dict(data)
 
+    async def list_scheduled_wakes(self) -> Dict[str, Any]:
+        """列出当前会话尚未触发的 schedule_wake。"""
+        data = await self._request("list_scheduled_wakes", {})
+        return dict(data)
+
+    async def list_scheduled_jobs(
+        self,
+        *,
+        enabled_only: bool = False,
+        limit: int = 100,
+    ) -> Dict[str, Any]:
+        """列出 JobDefinition 仓库里的定时任务。"""
+        data = await self._request(
+            "list_scheduled_jobs",
+            {"enabled_only": enabled_only, "limit": int(limit)},
+        )
+        return dict(data)
+
+    async def list_user_tasks(self, *, query_type: str = "todo") -> Dict[str, Any]:
+        """列出用户待办（与 get_tasks 工具同一份数据）。"""
+        data = await self._request(
+            "list_user_tasks",
+            {"query_type": query_type},
+        )
+        return dict(data)
+
     async def list_models(self) -> List[Dict[str, Any]]:
         """列出 daemon 侧当前 session 可用的 LLM provider。"""
         data = await self._request("model_list", {})
@@ -1264,6 +1392,14 @@ class AutomationIPCClient:
     async def get_dangerous_mode(self) -> Dict[str, Any]:
         """Get dangerous approval-bypass mode for active session."""
         return await self._request("session_get_dangerous_mode", {})
+
+    async def set_review_mode(self, *, mode: str) -> Dict[str, Any]:
+        """Set boundary review mode for the active session: user or auto_review."""
+        return await self._request("session_set_review_mode", {"mode": mode})
+
+    async def get_review_mode(self) -> Dict[str, Any]:
+        """Get boundary review mode and whether yolo bypass is on."""
+        return await self._request("session_get_review_mode", {})
 
     async def get_token_usage(self) -> dict:
         data = await self._request("get_token_usage", {})

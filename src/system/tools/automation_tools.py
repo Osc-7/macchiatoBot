@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import time
+from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from agent_core.config import get_config
+from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
 from system.automation.calendar import (
     ScheduleSpec,
     ScheduleSpecError,
     describe_schedule,
-    effective_spec,
-    next_fire_at_for_job,
     normalize_count,
     normalize_exceptions,
     normalize_ints,
     normalize_times,
     normalize_until,
-    remaining_runs,
+    schedule_fields_for_job,
 )
 from system.automation.repositories import (
     AutomationPolicyRepository,
@@ -28,9 +28,6 @@ from system.automation.repositories import (
 )
 from system.automation.runtime import get_runtime
 from system.automation.types import AutomationPolicy, JobDefinition
-from agent_core.config import get_config
-
-from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
 
 
 class SyncSourcesTool(BaseTool):
@@ -489,8 +486,8 @@ class CreateScheduledJobTool(BaseTool):
                 "2）daily_time/times：基于每天一个或多个固定时间点（HH:MM，本地时区）执行；\n"
                 "3）start_time + interval：从某个起始时间开始，按给定间隔滚动触发。\n\n"
                 "日历限制（仅对 2/3 的循环模式有效，可选）：weekdays（ISO 编号 1=周一…7=周日）、"
-                "month_days（1-31）、months（1-12）。例如「每周一 07:35」= times=\"07:35\" + weekdays=\"1\"；"
-                "「每月 1 号 20:00」= times=\"20:00\" + month_days=\"1\"。\n"
+                'month_days（1-31）、months（1-12）。例如「每周一 07:35」= times="07:35" + weekdays="1"；'
+                '「每月 1 号 20:00」= times="20:00" + month_days="1"。\n'
                 "**要指定星期/月日就用这些参数，不要靠指令里自检日期**——那样任务每天仍会被唤醒一次。\n"
                 "有界规则（可选，叠加在以上任意模式上）：until=到期即停；count=最多触发 N 次；"
                 "skip_dates=跳过指定日期（停课/放假）。学期类任务建议顺手给 until。"
@@ -548,7 +545,7 @@ class CreateScheduledJobTool(BaseTool):
                     name="weekdays",
                     type="string",
                     description=(
-                        "可选：限定星期，逗号分隔的 ISO 编号（1=周一 … 7=周日），例如 \"1\" 或 \"1,4\"。"
+                        '可选：限定星期，逗号分隔的 ISO 编号（1=周一 … 7=周日），例如 "1" 或 "1,4"。'
                         "需要配合 times 或 daily_time 使用。"
                     ),
                     required=False,
@@ -556,13 +553,13 @@ class CreateScheduledJobTool(BaseTool):
                 ToolParameter(
                     name="month_days",
                     type="string",
-                    description="可选：限定每月哪几天（1-31，逗号分隔），例如 \"1\"。需要配合 times 或 daily_time。",
+                    description='可选：限定每月哪几天（1-31，逗号分隔），例如 "1"。需要配合 times 或 daily_time。',
                     required=False,
                 ),
                 ToolParameter(
                     name="months",
                     type="string",
-                    description="可选：限定哪几个月（1-12，逗号分隔），例如 \"3,6,9,12\"。需要配合 times 或 daily_time。",
+                    description='可选：限定哪几个月（1-12，逗号分隔），例如 "3,6,9,12"。需要配合 times 或 daily_time。',
                     required=False,
                 ),
                 ToolParameter(
@@ -593,7 +590,7 @@ class CreateScheduledJobTool(BaseTool):
                     name="skip_dates",
                     type="string",
                     description=(
-                        "可选：跳过的日期，逗号分隔的 YYYY-MM-DD，例如 \"2026-10-21,2026-11-04\"。"
+                        '可选：跳过的日期，逗号分隔的 YYYY-MM-DD，例如 "2026-10-21,2026-11-04"。'
                         "等价日历里的 EXDATE，只对日历规则生效（如某周停课、某天放假）。"
                     ),
                     required=False,
@@ -837,12 +834,15 @@ class CreateScheduledJobTool(BaseTool):
             else:
                 core_mode = self._default_core_mode
         tool_template = (
-            str(kwargs.get("tool_template") or "").strip() or self._default_tool_template
+            str(kwargs.get("tool_template") or "").strip()
+            or self._default_tool_template
         )
         feishu_chat_id = str(exec_ctx.get("feishu_chat_id") or "").strip() or None
         remote_login = str(kwargs.get("remote_login") or "").strip() or None
         remote_path = str(kwargs.get("remote_path") or "").strip() or "~"
-        remote_profile = str(kwargs.get("remote_profile") or "").strip().lower() or "dev"
+        remote_profile = (
+            str(kwargs.get("remote_profile") or "").strip().lower() or "dev"
+        )
         if remote_login is None:
             session_id = str(exec_ctx.get("session_id") or "").strip()
             if session_id:
@@ -858,10 +858,10 @@ class CreateScheduledJobTool(BaseTool):
                     remote_login = (remote_state.login or "").strip() or None
                     if remote_login:
                         remote_path = (
-                            (remote_state.requested_path or remote_state.resolved_path or "~")
-                            .strip()
+                            remote_state.requested_path
+                            or remote_state.resolved_path
                             or "~"
-                        )
+                        ).strip() or "~"
                         remote_profile = (
                             str(remote_state.profile or "dev").strip().lower() or "dev"
                         )
@@ -971,7 +971,11 @@ class CreateScheduledJobTool(BaseTool):
                 **({"start_time": start_time} if start_time is not None else {}),
                 **({"memory_owner": memory_owner} if memory_owner is not None else {}),
                 **({"core_mode": core_mode} if core_mode is not None else {}),
-                **({"tool_template": tool_template} if tool_template is not None else {}),
+                **(
+                    {"tool_template": tool_template}
+                    if tool_template is not None
+                    else {}
+                ),
                 **({"feishu_chat_id": feishu_chat_id} if feishu_chat_id else {}),
                 **({"remote_login": remote_login} if remote_login else {}),
                 **({"remote_path": remote_path} if remote_login else {}),
@@ -1056,20 +1060,7 @@ class ListScheduledJobsTool(BaseTool):
         jobs_payload = []
         for job in items:
             row = job.model_dump(mode="json")
-            try:
-                spec = effective_spec(job)
-                row["schedule_desc"] = describe_schedule(spec)
-                row["remaining_runs"] = remaining_runs(job, spec)
-                try:
-                    tz = ZoneInfo(job.timezone or "Asia/Shanghai")
-                except Exception:
-                    tz = ZoneInfo("Asia/Shanghai")
-                nxt = next_fire_at_for_job(job, datetime.now(tz), tz)
-                row["next_run_at"] = nxt.isoformat() if nxt else None
-            except Exception:
-                row["schedule_desc"] = "unknown"
-                row["remaining_runs"] = None
-                row["next_run_at"] = None
+            row.update(schedule_fields_for_job(job))
             jobs_payload.append(row)
 
         return ToolResult(

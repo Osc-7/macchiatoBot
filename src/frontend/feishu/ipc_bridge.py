@@ -16,7 +16,7 @@ from .client import FeishuClient
 from .feishu_turn_hooks import FeishuTurnHooksController
 from .reply_dispatch import send_feishu_agent_final_reply
 from .session_override import resolve_session_override, set_session_override
-from .slash_commands import try_handle_slash_command
+from .slash_commands import prepare_resume_input, try_handle_slash_command
 
 """
 Automation IPC Bridge for Feishu.
@@ -319,6 +319,10 @@ class FeishuIPCBridge:
 
         # 切换/创建对应会话
         await client.switch_session(session_id, create_if_missing=True)
+
+        text, resume_error = await prepare_resume_input(client, text)
+        if resume_error:
+            return AgentRunResult(output_text=resume_error)
 
         meta_dict: Dict[str, Any] = dict(metadata or {})
         chat_id = str(meta_dict.get("feishu_chat_id") or "").strip()

@@ -1776,7 +1776,11 @@ function finishToolCall(ctx, evt) {
   const section = card.querySelector(".tool-result-section");
   section.classList.remove("hidden");
   const result = card.querySelector(".tool-result");
-  const preview = evt.data_preview || evt.message || "";
+  const reviewLabel = { allow: "审查放行", deny: "审查拒绝", timeout: "审查超时", error: "审查失败", oversize: "需人工审查" }[evt.review_decision] || "";
+  const reviewLine = reviewLabel
+    ? `${reviewLabel}${evt.review_rationale ? "：" + evt.review_rationale : ""}`
+    : "";
+  const preview = [reviewLine, evt.data_preview || evt.message || ""].filter(Boolean).join("\n");
   result.textContent = preview;
   if (!evt.success && evt.error) {
     const err = card.querySelector(".tool-error");

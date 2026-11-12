@@ -25,6 +25,13 @@ def test_help_text():
     assert "/new" in h
     assert "/remote-use" in h
     assert "/skill" in h
+    assert "/schedule" in h
+    assert "/wake" in h
+    assert "/jobs" in h
+    assert "/status" in h
+    assert "/context" in h
+    assert "/tasks" in h
+    assert "/retry" in h
     assert "/dangerously" in h
     assert "/help" in h
 
@@ -69,6 +76,17 @@ async def test_try_handle_slash_command_help():
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_unknown_slash_command_is_not_a_prompt():
+    client = MagicMock()
+    handled, reply = await try_handle_slash_command(client, "/compres")
+    assert handled is True
+    assert reply is not None
+    assert "未知命令" in reply
+    assert "/compres" in reply
+
+
+@pytest.mark.asyncio
 async def test_try_handle_slash_command_not_command():
     client = MagicMock()
     handled, reply = await try_handle_slash_command(client, "明天8点开会")
@@ -93,7 +111,7 @@ async def test_try_handle_slash_command_interrupt():
     client.terminal_cancel = AsyncMock(return_value=True)
     handled, reply = await try_handle_slash_command(client, "/interrupt")
     assert handled is True
-    assert "Chat session interrupted." in (reply or "")
+    assert "已中断当前会话" in (reply or "")
     client.terminal_cancel.assert_awaited_once_with("feishu:ou_test")
 
 
@@ -151,7 +169,9 @@ async def test_try_handle_slash_command_model_list():
 @pytest.mark.asyncio
 async def test_try_handle_slash_command_model_add_help_and_register():
     client = MagicMock()
-    client.add_model = AsyncMock(return_value={"help": "/model add — 用法", "registered": []})
+    client.add_model = AsyncMock(
+        return_value={"help": "/model add — 用法", "registered": []}
+    )
     handled, reply = await try_handle_slash_command(client, "/model add help")
     assert handled is True
     assert "/model add" in (reply or "")
@@ -159,7 +179,9 @@ async def test_try_handle_slash_command_model_add_help_and_register():
 
     client.add_model = AsyncMock(
         return_value={
-            "registered": [{"name": "glm52", "api_model": "glm-5.2", "persisted": True}],
+            "registered": [
+                {"name": "glm52", "api_model": "glm-5.2", "persisted": True}
+            ],
             "persisted": True,
             "switched": {"name": "glm52"},
         }
@@ -442,26 +464,195 @@ async def test_try_handle_slash_command_skill_bare_lists():
 
 
 @pytest.mark.asyncio
-async def test_try_handle_slash_command_skill_named_list_loads():
-    """`/skill list` must load a skill named list, not open a list subcommand."""
+async def test_try_handle_slash_command_skill_list_lists():
+    """`/skill list` 与裸 `/skill` 一样列出技能。"""
+    client = MagicMock()
+    client.list_skills = AsyncMock(
+        return_value={
+            "ok": True,
+            "backend": "local",
+            "index": "- **Demo** (`demo`): hello",
+        }
+    )
+    client.load_skill = AsyncMock()
+    handled, reply = await try_handle_slash_command(client, "/skill list")
+    assert handled is True
+    assert "可用技能" in (reply or "")
+    client.list_skills.assert_awaited_once()
+    client.load_skill.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_try_handle_slash_command_skill_load_is_not_a_verb():
+    """load 不是子命令，整段都当技能名。"""
     client = MagicMock()
     client.load_skill = AsyncMock(
         return_value={
             "ok": True,
-            "skill_name": "list",
+            "skill_name": "load list",
             "injected": True,
             "backend": "local",
             "error": None,
-            "message": "Loaded skill `list`.",
+            "message": "Loaded skill `load list`.",
         }
     )
     client.list_skills = AsyncMock()
-    handled, reply = await try_handle_slash_command(client, "/skill list")
+    handled, reply = await try_handle_slash_command(client, "/skill load list")
     assert handled is True
-    assert "list" in (reply or "")
     assert "已强制加载" in (reply or "")
-    client.load_skill.assert_awaited_once_with(skill_name="list")
+    client.load_skill.assert_awaited_once_with(skill_name="load list")
     client.list_skills.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_schedule_lists_wakes_and_jobs():
+    client = MagicMock()
+    client.list_scheduled_wakes = AsyncMock(
+        return_value={
+            "wakes": [
+                {
+                    "wake_id": "wake-1",
+                    "fire_at_iso": "2026-11-12T18:00:00",
+                    "seconds_until": 600,
+                    "label": "remind",
+                    "message": "开会",
+                }
+            ]
+        }
+    )
+    client.list_scheduled_jobs = AsyncMock(
+        return_value={
+            "jobs": [
+                {
+                    "job_name": "daily-digest",
+                    "enabled": True,
+                    "schedule_desc": "每天 09:00",
+                    "next_run_at": "2026-11-13T09:00:00+08:00",
+                    "instruction_preview": "汇总昨日",
+                }
+            ]
+        }
+    )
+    handled, reply = await try_handle_slash_command(client, "/schedule")
+    assert handled is True
+    assert reply is not None
+    assert "wake-1" in reply
+    assert "daily-digest" in reply
+    client.list_scheduled_wakes.assert_awaited_once()
+    client.list_scheduled_jobs.assert_awaited_once()
+
+    handled, reply = await try_handle_slash_command(client, "/wake")
+    assert handled is True
+    assert reply is not None
+    assert "wake-1" in reply
+    assert "daily-digest" not in reply
+
+    handled, reply = await try_handle_slash_command(client, "/jobs")
+    assert handled is True
+    assert reply is not None
+    assert "daily-digest" in reply
+    assert "wake-1" not in reply
+
+
+@pytest.mark.asyncio
+async def test_status_context_tasks_and_retry():
+    client = MagicMock()
+    client.active_session_id = "cli:root"
+    client.list_models = AsyncMock(
+        return_value=[{"label": "Kimi", "name": "kimi", "is_active": True}]
+    )
+    client.get_review_mode = AsyncMock(
+        return_value={
+            "effective_mode": "ask",
+            "approvals_reviewer": "user",
+            "session_id": "cli:root",
+        }
+    )
+    client.get_token_usage = AsyncMock(
+        return_value={
+            "call_count": 2,
+            "total_tokens": 30,
+            "context_window_max_tokens": 1000,
+            "context_window_current_tokens": 900,
+            "context_window_remaining_tokens": 100,
+            "context_window_last_prompt_tokens": 800,
+        }
+    )
+    client.get_turn_count = AsyncMock(return_value=3)
+    client.terminal_queue = AsyncMock(return_value={"inflight_sessions": {}})
+    client.remote_workspace_status = AsyncMock(return_value={"state": {}})
+    client.terminal_inspect = AsyncMock(return_value={"context_message_count": 12})
+    client.list_user_tasks = AsyncMock(
+        return_value={
+            "tasks": [
+                {
+                    "title": "写报告",
+                    "priority": "high",
+                    "status": "todo",
+                    "due_date": "2026-11-13",
+                    "overdue": False,
+                }
+            ],
+            "query_type": "todo",
+        }
+    )
+    client.run_turn = AsyncMock()
+    client.run_turn.return_value.output_text = "从中断处继续"
+
+    handled, reply = await try_handle_slash_command(client, "/status")
+    assert handled is True
+    assert reply is not None
+    assert "Kimi" in reply
+    assert "空闲" in reply
+    assert "90%" in reply or "900" in reply
+
+    handled, reply = await try_handle_slash_command(client, "/context")
+    assert handled is True
+    assert reply is not None
+    assert "12" in reply
+    assert "/compact" in reply
+
+    handled, reply = await try_handle_slash_command(client, "/tasks")
+    assert handled is True
+    assert reply is not None
+    assert "写报告" in reply
+    client.list_user_tasks.assert_awaited_with(query_type="todo")
+
+    handled, reply = await try_handle_slash_command(client, "status of the build")
+    assert handled is False
+
+    client.terminal_queue = AsyncMock(
+        return_value={"inflight_sessions": {"cli:root": 1}}
+    )
+    handled, reply = await try_handle_slash_command(client, "/retry")
+    assert handled is True
+    assert reply is not None
+    assert "/stop" in reply
+    client.run_turn.assert_not_called()
+
+    client.terminal_queue = AsyncMock(return_value={"inflight_sessions": {}})
+    handled, reply = await try_handle_slash_command(client, "/retry")
+    assert handled is False
+    assert reply is None
+    client.run_turn.assert_not_called()
+    from frontend.feishu.slash_commands import prepare_resume_input
+
+    sent, error = await prepare_resume_input(client, "/retry")
+    assert error is None
+    assert "从中断的地方继续" in sent
+    assert "继续修测试" not in sent
+
+
+@pytest.mark.asyncio
+async def test_schedule_sentence_is_not_a_command():
+    client = MagicMock()
+    handled, reply = await try_handle_slash_command(
+        client, "schedule a meeting tomorrow"
+    )
+    assert handled is False
+    assert reply is None
+    client.list_scheduled_wakes.assert_not_called()
+    client.list_scheduled_jobs.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -482,7 +673,7 @@ async def test_try_handle_slash_command_dangerously_denied(monkeypatch):
     handled, reply = await try_handle_slash_command(client, "/dangerously on")
 
     assert handled is True
-    assert "Permission denied" in (reply or "")
+    assert "没有权限" in (reply or "")
     client.set_dangerous_mode.assert_not_called()
 
 
@@ -499,18 +690,20 @@ async def test_try_handle_slash_command_dangerously_on_off_status(monkeypatch):
     client = MagicMock()
     client.feishu_open_id = "ou_allowed"
     client.feishu_user_id = "u_1"
-    client.set_dangerous_mode = AsyncMock(
-        side_effect=[
-            {"session_id": "feishu:user:ou_allowed", "dangerous_mode_enabled": True},
-            {"session_id": "feishu:user:ou_allowed", "dangerous_mode_enabled": False},
-        ]
-    )
-    client.get_dangerous_mode = AsyncMock(
-        return_value={
-            "session_id": "feishu:user:ou_allowed",
-            "dangerous_mode_enabled": True,
-        }
-    )
+    state = {
+        "session_id": "feishu:user:ou_allowed",
+        "approvals_reviewer": "user",
+        "dangerous_mode_enabled": False,
+        "effective_mode": "ask",
+    }
+
+    async def _set_dangerous(*, enabled: bool):
+        state["dangerous_mode_enabled"] = enabled
+        state["effective_mode"] = "yolo" if enabled else "ask"
+        return dict(state)
+
+    client.set_dangerous_mode = AsyncMock(side_effect=_set_dangerous)
+    client.get_review_mode = AsyncMock(side_effect=lambda: dict(state))
 
     handled_on, reply_on = await try_handle_slash_command(client, "/dangerously on")
     handled_status, reply_status = await try_handle_slash_command(
@@ -519,11 +712,10 @@ async def test_try_handle_slash_command_dangerously_on_off_status(monkeypatch):
     handled_off, reply_off = await try_handle_slash_command(client, "/dangerously off")
 
     assert handled_on is True
-    assert "Dangerous mode is ENABLED" in (reply_on or "")
+    assert "yolo" in (reply_on or "")
     assert handled_status is True
-    assert "Dangerous mode is ENABLED" in (reply_status or "")
+    assert "yolo" in (reply_status or "")
     assert handled_off is True
-    assert "Dangerous mode is DISABLED" in (reply_off or "")
+    assert "已关闭 yolo" in (reply_off or "")
     client.set_dangerous_mode.assert_any_await(enabled=True)
     client.set_dangerous_mode.assert_any_await(enabled=False)
-    client.get_dangerous_mode.assert_awaited_once()

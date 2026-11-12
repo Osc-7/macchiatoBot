@@ -8,19 +8,23 @@ import logging
 import os
 import shlex
 import sqlite3
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List
 
 import yaml
-import uuid
-
 from fastapi import APIRouter, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
-from starlette.staticfiles import StaticFiles as StarletteStaticFiles
-from starlette.responses import Response
 from pydantic import BaseModel
+from starlette.responses import Response
+from starlette.staticfiles import StaticFiles as StarletteStaticFiles
 
 from agent_core.config import find_config_file
 from agent_core.interfaces import AgentHooks, AgentRunInput
@@ -30,6 +34,7 @@ from frontend.dashboard.auth import (
     DashboardAuthMiddleware,
 )
 from frontend.dashboard.paths import CONSOLE_PREFIX, LOGIN_PATH, console_path
+from frontend.feishu.slash_commands import prepare_resume_input
 from system.automation.ipc import AutomationIPCClient
 
 logger = logging.getLogger(__name__)
@@ -157,9 +162,12 @@ Users / memory
 
 Pass-through
   /help, /clear, /usage, /session ..., /model ...,
+  /schedule, /wake, /jobs, /goal, /skill, /mcp,
+  /status, /context, /tasks, /stop,
   /compress, /dangerously on|off|status, /remote-status, …
   Anything starting with '/' is forwarded to the daemon slash handler.
-  Bare commands are also retried as `/<command>` if the verb is unknown."""
+  Bare commands are also retried as `/<command>` if the verb is unknown.
+  Use /retry or /continue in chat to receive approvals and attachments."""
 
 
 def _format_console_ps(cores: Any) -> str:
@@ -239,7 +247,9 @@ def _format_console_jobs(data: Dict[str, Any]) -> str:
         dfn = job.get("definition") or {}
         name = dfn.get("name") or jid
         alive = not job.get("task_done") and not job.get("task_cancelled")
-        state = "alive" if alive else ("cancelled" if job.get("task_cancelled") else "done")
+        state = (
+            "alive" if alive else ("cancelled" if job.get("task_cancelled") else "done")
+        )
         schedule = job.get("schedule_desc") or "unknown"
         next_run = job.get("next_run_at")
         if next_run:
@@ -273,7 +283,14 @@ def _format_console_tasks(data: Dict[str, Any]) -> str:
         tid = item.get("task_id") or "?"
         status = item.get("status") or "?"
         lines.append(f"[{idx}/{len(items)}] {tid}  ·  {status}")
-        for key in ("source", "session_id", "user_id", "created_at", "started_at", "finished_at"):
+        for key in (
+            "source",
+            "session_id",
+            "user_id",
+            "created_at",
+            "started_at",
+            "finished_at",
+        ):
             if item.get(key):
                 lines.append(f"  {key:<14} {item[key]}")
         instr = str(item.get("instruction") or "").replace("\n", " ")
@@ -374,7 +391,9 @@ def _format_console_user_create(data: Dict[str, Any]) -> str:
     if created:
         lines.append(f"  created paths       {', '.join(created)}")
     if data.get("warm_spawn"):
-        lines.append(f"  warm spawn          {'spawned' if data.get('spawned') else 'skipped'}")
+        lines.append(
+            f"  warm spawn          {'spawned' if data.get('spawned') else 'skipped'}"
+        )
     users = data.get("all_users_on_frontend")
     if isinstance(users, list):
         lines.append(f"  users on frontend   {', '.join(users) if users else '(none)'}")
@@ -468,13 +487,22 @@ class DashboardBackend:
         ``cli:root``, ``feishu:ou_xxx``, ``web:admin``).  The canonical DB
         lives under ``data/memory/{frontend}/{owner_id}/chat_history.db``.
         """
-        project_root = Path(os.environ.get("MACCHIATO_PROJECT_ROOT", "/home/ubuntu/macchiatoBot"))
+        project_root = Path(
+            os.environ.get("MACCHIATO_PROJECT_ROOT", "/home/ubuntu/macchiatoBot")
+        )
 
         if session_id:
             parts = session_id.split(":", 1)
             if len(parts) == 2:
                 frontend, owner_id = parts
-                daemon_db = project_root / "data" / "memory" / frontend / owner_id / "chat_history.db"
+                daemon_db = (
+                    project_root
+                    / "data"
+                    / "memory"
+                    / frontend
+                    / owner_id
+                    / "chat_history.db"
+                )
                 if daemon_db.exists():
                     return daemon_db
 
@@ -482,7 +510,9 @@ class DashboardBackend:
         fallback = project_root / "data" / "memory" / "cli" / "root" / "chat_history.db"
         return fallback if fallback.exists() else None
 
-    def get_chat_history(self, session_id: str, limit: int = 100) -> List[Dict[str, str]]:
+    def get_chat_history(
+        self, session_id: str, limit: int = 100
+    ) -> List[Dict[str, str]]:
         """Return user/assistant messages for a session from the daemon's DB."""
         db_path = self._daemon_chat_db_path(session_id)
         if not db_path:
@@ -601,9 +631,7 @@ class DashboardBackend:
             filtered.append(prefix)
         return filtered
 
-    def _filter_cores_for_user(
-        self, cores: list[dict], username: str
-    ) -> list[dict]:
+    def _filter_cores_for_user(self, cores: list[dict], username: str) -> list[dict]:
         if self._is_admin(username):
             return list(cores)
         prefix = self._web_session_prefix(username)
@@ -690,7 +718,9 @@ class DashboardBackend:
     async def kernel_spawn(self, session_id: str) -> Dict[str, Any]:
         client = await self._with_client()
         try:
-            return await client.terminal_spawn(session_id=session_id, source="dashboard")
+            return await client.terminal_spawn(
+                session_id=session_id, source="dashboard"
+            )
         finally:
             await client.close()
 
@@ -727,14 +757,19 @@ class DashboardBackend:
         finally:
             await client.close()
 
-    async def chat(self, text: str, *, session_id: str | None = None, username: str = "") -> Dict[str, Any]:
+    async def chat(
+        self, text: str, *, session_id: str | None = None, username: str = ""
+    ) -> Dict[str, Any]:
         client = await self._with_client(username=username)
         try:
             if session_id:
                 await client.switch_session(session_id=session_id)
             elif username:
-                await client.switch_session(session_id=self._web_session_prefix(username))
-            slash_reply = await _maybe_handle_slash(client, text)
+                await client.switch_session(
+                    session_id=self._web_session_prefix(username)
+                )
+            text, resume_error = await prepare_resume_input(client, text)
+            slash_reply = resume_error or await _maybe_handle_slash(client, text)
             if slash_reply is not None:
                 usage = await client.get_token_usage()
                 turn_count = await client.get_turn_count()
@@ -772,9 +807,12 @@ class DashboardBackend:
             if session_id:
                 await client.switch_session(session_id=session_id)
             elif username:
-                await client.switch_session(session_id=self._web_session_prefix(username))
+                await client.switch_session(
+                    session_id=self._web_session_prefix(username)
+                )
 
-            slash_reply = await _maybe_handle_slash(client, text)
+            text, resume_error = await prepare_resume_input(client, text)
+            slash_reply = resume_error or await _maybe_handle_slash(client, text)
             if slash_reply is not None:
                 yield {"type": "system", "message": slash_reply}
                 try:
@@ -898,9 +936,7 @@ class DashboardBackend:
                     "output_text": result.output_text if result else "",
                     "metadata": dict(result.metadata or {}) if result else {},
                     "attachments": (
-                        list(getattr(result, "attachments", []) or [])
-                        if result
-                        else []
+                        list(getattr(result, "attachments", []) or []) if result else []
                     ),
                     "session_id": client.active_session_id,
                     "token_usage": usage,
@@ -963,7 +999,9 @@ class DashboardBackend:
         finally:
             await client.close()
 
-    async def resolve_permission(self, payload: PermissionResolveRequest) -> Dict[str, Any]:
+    async def resolve_permission(
+        self, payload: PermissionResolveRequest
+    ) -> Dict[str, Any]:
         client = await self._with_client()
         try:
             ok = await client.resolve_permission(
@@ -1002,6 +1040,13 @@ class DashboardBackend:
         raw = (command or "").strip()
         if not raw:
             return {"ok": False, "kind": "error", "output": "(empty command)"}
+
+        if raw.removeprefix("/").lower() in {"retry", "continue"}:
+            return {
+                "ok": True,
+                "kind": "text",
+                "output": "请在聊天窗口输入 /retry 或 /continue，续跑的审批通知和附件会在那里显示。",
+            }
 
         self._assert_session_access(session_id, username)
 
@@ -1186,7 +1231,9 @@ class DashboardBackend:
                     return {
                         "ok": True,
                         "kind": "text",
-                        "output": _format_console_spawn(data if isinstance(data, dict) else {}),
+                        "output": _format_console_spawn(
+                            data if isinstance(data, dict) else {}
+                        ),
                         "data": data,
                     }
                 if verb in ("sessions", "session-list"):
@@ -1212,7 +1259,9 @@ class DashboardBackend:
                     return {
                         "ok": True,
                         "kind": "text",
-                        "output": _format_console_usage(data if isinstance(data, dict) else {}),
+                        "output": _format_console_usage(
+                            data if isinstance(data, dict) else {}
+                        ),
                         "data": data,
                     }
                 if verb == "turns":
@@ -1256,7 +1305,9 @@ class DashboardBackend:
                         return {
                             "ok": True,
                             "kind": "text",
-                            "output": _format_console_users(data if isinstance(data, dict) else {}),
+                            "output": _format_console_users(
+                                data if isinstance(data, dict) else {}
+                            ),
                             "data": data,
                         }
                     if sub == "create":
@@ -1325,6 +1376,7 @@ class DashboardBackend:
         except Exception as exc:  # noqa: BLE001
             return {"connected": False, "error": str(exc)}
 
+
 def create_dashboard_app(
     *,
     backend: DashboardBackend | None = None,
@@ -1339,7 +1391,9 @@ def create_dashboard_app(
             config_dir = service.resolve_config_path().parent
         except Exception:  # noqa: BLE001
             config_dir = None
-    dashboard_auth = auth or DashboardAuth(DashboardAuthConfig.load(config_dir=config_dir))
+    dashboard_auth = auth or DashboardAuth(
+        DashboardAuthConfig.load(config_dir=config_dir)
+    )
     app.state.dashboard_auth = dashboard_auth
     app.add_middleware(DashboardAuthMiddleware, auth=dashboard_auth)
 
@@ -1450,7 +1504,10 @@ def create_dashboard_app(
     async def post_kernel_model_reload(request: Request) -> Dict[str, Any]:
         try:
             username = getattr(request.state, "dashboard_user", "")
-            return {"ok": True, "result": await service.reload_models(username=username)}
+            return {
+                "ok": True,
+                "result": await service.reload_models(username=username),
+            }
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1574,7 +1631,9 @@ def create_dashboard_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.post("/api/kernel/exec")
-    async def post_kernel_exec(payload: KernelExecRequest, request: Request) -> Dict[str, Any]:
+    async def post_kernel_exec(
+        payload: KernelExecRequest, request: Request
+    ) -> Dict[str, Any]:
         username = getattr(request.state, "dashboard_user", "")
         session_id = (payload.session_id or "").strip() or None
         service._assert_session_access(session_id, username)
@@ -1612,7 +1671,9 @@ def create_dashboard_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.post("/api/permission/resolve")
-    async def post_permission_resolve(payload: PermissionResolveRequest) -> Dict[str, Any]:
+    async def post_permission_resolve(
+        payload: PermissionResolveRequest,
+    ) -> Dict[str, Any]:
         pid = (payload.permission_id or "").strip()
         if not pid:
             raise HTTPException(status_code=400, detail="permission_id is required")
@@ -1632,7 +1693,9 @@ def create_dashboard_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.post("/api/chat/stream")
-    async def post_chat_stream_api(payload: ChatRequest, request: Request) -> StreamingResponse:
+    async def post_chat_stream_api(
+        payload: ChatRequest, request: Request
+    ) -> StreamingResponse:
         text = (payload.text or "").strip()
         if not text:
             raise HTTPException(status_code=400, detail="text is required")
@@ -1676,7 +1739,9 @@ def create_dashboard_app(
         safe_name = Path(file.filename or "upload").name
         stem, suffix = os.path.splitext(safe_name)
         unique_name = f"{stem}_{uuid.uuid4().hex[:8]}{suffix}"
-        upload_dir = Path(os.environ.get("MACCHIATO_DASHBOARD_UPLOAD_DIR", "/tmp/macchiato_uploads"))
+        upload_dir = Path(
+            os.environ.get("MACCHIATO_DASHBOARD_UPLOAD_DIR", "/tmp/macchiato_uploads")
+        )
         upload_dir.mkdir(parents=True, exist_ok=True)
         dest = upload_dir / unique_name
         content = await file.read()

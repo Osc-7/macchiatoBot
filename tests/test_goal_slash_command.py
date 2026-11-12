@@ -57,6 +57,20 @@ async def test_slash_goal_create() -> None:
 
 
 @pytest.mark.asyncio
+async def test_slash_goal_bare_lists() -> None:
+    client = MagicMock()
+    client.list_goals = AsyncMock(
+        return_value={
+            "goals": [{"id": "g1", "title": "t1", "status": "active", "steps": []}],
+        }
+    )
+    handled, reply = await try_handle_slash_command(client, "/goal")
+    assert handled is True
+    client.list_goals.assert_awaited_once()
+    assert reply and "g1" in reply
+
+
+@pytest.mark.asyncio
 async def test_slash_goal_list() -> None:
     client = MagicMock()
     client.list_goals = AsyncMock(
@@ -87,7 +101,9 @@ async def test_slash_command_via_ipc_registers_feishu_push(monkeypatch) -> None:
         def start(self) -> None:
             pass
 
-        def register(self, session_id: str, chat_id: str, ttl_seconds: float = 300.0) -> None:
+        def register(
+            self, session_id: str, chat_id: str, ttl_seconds: float = 300.0
+        ) -> None:
             registered.append((session_id, chat_id, ttl_seconds))
 
     monkeypatch.setattr(ipc_bridge, "get_feishu_push_forwarder", lambda: _Forwarder())
@@ -129,6 +145,7 @@ async def test_slash_command_via_ipc_registers_feishu_push(monkeypatch) -> None:
     assert registered
     assert registered[0][0] == "feishu:user:ou_test:123"
     assert registered[0][1] == "oc_test_chat"
+
 
 @pytest.mark.asyncio
 async def test_create_goal_for_feishu_passes_chat_id_hint(monkeypatch) -> None:
@@ -214,7 +231,9 @@ async def test_slash_goal_create_passes_feishu_chat_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_goal_for_feishu_session_injects_feishu_metadata(monkeypatch) -> None:
+async def test_create_goal_for_feishu_session_injects_feishu_metadata(
+    monkeypatch,
+) -> None:
     from system.automation.core_gateway import AutomationCoreGateway
 
     feishu_sid = "feishu:user:ou_test:999"

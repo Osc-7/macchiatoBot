@@ -19,8 +19,6 @@ _MAX_TOOL_ARG_JSON = 2400
 _MAX_TOOL_MESSAGE = 4000
 _MAX_DATA_PREVIEW_IN_CARD = 6000
 _MAX_REPLY_MARKDOWN = 12000
-_COLLAPSE_ARGS_AT = 420
-_COLLAPSE_RESULT_AT = 2800
 
 # 视觉取向：中性灰主色 + 标签点状态（贴近 Claude Code / IDE 面板，非高饱和「运营横幅」）
 _TOOL_HEADER_TEMPLATE = "grey"
@@ -75,6 +73,82 @@ def _arguments_block(arguments: Any) -> str:
     return _truncate(_fence_body(dumped), _MAX_TOOL_ARG_JSON)
 
 
+def split_tool_purpose(arguments: Any) -> tuple[str, Any]:
+    """把 purpose 从参数里拆出来，卡片上单独展示。"""
+    parsed = arguments
+    if isinstance(arguments, str):
+        text = arguments.strip()
+        if not text:
+            return "", arguments
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return "", arguments
+    if isinstance(parsed, dict) and "purpose" in parsed:
+        purpose = str(parsed.get("purpose") or "").strip()
+        rest = {key: value for key, value in parsed.items() if key != "purpose"}
+        return purpose, rest
+    return "", arguments
+
+
+def _decision_word(decision: Optional[str], *, pending: bool = False) -> str:
+    if pending and not decision:
+        return "Pending"
+    return {
+        "allow": "Accept",
+        "deny": "Reject",
+        "timeout": "Timeout",
+        "error": "Error",
+        "oversize": "Human review required",
+    }.get(str(decision or ""), "—")
+
+
+def _meta_line(title: str, body: str) -> Dict[str, Any]:
+    """上面三段用同一行高：标题和内容在同一行。"""
+    text = " ".join(str(body or "").split()) or "—"
+    return _markdown_el(
+        f"**{title}**  {text}",
+        margin="0px",
+        text_size="normal_v2",
+    )
+
+
+def _collapsed_panel(title: str, content: str, *, seed: str) -> Dict[str, Any]:
+    """Input / Output 默认收起，点开后再看代码块。"""
+    return {
+        "tag": "collapsible_panel",
+        "element_id": _element_id("cp", f"{seed}|{title}"),
+        "expanded": False,
+        "vertical_spacing": "8px",
+        "padding": "4px 4px 8px 4px",
+        "header": {
+            "title": {
+                "tag": "markdown",
+                "content": f"**{title}**",
+            },
+            "vertical_align": "center",
+            "icon": {
+                "tag": "standard_icon",
+                "token": _ICON_PANEL,
+                "color": "grey",
+                "size": "14px 14px",
+            },
+            "icon_position": "right",
+            "icon_expanded_angle": -180,
+        },
+        "background_color": "grey",
+        "border": {"color": "grey", "corner_radius": "6px"},
+        "elements": [
+            _markdown_el(content, margin="0px", text_size=_MD_TOOL),
+        ],
+    }
+
+
+def _collapsed_code(title: str, body: str, *, seed: str) -> Dict[str, Any]:
+    text = _fence_body(str(body or "").strip() or "—")
+    return _collapsed_panel(title, f"```text\n{text}\n```", seed=seed)
+
+
 def format_arguments_for_tool_card(tool_name: str, arguments: Any) -> str:
     """
     工具调用展示用参数文本：bash 等优先「像终端一样」展示，避免整段 JSON。
@@ -119,7 +193,11 @@ def _markdown_el(
 
 
 def _hr_el(seed: str) -> Dict[str, Any]:
-    return {"tag": "hr", "element_id": _element_id("hr", seed), "margin": "4px 0px 12px 0px"}
+    return {
+        "tag": "hr",
+        "element_id": _element_id("hr", seed),
+        "margin": "8px 0px 8px 0px",
+    }
 
 
 def _tool_input_body_elements(
@@ -130,52 +208,62 @@ def _tool_input_body_elements(
 ) -> List[Dict[str, Any]]:
     """与 build_tool_call_pending_card 中 Input 区块一致，供结果卡 PATCH 时复用。"""
     name = (tool_name or "unknown").strip() or "unknown"
+    _purpose, arguments = split_tool_purpose(arguments)
     args_text = format_arguments_for_tool_card(name, arguments)
-    args_len = len(args_text)
-    input_md = "\n".join(
-        [
-            "#### Input",
-            "",
-            "```text",
-            args_text,
-            "```",
-        ]
-    )
-    elements: List[Dict[str, Any]] = []
-    if args_len > _COLLAPSE_ARGS_AT:
-        elements.append(
-            {
-                "tag": "collapsible_panel",
-                "element_id": _element_id("cp_in", seed),
-                "expanded": True,
-                "vertical_spacing": "8px",
-                "padding": "4px 4px 8px 4px",
-                "header": {
-                    "title": {
-                        "tag": "markdown",
-                        "content": "**Input** · expand",
-                    },
-                    "vertical_align": "center",
-                    "icon": {
-                        "tag": "standard_icon",
-                        "token": _ICON_PANEL,
-                        "color": "grey",
-                        "size": "14px 14px",
-                    },
-                    "icon_position": "right",
-                    "icon_expanded_angle": -180,
-                },
-                "background_color": "grey",
-                "border": {"color": "grey", "corner_radius": "6px"},
-                "elements": [
-                    _markdown_el(input_md, margin="0px", text_size=_MD_TOOL),
-                ],
-            }
-        )
-    else:
-        elements.append(
-            _markdown_el(input_md, margin="0px", text_size=_MD_TOOL),
-        )
+    return [_collapsed_code("Input", args_text, seed=seed)]
+
+
+def _review_status_elements(
+    *,
+    review_required: Optional[bool],
+    review_decision: Optional[str],
+    review_trigger: Optional[str],
+    review_rationale: Optional[str],
+    pending: bool,
+) -> List[Dict[str, Any]]:
+    """未进审查时不写 Review / Reason。Reason 是触发原因，审查意见跟在结论后面。"""
+    if not review_decision and not review_required:
+        return []
+    decision = _decision_word(review_decision, pending=pending and not review_decision)
+    opinion = " ".join(str(review_rationale or "").split())
+    review_text = f"{decision} | {opinion}" if opinion else decision
+    trigger = str(review_trigger or "").strip() or "需要审查"
+    return [
+        _meta_line("Review", review_text),
+        _meta_line("Reason", trigger),
+    ]
+
+
+def _structured_tool_elements(
+    tool_name: str,
+    arguments: Any,
+    *,
+    seed: str,
+    purpose: str,
+    review_required: Optional[bool] = None,
+    review_decision: Optional[str] = None,
+    review_trigger: Optional[str] = None,
+    review_rationale: Optional[str] = None,
+    pending: bool = False,
+    output: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Review、Purpose、Input、Output 用同一套标题和行距。"""
+    _purpose, rest = split_tool_purpose(arguments)
+    command = format_arguments_for_tool_card(tool_name, rest).strip() or "—"
+    elements: List[Dict[str, Any]] = [
+        *_review_status_elements(
+            review_required=review_required,
+            review_decision=review_decision,
+            review_trigger=review_trigger,
+            review_rationale=review_rationale,
+            pending=pending,
+        ),
+        _meta_line("Purpose", purpose),
+        _hr_el(f"{seed}|meta"),
+        _collapsed_code("Input", command, seed=f"{seed}|in"),
+    ]
+    if output is not None:
+        elements.append(_collapsed_code("Output", output, seed=f"{seed}|out"))
     return elements
 
 
@@ -184,6 +272,8 @@ def build_tool_call_pending_card(
     tool_name: str,
     arguments: Any,
     tool_call_id: str,
+    review_required: Optional[bool] = None,
+    review_trigger: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     tool_call 阶段立即发送：只含 Input，标签 running。
@@ -191,8 +281,17 @@ def build_tool_call_pending_card(
     """
     name = (tool_name or "unknown").strip() or "unknown"
     name_short = _truncate(name, 36)
+    purpose, _rest = split_tool_purpose(arguments)
     seed = f"{tool_call_id}|{name_short}"
-    elements = _tool_input_body_elements(name, arguments, seed=seed)
+    elements = _structured_tool_elements(
+        name,
+        arguments,
+        seed=seed,
+        purpose=purpose,
+        review_required=review_required,
+        review_trigger=review_trigger,
+        pending=True,
+    )
 
     summary = _truncate(f"{name_short} · running", 100)
     header: Dict[str, Any] = {
@@ -218,8 +317,8 @@ def build_tool_call_pending_card(
         "header": header,
         "body": {
             "direction": "vertical",
-            "padding": "4px 14px 14px 14px",
-            "vertical_spacing": "medium",
+            "padding": "12px 14px 12px 14px",
+            "vertical_spacing": "8px",
             "horizontal_spacing": "medium",
             "elements": elements,
         },
@@ -236,6 +335,10 @@ def build_tool_trace_card(
     data_preview: Optional[str] = None,
     arguments: Optional[Any] = None,
     tool_call_id: Optional[str] = None,
+    review_decision: Optional[str] = None,
+    review_rationale: Optional[str] = None,
+    review_required: Optional[bool] = None,
+    review_trigger: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     tool_result 阶段发送：Output / streams / error；若提供 ``arguments``（与 tool_call 一致），
@@ -257,67 +360,51 @@ def build_tool_trace_card(
     dp = (data_preview or "").strip()
     if dp:
         dp = _truncate(_fence_body(dp), _MAX_DATA_PREVIEW_IN_CARD)
+    purpose, _rest = split_tool_purpose(arguments)
+    if review_required is None and review_decision:
+        review_required = True
+    elif review_required is None and purpose:
+        review_required = False
+    use_sections = review_required is not None or bool(review_decision) or bool(purpose)
     result_body = (msg if msg else "（无文本消息）") + err_line
-    if dp:
-        result_body += (
-            "\n\n#### Streams\n\n"
-            "```text\n"
-            f"{dp}\n"
-            "```"
-        )
-    result_md = "\n".join(["#### Output", "", result_body])
-
+    if dp and use_sections:
+        result_body += "\n" + dp
+    elif dp:
+        result_body += "\n\n#### Streams\n\n```text\n" + dp + "\n```"
     elements: List[Dict[str, Any]] = []
-    if arguments is not None:
-        in_seed = f"{tc_seed}|{name_short}|in"
-        elements.extend(_tool_input_body_elements(name, arguments, seed=in_seed))
+    if use_sections:
+        elements.extend(
+            _structured_tool_elements(
+                name,
+                arguments,
+                seed=f"{tc_seed}|{name_short}|in",
+                purpose=purpose,
+                review_required=review_required,
+                review_decision=review_decision,
+                review_trigger=review_trigger,
+                review_rationale=review_rationale,
+                output=result_body,
+            )
+        )
+    elif arguments is not None:
+        elements.extend(
+            _tool_input_body_elements(
+                name, arguments, seed=f"{tc_seed}|{name_short}|in"
+            )
+        )
         elements.append(_hr_el(f"{seed}|hr"))
 
-    if len(result_md) > _COLLAPSE_RESULT_AT:
-        elements.append(
-            {
-                "tag": "collapsible_panel",
-                "element_id": _element_id("cp_out", seed),
-                "expanded": True,
-                "vertical_spacing": "8px",
-                "padding": "4px 4px 8px 4px",
-                "header": {
-                    "title": {
-                        "tag": "markdown",
-                        "content": "**Output** · long",
-                    },
-                    "vertical_align": "center",
-                    "icon": {
-                        "tag": "standard_icon",
-                        "token": _ICON_PANEL,
-                        "color": "grey",
-                        "size": "14px 14px",
-                    },
-                    "icon_position": "right",
-                    "icon_expanded_angle": -180,
-                },
-                "background_color": "grey",
-                "border": {"color": "grey", "corner_radius": "6px"},
-                "elements": [
-                    _markdown_el(result_md, margin="0px", text_size=_MD_TOOL),
-                ],
-            }
-        )
-    else:
-        elements.append(_markdown_el(result_md, margin="0px", text_size=_MD_TOOL))
+    if not use_sections:
+        elements.append(_collapsed_panel("Output", result_body, seed=seed))
 
     summary = f"{name_short} · {status} · {dur}ms"
-
     header = {
         "template": tpl,
         "title": {
             "tag": "plain_text",
             "content": f"› {name_short}",
         },
-        "subtitle": {
-            "tag": "plain_text",
-            "content": _SUBTITLE_TOOL,
-        },
+        "subtitle": {"tag": "plain_text", "content": _SUBTITLE_TOOL},
         "text_tag_list": [
             {
                 "tag": "text_tag",
@@ -341,8 +428,8 @@ def build_tool_trace_card(
         "header": header,
         "body": {
             "direction": "vertical",
-            "padding": "4px 14px 14px 14px",
-            "vertical_spacing": "medium",
+            "padding": "12px 14px 12px 14px",
+            "vertical_spacing": "8px",
             "horizontal_spacing": "medium",
             "elements": elements,
         },

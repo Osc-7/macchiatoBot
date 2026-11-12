@@ -23,6 +23,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 _logger = logging.getLogger(__name__)
 
@@ -100,7 +101,9 @@ def normalize_ints(
                 f"{field_name} 只能包含整数（{low}-{high}），收到 {item!r}"
             )
         if not low <= value <= high:
-            raise ScheduleSpecError(f"{field_name} 取值必须在 {low}-{high}，收到 {value}")
+            raise ScheduleSpecError(
+                f"{field_name} 取值必须在 {low}-{high}，收到 {value}"
+            )
         if value not in out:
             out.append(value)
     return sorted(out) or None
@@ -162,7 +165,9 @@ def normalize_until(raw: Any) -> Optional[datetime]:
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError:
-        raise ScheduleSpecError(f"until 必须是 ISO-8601 时间或 YYYY-MM-DD 日期，收到 {text!r}")
+        raise ScheduleSpecError(
+            f"until 必须是 ISO-8601 时间或 YYYY-MM-DD 日期，收到 {text!r}"
+        )
 
 
 def normalize_count(raw: Any) -> Optional[int]:
@@ -207,12 +212,13 @@ def normalize_exceptions(raw: Any) -> Tuple[str, ...]:
             continue
         parsed = _parse_date(text)
         if parsed is None:
-            raise ScheduleSpecError(f"exceptions 里的日期非法 {text!r}，应为 YYYY-MM-DD")
+            raise ScheduleSpecError(
+                f"exceptions 里的日期非法 {text!r}，应为 YYYY-MM-DD"
+            )
         norm = parsed.isoformat()
         if norm not in out:
             out.append(norm)
     return tuple(sorted(out))
-
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +273,9 @@ class ScheduleSpec:
         if start_time_raw:
             parsed = _parse_hm(str(start_time_raw))
             if parsed is None:
-                raise ScheduleSpecError(f"start_time 必须是 HH:MM，收到 {start_time_raw!r}")
+                raise ScheduleSpecError(
+                    f"start_time 必须是 HH:MM，收到 {start_time_raw!r}"
+                )
             start_time = f"{parsed[0]:02d}:{parsed[1]:02d}"
 
         interval_seconds: Optional[int] = None
@@ -296,7 +304,9 @@ class ScheduleSpec:
             elif start_time:
                 kind = "calendar"
             else:
-                raise ScheduleSpecError("schedule 无法推断 kind，请显式指定 once/interval/calendar")
+                raise ScheduleSpecError(
+                    "schedule 无法推断 kind，请显式指定 once/interval/calendar"
+                )
         if kind not in _VALID_KINDS:
             raise ScheduleSpecError(f"未知 kind {kind!r}，可选 {list(_VALID_KINDS)}")
 
@@ -547,7 +557,9 @@ def next_fire_at(spec: ScheduleSpec, now: datetime, tz: tzinfo) -> Optional[date
     return None
 
 
-def previous_fire_at(spec: ScheduleSpec, now: datetime, tz: tzinfo) -> Optional[datetime]:
+def previous_fire_at(
+    spec: ScheduleSpec, now: datetime, tz: tzinfo
+) -> Optional[datetime]:
     """最近一个已经到期（<= now）的计划时刻。
 
     只给最近一格，供 catch_up 补跑；不回放更早的空档。
@@ -711,6 +723,29 @@ def describe_schedule(spec: Optional[ScheduleSpec]) -> str:
         return spec.describe()
     except Exception:  # pragma: no cover - 展示层不应抛错
         return "unknown"
+
+
+def schedule_fields_for_job(job: Any) -> Dict[str, Any]:
+    """一条 JobDefinition 的展示字段：描述、剩余次数、下次触发。"""
+    try:
+        spec = effective_spec(job)
+        tz_name = str(getattr(job, "timezone", None) or DEFAULT_TIMEZONE)
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:
+            tz = ZoneInfo(DEFAULT_TIMEZONE)
+        nxt = next_fire_at_for_job(job, datetime.now(tz), tz)
+        return {
+            "schedule_desc": describe_schedule(spec),
+            "remaining_runs": remaining_runs(job, spec),
+            "next_run_at": nxt.isoformat() if nxt else None,
+        }
+    except Exception:
+        return {
+            "schedule_desc": "unknown",
+            "remaining_runs": None,
+            "next_run_at": None,
+        }
 
 
 def upcoming_fire_times(

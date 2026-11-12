@@ -6,26 +6,26 @@ CLI 模块测试
 
 import asyncio
 from types import SimpleNamespace
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+import main as cli_module
 from agent_core.config import (
-    Config,
-    LLMConfig,
-    FileToolsConfig,
-    CommandToolsConfig,
-    MultimodalConfig,
     CanvasIntegrationConfig,
+    CommandToolsConfig,
+    Config,
+    FileToolsConfig,
+    LLMConfig,
+    MultimodalConfig,
 )
-from agent_core.tools import BaseTool
-from system.tools import get_default_tools
 from agent_core.interfaces import AgentRunResult
+from agent_core.tools import BaseTool
 from frontend.cli.interactive import (
     print_help,
     run_interactive_loop,
 )
-
-import main as cli_module
+from system.tools import get_default_tools
 
 
 class TestGetDefaultTools:
@@ -598,8 +598,13 @@ class TestNewCommands:
             }
         )
         agent.active_session_id = "cli:root"
-        agent.get_dangerous_mode = AsyncMock(
-            return_value={"dangerous_mode_enabled": False, "session_id": "cli:root"}
+        agent.get_review_mode = AsyncMock(
+            return_value={
+                "dangerous_mode_enabled": False,
+                "session_id": "cli:root",
+                "approvals_reviewer": "user",
+                "effective_mode": "ask",
+            }
         )
         agent.run_turn = AsyncMock(return_value=AgentRunResult(output_text="ok"))
 
@@ -607,9 +612,9 @@ class TestNewCommands:
             reason = await run_interactive_loop(agent)
 
         assert reason == "quit"
-        agent.get_dangerous_mode.assert_called_once()
+        agent.get_review_mode.assert_awaited_once()
         captured = capsys.readouterr()
-        assert "DISABLED" in captured.out.upper()
+        assert "ask：越界动作等待人工批准" in captured.out
 
     @pytest.mark.asyncio
     async def test_remote_status_command(self, capsys):

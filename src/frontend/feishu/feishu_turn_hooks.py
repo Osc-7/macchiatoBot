@@ -95,7 +95,8 @@ class FeishuTurnHooksController:
         self._tool_trace_cards_enabled = bool(fei.tool_trace_cards_enabled)
         _rf = (fei.reply_format or "markdown_card").strip().lower()
         self._stream_reply = bool(
-            _rf == "markdown_card" and bool(getattr(fei, "assistant_reply_stream", True))
+            _rf == "markdown_card"
+            and bool(getattr(fei, "assistant_reply_stream", True))
         )
         self._use_cardkit_stream = bool(
             self._stream_reply and bool(getattr(fei, "assistant_cardkit_stream", True))
@@ -103,6 +104,7 @@ class FeishuTurnHooksController:
 
         self._pending_tool_args: Dict[str, Dict[str, Any]] = {}
         self._pending_tool_message_ids: Dict[str, str] = {}
+        self._review_gates: Dict[str, Dict[str, Any]] = {}
 
         self._assistant_buffer: str = ""
         self._assistant_stream_mid: str = ""
@@ -220,9 +222,7 @@ class FeishuTurnHooksController:
         text = last_plain or ""
         if len(text) > 100_000:
             text = text[:100_000]
-        phase: AssistantReplyPhase = (
-            "final" if close_kind == "final" else "segment"
-        )
+        phase: AssistantReplyPhase = "final" if close_kind == "final" else "segment"
         card = build_agent_reply_markdown_card(
             text,
             header_title=self._markdown_header_title,
@@ -349,18 +349,16 @@ class FeishuTurnHooksController:
         self._assistant_buffer += delta
         if not self._visible_assistant_text():
             return
-        if (
-            not self._stream_reply
-            or not self._feishu_client
-            or not self._chat_id
-        ):
+        if not self._stream_reply or not self._feishu_client or not self._chat_id:
             return
 
         if self._use_cardkit_stream and not self._ck_fallback:
             if not self._ck_card_id:
                 await self._ck_bootstrap()
                 return
-            pending_chars = len(self._assistant_buffer) - self._assistant_stream_patched_len
+            pending_chars = (
+                len(self._assistant_buffer) - self._assistant_stream_patched_len
+            )
             if pending_chars >= _FEISHU_STREAM_PATCH_MIN_CHARS:
                 await self._cancel_assistant_debounce()
                 try:
@@ -430,7 +428,10 @@ class FeishuTurnHooksController:
 
     async def _on_outgoing_attachment(self, att: Dict[str, Any]) -> bool:
         """工具调用后立即把附件发到飞书；成功后才算送达。"""
-        from agent_core.agent.media_helpers import is_attachment_delivered, mark_attachment_delivered
+        from agent_core.agent.media_helpers import (
+            is_attachment_delivered,
+            mark_attachment_delivered,
+        )
 
         if not self._feishu_client or not self._chat_id:
             return False
@@ -483,15 +484,57 @@ class FeishuTurnHooksController:
                     )
             return
 
+        if evt_type == "tool_review_gate" and self._tool_trace_cards_enabled:
+            tcid = str(evt.get("tool_call_id") or "").strip()
+            if not tcid:
+                return
+            required = bool(evt.get("review_required"))
+            trigger = str(evt.get("review_trigger") or "")
+            self._review_gates[tcid] = {
+                "review_required": required,
+                "review_trigger": trigger,
+            }
+            meta = self._pending_tool_args.get(tcid) or {}
+            name_call = (
+                str(evt.get("name") or meta.get("name") or "").strip() or "unknown"
+            )
+            try:
+                card_pending = build_tool_call_pending_card(
+                    tool_name=name_call,
+                    arguments=meta.get("arguments"),
+                    tool_call_id=tcid,
+                    review_required=required,
+                    review_trigger=trigger,
+                )
+                msg_id = self._pending_tool_message_ids.get(tcid, "").strip()
+                if msg_id:
+                    await fc.patch_interactive_card_message(
+                        message_id=msg_id, card=card_pending
+                    )
+                else:
+                    mid = await fc.send_interactive_card(
+                        chat_id=chat_id, card=card_pending
+                    )
+                    if mid:
+                        self._pending_tool_message_ids[tcid] = mid
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "failed to update feishu review gate card (tool=%s): %s",
+                    name_call,
+                    exc,
+                )
+            return
+
         if evt_type == "tool_result" and self._tool_trace_cards_enabled:
             tcid = str(evt.get("tool_call_id") or "").strip()
             meta = self._pending_tool_args.pop(tcid, None) if tcid else None
             msg_id = (
                 self._pending_tool_message_ids.pop(tcid, "") if tcid else ""
             ).strip()
-            name = str(
-                evt.get("name") or (meta or {}).get("name") or ""
-            ).strip() or "unknown"
+            name = (
+                str(evt.get("name") or (meta or {}).get("name") or "").strip()
+                or "unknown"
+            )
             try:
                 dp_raw = evt.get("data_preview")
                 data_preview = (
@@ -502,6 +545,16 @@ class FeishuTurnHooksController:
                 args_resolved = (meta or {}).get("arguments")
                 if args_resolved is None:
                     args_resolved = evt.get("arguments")
+                gate = self._review_gates.pop(tcid, None) if tcid else None
+                if "review_required" in evt:
+                    review_required = bool(evt.get("review_required"))
+                    review_trigger = str(evt.get("review_trigger") or "")
+                elif isinstance(gate, dict):
+                    review_required = bool(gate.get("review_required"))
+                    review_trigger = str(gate.get("review_trigger") or "")
+                else:
+                    review_required = None
+                    review_trigger = ""
                 card = build_tool_trace_card(
                     tool_name=name,
                     success=bool(evt.get("success")),
@@ -511,6 +564,18 @@ class FeishuTurnHooksController:
                     data_preview=data_preview,
                     arguments=args_resolved,
                     tool_call_id=tcid or None,
+                    review_decision=(
+                        str(evt.get("review_decision")).strip()
+                        if evt.get("review_decision")
+                        else None
+                    ),
+                    review_rationale=(
+                        str(evt.get("review_rationale")).strip()
+                        if evt.get("review_rationale")
+                        else None
+                    ),
+                    review_required=review_required,
+                    review_trigger=review_trigger,
                 )
                 if msg_id:
                     try:

@@ -80,6 +80,97 @@ def test_build_tool_trace_card_roundtrip() -> None:
     assert "summary" in card["config"]
 
 
+def test_tool_card_shows_purpose_and_review() -> None:
+    plain = build_tool_call_pending_card(
+        tool_name="bash",
+        arguments={"command": "ls", "purpose": "查看目录"},
+        tool_call_id="t0",
+        review_required=False,
+    )
+    plain_blob = json.dumps(plain, ensure_ascii=False)
+    assert "Review" not in plain_blob
+    assert "Reason" not in plain_blob
+    assert "Purpose" in plain_blob
+    assert "Pending" not in plain_blob
+
+    pending = build_tool_call_pending_card(
+        tool_name="bash",
+        arguments={
+            "command": "rm -rf /tmp/victim",
+            "purpose": "按用户要求删除临时目录",
+        },
+        tool_call_id="t1",
+        review_required=True,
+        review_trigger="rm -rf 递归删除",
+    )
+    pending_blob = json.dumps(pending, ensure_ascii=False)
+    assert "Purpose" in pending_blob
+    assert "按用户要求删除临时目录" in pending_blob
+    assert "Review" in pending_blob
+    assert "Pending" in pending_blob
+    assert "rm -rf 递归删除" in pending_blob
+
+    card = build_tool_trace_card(
+        tool_name="bash",
+        success=True,
+        message="已删除",
+        duration_ms=12,
+        error=None,
+        arguments={
+            "command": "rm -rf /tmp/victim",
+            "purpose": "按用户要求删除临时目录",
+        },
+        review_decision="allow",
+        review_required=True,
+        review_trigger="rm -rf 递归删除",
+        review_rationale="用户明确要求删除该临时目录",
+    )
+    blob = json.dumps(card, ensure_ascii=False)
+    assert "Accept | 用户明确要求删除该临时目录" in blob
+    assert "Reason" in blob
+    assert "rm -rf 递归删除" in blob
+    assert "Purpose" in blob
+    assert "**Input**" in blob
+    assert "**Output**" in blob
+    assert "```text" in blob
+    assert "按用户要求删除临时目录" in blob
+    panels = [
+        el
+        for el in card["body"]["elements"]
+        if el.get("tag") == "collapsible_panel"
+    ]
+    assert [el["header"]["title"]["content"] for el in panels] == [
+        "**Input**",
+        "**Output**",
+    ]
+    assert all(el["expanded"] is False for el in panels)
+
+    long_card = build_tool_trace_card(
+        tool_name="bash",
+        success=True,
+        message="x" * 3000,
+        duration_ms=12,
+        error=None,
+        arguments={
+            "command": "ls",
+            "purpose": "查看目录",
+        },
+        review_decision="allow",
+        review_rationale="只是列目录",
+    )
+    panels = [
+        el
+        for el in long_card["body"]["elements"]
+        if el.get("tag") == "collapsible_panel"
+    ]
+    assert [el["header"]["title"]["content"] for el in panels] == [
+        "**Input**",
+        "**Output**",
+    ]
+    assert all(el["expanded"] is False for el in panels)
+    assert "```text" in panels[-1]["elements"][0]["content"]
+
+
 def test_build_tool_trace_card_includes_data_preview() -> None:
     card = build_tool_trace_card(
         tool_name="bash",
@@ -95,7 +186,9 @@ def test_build_tool_trace_card_includes_data_preview() -> None:
 
 
 def test_build_agent_reply_markdown_card() -> None:
-    card = build_agent_reply_markdown_card("## 标题\n- **粗体** [链接](https://example.com)")
+    card = build_agent_reply_markdown_card(
+        "## 标题\n- **粗体** [链接](https://example.com)"
+    )
     assert card["schema"] == "2.0"
     body = card["body"]["elements"][0]
     assert body["tag"] == "markdown"

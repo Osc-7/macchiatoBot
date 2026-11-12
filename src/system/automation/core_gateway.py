@@ -1200,6 +1200,70 @@ class AutomationCoreGateway:
             enabled = bool(getattr(entry.profile, "approval_bypass_enabled", False))
         return {"session_id": sid, "dangerous_mode_enabled": enabled}
 
+    async def set_review_mode(
+        self,
+        *,
+        mode: str,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Set this session's boundary reviewer: user or auto_review."""
+        reviewer = (mode or "").strip().lower()
+        if reviewer not in ("user", "auto_review"):
+            raise ValueError("review mode 必须是 user 或 auto_review")
+        sid = (session_id or self._active_session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id 不能为空")
+        pool = self._kernel_scheduler.core_pool
+        await pool.acquire(
+            sid,
+            source=self._source,
+            user_id=self._owner_id,
+            create_if_missing=True,
+            profile=None,
+        )
+        entry = pool.get_entry(sid)
+        if entry is None or getattr(entry, "profile", None) is None:
+            raise RuntimeError(f"session profile not found: {sid}")
+        profile = replace(entry.profile, approvals_reviewer=reviewer)
+        await pool.acquire(
+            sid,
+            source=self._source,
+            user_id=self._owner_id,
+            create_if_missing=True,
+            profile=profile,
+        )
+        await self.mark_activity(sid)
+        return self.get_review_mode_status(session_id=sid)
+
+    def get_review_mode_status(
+        self,
+        *,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        sid = (session_id or self._active_session_id or "").strip()
+        if not sid:
+            raise ValueError("session_id 不能为空")
+        entry = self._kernel_scheduler.core_pool.get_entry(sid)
+        profile = getattr(entry, "profile", None) if entry is not None else None
+        reviewer = getattr(profile, "approvals_reviewer", None) if profile else None
+        if reviewer not in ("user", "auto_review"):
+            from agent_core.config import get_config
+
+            perms = getattr(get_config(), "permissions", None)
+            reviewer = getattr(perms, "approvals_reviewer", None) or "user"
+        yolo = (
+            bool(getattr(profile, "approval_bypass_enabled", False))
+            if profile
+            else False
+        )
+        effective = "yolo" if yolo else ("auto" if reviewer == "auto_review" else "ask")
+        return {
+            "session_id": sid,
+            "approvals_reviewer": reviewer,
+            "dangerous_mode_enabled": yolo,
+            "effective_mode": effective,
+        }
+
     def _reject_workspace_switch(self, session_id: str) -> None:
         """水源、定时任务等会话不能改远程绑定。"""
         from agent_core.kernel_interface.profile import may_switch_workspace

@@ -164,8 +164,8 @@ def _format_token_usage(u: Dict[str, Any]) -> str:
 
 def _goal_help_text() -> str:
     return """Goal 指令（Agent 会话内工作目标）：
+/goal                列出当前活跃目标（/goal list 相同）
 /goal <instruction>  创建目标并开始执行（例：/goal 重构 auth 模块并补测试）
-/goal list           列出当前活跃目标
 /goal help           显示此帮助
 
 与用户待办 add_task 不同：goal 是 Agent 当前会话的工作计划。"""
@@ -206,13 +206,33 @@ def _format_goal_list_result(res: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _skill_help_text() -> str:
+    return """技能：
+/skill 或 /skill list  列出当前工作区可用技能
+/skill <name>          强制加载技能（等同 load_skill）"""
+
+
+def _schedule_help_text() -> str:
+    return """日程与定时：
+/schedule            列出当前会话的定时唤醒，以及全部定时任务
+/schedule wakes      只看 schedule_wake（/wake 相同）
+/schedule jobs       只看定时任务（/jobs、/cron 相同）
+/schedule help       显示此帮助
+
+定时唤醒属于当前会话；定时任务是 daemon 上的周期/定点任务。"""
+
+
 def _help_text() -> str:
     return """可用指令：
 /clear - 清空对话历史
-/goal <instruction> - 创建 Agent 工作目标并开始执行
-/goal list - 列出当前活跃目标
+/goal - 列出当前 Agent 工作目标（/goal list 相同）
+/goal <instruction> - 创建目标并开始执行
 /interrupt 或 /cancel 或 /stop - 中断当前正在执行的内核任务（等同 CLI 中 Ctrl+C 正在处理时）
-/compress [N] - 主动折叠上下文为摘要（可选 N 指定保留最近几轮）
+/retry 或 /continue - 暂停之后让模型从中断处接着做（/stop、重启 daemon 或资源就绪后）
+/status - 会话、模型、审批模式，以及是否仍在执行
+/context - 当前上下文占用了多少窗口
+/tasks - 列出待办（/tasks all|completed|overdue）
+/compact [N] - 主动折叠上下文为摘要（/compress 仍可用；可选 N 指定保留最近几轮）
 /usage 或 /stats - 本会话 token 用量
 /model 或 /model list - 列出可用 LLM（★ 为当前主对话）
 /model <备注名或配置名> - 切换主对话模型（与配置里 label 一致即可，可含空格）
@@ -224,20 +244,116 @@ def _help_text() -> str:
 /session new [id] - 创建并切换到新会话
 /session delete <id> - 删除会话记录
 /new [id] - 快速新开 core 对话（等价 /session new [id]）
+/schedule - 列出当前会话定时唤醒和全部定时任务
+/wake - 只列出当前会话的 schedule_wake
+/jobs 或 /cron - 只列出定时任务
 /remote-use <login> [path] [--profile dev] - 将当前会话切换到远程工作区模式
 /remote-status - 查看当前会话远程工作区状态
 /remote-release 或 /cloud-use - 释放远程工作区，恢复云端工作区
-/mcp list - 列出已声明的 MCP（location / attach_on / 是否已挂）
+/mcp 或 /mcp list - 列出已声明的 MCP（location / attach_on / 是否已挂）
 /mcp attach <name> - 将配置中的 MCP 挂到当前会话
 /mcp detach <name> - 从当前会话卸下 MCP
 /mcp reload <name> - 重新加载 MCP
-/skill - 列出当前工作区可用技能（远程模式下列远程）
-/skill <name> - 强制加载技能（等同 load_skill；参数一律当技能名，包括 list）
-/dangerously on|off|status - 切换危险放行模式（授权用户可跳过人工审批）
+/skill 或 /skill list - 列出当前工作区可用技能（远程模式下列远程）
+/skill <name> - 强制加载技能（等同 load_skill）
+/ask - 越界动作改回等待人工批准，并关闭 yolo
+/auto - 越界动作交给 deepseek_flash 审查，并关闭 yolo
+/yolo on|off|status - 跳过审批直接执行（/dangerously 仍可用，仅授权用户）
+/mode ask|auto|yolo|status - 查看或切换上面三种审批模式
 /help - 显示此帮助"""
 
 
+def _format_permission_mode(status: Dict[str, Any]) -> str:
+    effective = str(status.get("effective_mode") or "")
+    reviewer = str(status.get("approvals_reviewer") or "user")
+    sid = str(status.get("session_id") or "")
+    labels = {
+        "ask": "ask：越界动作等待人工批准",
+        "auto": "auto：越界动作由 deepseek_flash 审查",
+        "yolo": "yolo：跳过审批，直接执行",
+    }
+    line = labels.get(effective, f"审批者 {reviewer}")
+    if status.get("dangerous_mode_enabled") and effective != "yolo":
+        line += "（yolo 仍开启，会盖过审查）"
+    return f"当前审批模式: {line}\n会话: {sid}"
+
+
+async def _handle_permission_mode_command(
+    client: "AutomationIPCClient",
+    cmd_lower: str,
+    parts: List[str],
+) -> Tuple[bool, str]:
+    """/ask、/auto、/yolo、/mode。yolo 与旧的 /dangerously 是同一开关。"""
+    if cmd_lower == "ask":
+        target = "ask"
+    elif cmd_lower == "auto":
+        target = "auto"
+    elif cmd_lower in ("yolo", "dangerously", "danger", "dangerous"):
+        action = (
+            parts[1].strip().lower()
+            if len(parts) > 1
+            else "on" if cmd_lower == "yolo" else "status"
+        )
+        if action not in {"on", "off", "status"}:
+            return True, "用法: /yolo on|off|status"
+        target = (
+            "status" if action == "status" else ("yolo" if action == "on" else "ask")
+        )
+        if action == "off":
+            target = "keep-reviewer"
+    elif cmd_lower == "mode":
+        action = parts[1].strip().lower() if len(parts) > 1 else "status"
+        if action not in {"ask", "auto", "yolo", "status"}:
+            return True, "用法: /mode ask|auto|yolo|status"
+        target = action
+    else:
+        return True, "用法: /mode ask|auto|yolo|status"
+
+    if target == "status":
+        try:
+            status = await client.get_review_mode()
+        except Exception as exc:
+            return True, f"读取审批模式失败: {exc}"
+        return True, _format_permission_mode(status or {})
+
+    wants_yolo = target == "yolo"
+    disable_yolo = target in {"ask", "auto", "keep-reviewer"}
+    if (wants_yolo or disable_yolo) and target != "keep-reviewer":
+        if wants_yolo and not _can_toggle_dangerous_mode(client):
+            return True, "没有权限开启 yolo。越界动作仍按当前审查模式处理。"
+    if wants_yolo or (disable_yolo and _can_toggle_dangerous_mode(client)):
+        try:
+            await client.set_dangerous_mode(enabled=wants_yolo)
+        except Exception as exc:
+            return True, f"切换 yolo 失败: {exc}"
+    elif disable_yolo:
+        # 不能关 yolo 时仍允许改审查者，但要告诉用户 yolo 仍会盖过它。
+        pass
+
+    if target == "keep-reviewer":
+        try:
+            status = await client.get_review_mode()
+        except Exception as exc:
+            return True, f"读取审批模式失败: {exc}"
+        return True, "已关闭 yolo。\n" + _format_permission_mode(status or {})
+
+    reviewer = "auto_review" if target == "auto" else "user"
+    if target == "yolo":
+        try:
+            status = await client.get_review_mode()
+        except Exception as exc:
+            return True, f"读取审批模式失败: {exc}"
+        return True, _format_permission_mode(status or {})
+    try:
+        status = await client.set_review_mode(mode=reviewer)
+    except Exception as exc:
+        return True, f"切换审批模式失败: {exc}"
+    return True, _format_permission_mode(status or {})
+
+
 def _can_toggle_dangerous_mode(client: Any) -> bool:
+    if getattr(client, "allow_dangerous_toggle", False) is True:
+        return True
     cfg = get_config().feishu
 
     # 统一用户名检查（dashboard / 未来多端共用）
@@ -380,7 +496,7 @@ def _format_compress_result(res: Dict[str, Any]) -> str:
     if not res.get("session_loaded", True):
         return (
             "上下文压缩：当前会话尚未在 daemon 内驻留，无法压缩。\n"
-            "请先发送任意消息触发加载，再执行 /compress。"
+            "请先发送任意消息触发加载，再执行 /compact。"
         )
 
     before = int(res.get("messages_before", 0) or 0)
@@ -402,6 +518,383 @@ def _format_compress_result(res: Dict[str, Any]) -> str:
         f"当前模型: {model}\n"
         f"累计压缩轮次: {rounds}"
     )
+
+
+def _short_when(value: Any) -> str:
+    text = str(value or "").strip().replace("T", " ")
+    if len(text) >= 16:
+        return text[:16]
+    return text
+
+
+def _format_eta(seconds: Any) -> str:
+    try:
+        sec = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return ""
+    if sec < 60:
+        return f"{sec} 秒后"
+    if sec < 3600:
+        return f"{sec // 60} 分钟后"
+    if sec < 86400:
+        hours, minutes = divmod(sec // 60, 60)
+        if minutes:
+            return f"{hours} 小时 {minutes} 分钟后"
+        return f"{hours} 小时后"
+    days, hours = divmod(sec // 3600, 24)
+    if hours:
+        return f"{days} 天 {hours} 小时后"
+    return f"{days} 天后"
+
+
+def _format_wake_lines(res: Dict[str, Any]) -> List[str]:
+    wakes_raw = res.get("wakes")
+    wakes = (
+        [w for w in wakes_raw if isinstance(w, dict)]
+        if isinstance(wakes_raw, list)
+        else []
+    )
+    if not wakes:
+        return ["当前会话没有待触发的定时唤醒。"]
+    lines = [f"当前会话定时唤醒（{len(wakes)}）："]
+    for wake in wakes:
+        when = _short_when(wake.get("fire_at_iso") or wake.get("fire_at"))
+        eta = _format_eta(wake.get("seconds_until"))
+        when_bits = "  ".join(bit for bit in (when, eta) if bit)
+        label = str(wake.get("label") or "").strip()
+        if label == "goal-check":
+            label = "系统续跑"
+        title = str(wake.get("wake_id") or "—")
+        if label:
+            title = f"{title}  [{label}]"
+        lines.append(f"- {title}" + (f"  {when_bits}" if when_bits else ""))
+        message = " ".join(str(wake.get("message") or "").split())
+        if len(message) > 80:
+            message = message[:77] + "…"
+        if message:
+            lines.append(f"    {message}")
+    return lines
+
+
+def _format_job_lines(res: Dict[str, Any]) -> List[str]:
+    jobs_raw = res.get("jobs")
+    jobs = (
+        [j for j in jobs_raw if isinstance(j, dict)]
+        if isinstance(jobs_raw, list)
+        else []
+    )
+    if not jobs:
+        return ["没有定时任务。"]
+    lines = [f"定时任务（{len(jobs)}）："]
+    for job in jobs:
+        name = str(job.get("job_name") or "—")
+        state = "on" if job.get("enabled", True) else "off"
+        schedule = str(job.get("schedule_desc") or "unknown")
+        nxt = _short_when(job.get("next_run_at"))
+        extra = f"  下次 {nxt}" if nxt else ""
+        lines.append(f"- {name}  [{state}]  {schedule}{extra}")
+        preview = str(job.get("instruction_preview") or "").strip()
+        if preview:
+            lines.append(f"    {preview}")
+    return lines
+
+
+def _schedule_view(raw: str, parts: List[str]) -> Optional[str]:
+    """返回 both / wakes / jobs / help；不是日程命令时返回 None。
+
+    没有前导 / 时，只接受完整的列出命令，避免把「schedule a meeting」当成指令。
+    """
+    if not parts:
+        return None
+    cmd = parts[0].lower()
+    rest = parts[1:]
+    slashed = raw.startswith("/")
+    if cmd in {"wake", "wakes"}:
+        if rest and (not slashed or rest[0].lower() not in {"list", "ls"}):
+            return "help" if slashed else None
+        return "wakes"
+    if cmd in {"jobs", "cron"}:
+        if rest and (not slashed or rest[0].lower() not in {"list", "ls"}):
+            return "help" if slashed else None
+        return "jobs"
+    if cmd != "schedule":
+        return None
+    if not rest:
+        return "both"
+    sub = rest[0].lower()
+    if sub in {"list", "ls"}:
+        return "both"
+    if sub in {"wakes", "wake"}:
+        return "wakes"
+    if sub in {"jobs", "job", "cron"}:
+        return "jobs"
+    if sub in {"help", "-h", "?"}:
+        return "help"
+    return "help" if slashed else None
+
+
+async def _render_schedule(client: Any, view: str) -> str:
+    if view == "help":
+        return _schedule_help_text()
+    errors: List[str] = []
+    sections: List[str] = []
+    if view in {"both", "wakes"}:
+        try:
+            wakes = await client.list_scheduled_wakes()
+        except Exception as exc:
+            errors.append(f"读取定时唤醒失败: {exc}")
+        else:
+            sections.extend(
+                _format_wake_lines(wakes if isinstance(wakes, dict) else {})
+            )
+    if view in {"both", "jobs"}:
+        try:
+            jobs = await client.list_scheduled_jobs()
+        except Exception as exc:
+            errors.append(f"读取定时任务失败: {exc}")
+        else:
+            sections.extend(_format_job_lines(jobs if isinstance(jobs, dict) else {}))
+    if errors:
+        sections.extend(errors)
+    return "\n".join(sections) or "没有可显示的日程。"
+
+
+def _simple_command(raw: str, parts: List[str], names: set[str]) -> Optional[str]:
+    """精确命令返回 run；带 / 但参数不对返回 help；普通句子返回 None。"""
+    if not parts or parts[0].lower() not in names:
+        return None
+    if len(parts) == 1:
+        return "run"
+    if not raw.startswith("/"):
+        return None
+    return "help"
+
+
+def _tasks_query(raw: str, parts: List[str]) -> Optional[str]:
+    if not parts or parts[0].lower() not in {"tasks", "todos", "todo"}:
+        return None
+    if len(parts) == 1:
+        return "todo"
+    sub = parts[1].lower()
+    aliases = {
+        "list": "todo",
+        "ls": "todo",
+        "todo": "todo",
+        "done": "completed",
+        "all": "all",
+        "completed": "completed",
+        "overdue": "overdue",
+        "help": "help",
+        "-h": "help",
+        "?": "help",
+    }
+    if sub in aliases:
+        return aliases[sub]
+    return "help" if raw.startswith("/") else None
+
+
+def _tasks_help_text() -> str:
+    return """待办：
+/tasks                 列出未完成待办
+/tasks all             全部（不含已取消）
+/tasks completed       已完成
+/tasks overdue         已过期
+
+这是用户待办，不是 /goal 的 Agent 工作目标。"""
+
+
+def _active_model_label(models: Any) -> str:
+    rows = models if isinstance(models, list) else []
+    for row in rows:
+        if isinstance(row, dict) and row.get("is_active"):
+            label = row.get("label")
+            if label not in (None, ""):
+                return str(label).strip()
+            return str(row.get("name") or "—")
+    return "—"
+
+
+def _context_line(usage: Dict[str, Any]) -> str:
+    max_tokens = usage.get("context_window_max_tokens")
+    current = usage.get("context_window_current_tokens")
+    remaining = usage.get("context_window_remaining_tokens")
+    if not (
+        isinstance(max_tokens, int)
+        and max_tokens > 0
+        and isinstance(current, int)
+        and isinstance(remaining, int)
+    ):
+        return ""
+    percent = min(100, round(100 * current / max_tokens))
+    return f"上下文: {current:,} / {max_tokens:,}（{percent}%），剩余 {remaining:,}"
+
+
+async def _render_status(client: Any) -> str:
+    sid = str(getattr(client, "active_session_id", "") or "—")
+    lines = [f"会话: {sid}"]
+    try:
+        lines.append(f"模型: {_active_model_label(await client.list_models())}")
+    except Exception as exc:
+        lines.append(f"模型: 读取失败 ({exc})")
+    try:
+        review = await client.get_review_mode()
+        lines.append(
+            _format_permission_mode(review if isinstance(review, dict) else {})
+        )
+    except Exception as exc:
+        lines.append(f"审批: 读取失败 ({exc})")
+    usage: Dict[str, Any] = {}
+    try:
+        raw_usage = await client.get_token_usage()
+        if isinstance(raw_usage, dict):
+            usage = raw_usage
+    except Exception as exc:
+        lines.append(f"用量: 读取失败 ({exc})")
+    else:
+        calls = usage.get("call_count", 0)
+        total = usage.get("total_tokens", 0)
+        cost = ""
+        if usage.get("cost_yuan") is not None:
+            try:
+                cost = f"，约 ¥{float(usage['cost_yuan']):.4f}"
+            except (TypeError, ValueError):
+                cost = ""
+        lines.append(f"用量: {calls} 次调用，合计 {total} token{cost}")
+        ctx = _context_line(usage)
+        if ctx:
+            lines.append(ctx)
+    try:
+        turns = await client.get_turn_count()
+        lines.append(f"轮次: {int(turns)}")
+    except Exception:
+        pass
+    try:
+        queue = await client.terminal_queue()
+        inflight = queue.get("inflight_sessions") if isinstance(queue, dict) else {}
+        running = isinstance(inflight, dict) and int(inflight.get(sid, 0) or 0) > 0
+        lines.append("执行: 进行中，/stop 可中断" if running else "执行: 空闲")
+    except Exception as exc:
+        lines.append(f"执行: 读取失败 ({exc})")
+    try:
+        remote = await client.remote_workspace_status()
+        state = remote.get("state") if isinstance(remote, dict) else None
+        if isinstance(state, dict) and (
+            state.get("login")
+            or state.get("resolved_path")
+            or state.get("requested_path")
+        ):
+            login = state.get("login") or "—"
+            path = state.get("resolved_path") or state.get("requested_path") or "—"
+            lines.append(f"远程: {login} {path}")
+        else:
+            lines.append("远程: 未启用")
+    except Exception:
+        pass
+    return "\n".join(lines)
+
+
+async def _render_context(client: Any) -> str:
+    try:
+        raw_usage = await client.get_token_usage()
+    except Exception as exc:
+        return f"读取上下文失败: {exc}"
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    ctx = _context_line(usage)
+    if not ctx:
+        return "当前会话还没有上下文窗口数据。先发送一条消息，或换一个声明了窗口大小的模型。"
+    lines = [ctx]
+    last_prompt = usage.get("context_window_last_prompt_tokens")
+    if isinstance(last_prompt, int) and last_prompt > 0:
+        lines.append(f"上一轮实际输入: {last_prompt:,} token")
+    sid = str(getattr(client, "active_session_id", "") or "").strip()
+    if sid:
+        try:
+            detail = await client.terminal_inspect(sid)
+        except Exception:
+            detail = None
+        if isinstance(detail, dict) and detail.get("context_message_count") is not None:
+            lines.append(f"上下文消息: {detail.get('context_message_count')} 条")
+    max_tokens = usage.get("context_window_max_tokens")
+    current = usage.get("context_window_current_tokens")
+    if (
+        isinstance(max_tokens, int)
+        and max_tokens > 0
+        and isinstance(current, int)
+        and current / max_tokens >= 0.8
+    ):
+        lines.append("窗口已经比较满，可以用 /compact 折叠。")
+    return "\n".join(lines)
+
+
+def _format_task_lines(res: Dict[str, Any]) -> str:
+    tasks_raw = res.get("tasks")
+    tasks = (
+        [t for t in tasks_raw if isinstance(t, dict)]
+        if isinstance(tasks_raw, list)
+        else []
+    )
+    query = str(res.get("query_type") or "todo")
+    labels = {
+        "todo": "待办",
+        "all": "全部任务",
+        "completed": "已完成",
+        "overdue": "已过期",
+    }
+    title = labels.get(query, "任务")
+    if not tasks:
+        return f"没有{title}。"
+    lines = [f"{title}（{len(tasks)}）："]
+    for task in tasks[:30]:
+        name = str(task.get("title") or "—")
+        priority = str(task.get("priority") or "")
+        status = str(task.get("status") or "")
+        due = str(task.get("due_date") or "").strip()
+        bits = [bit for bit in (priority, status, due) if bit]
+        suffix = f"  [{' · '.join(bits)}]" if bits else ""
+        mark = "过期 " if task.get("overdue") and query != "overdue" else ""
+        lines.append(f"- {mark}{name}{suffix}")
+    if len(tasks) > 30:
+        lines.append(f"... 还有 {len(tasks) - 30} 条")
+    return "\n".join(lines)
+
+
+async def _render_tasks(client: Any, query: str) -> str:
+    if query == "help":
+        return _tasks_help_text()
+    try:
+        res = await client.list_user_tasks(query_type=query)
+    except Exception as exc:
+        return f"列出待办失败: {exc}"
+    return _format_task_lines(res if isinstance(res, dict) else {})
+
+
+CONTINUE_AFTER_PAUSE_TEXT = (
+    "刚才的工作被暂停了，可能是手动 /stop、daemon 重启，或在等资源。"
+    "请从中断的地方继续，不要重头开始，也不要重复已经完成的部分。"
+)
+
+
+async def _session_is_running(client: Any) -> bool:
+    sid = str(getattr(client, "active_session_id", "") or "").strip()
+    if not sid:
+        return False
+    try:
+        queue = await client.terminal_queue()
+    except Exception:
+        return False
+    inflight = queue.get("inflight_sessions") if isinstance(queue, dict) else {}
+    return isinstance(inflight, dict) and int(inflight.get(sid, 0) or 0) > 0
+
+
+async def prepare_resume_input(client: Any, text: str) -> Tuple[str, Optional[str]]:
+    """把续跑命令转成聊天输入，由前端原有 hooks / 附件交付链路执行。"""
+    raw = text.strip()
+    parts = raw.removeprefix("/").split()
+    if _simple_command(raw, parts, {"retry", "continue"}) != "run":
+        return text, None
+    if await _session_is_running(client):
+        return text, "当前会话还在执行。先 /stop，再 /retry。"
+    return CONTINUE_AFTER_PAUSE_TEXT, None
 
 
 async def try_handle_slash_command(
@@ -456,54 +949,38 @@ async def try_handle_slash_command(
             "No active chat session.",
         )
 
-    # /compress [N]
-    if cmd_lower == "compress":
+    # /compact [N]（/compress 仍可用）
+    if cmd_lower in ("compact", "compress"):
         keep_arg: Optional[int] = None
         if len(parts) >= 2:
             try:
                 keep_arg = max(1, int(parts[1]))
             except (TypeError, ValueError):
-                return True, "用法: /compress [N]   N 为保留最近几轮（正整数）"
+                return True, "用法: /compact [N]   N 为保留最近几轮（正整数）"
         try:
             res = await client.compress_context(keep_arg)
         except Exception as exc:
             return True, f"压缩失败: {exc}"
         return True, _format_compress_result(res or {})
 
-    if cmd_lower in ("dangerously", "danger", "dangerous"):
-        action = parts[1].strip().lower() if len(parts) > 1 else "status"
-        if action not in {"on", "off", "status"}:
-            return True, "Usage: /dangerously on|off|status"
-        if action in {"on", "off"} and not _can_toggle_dangerous_mode(client):
-            return True, (
-                "Permission denied: your account is not allowed to toggle dangerous mode."
-            )
-        try:
-            if action == "status":
-                status = await client.get_dangerous_mode()
-            else:
-                status = await client.set_dangerous_mode(enabled=(action == "on"))
-        except Exception as exc:
-            return True, f"Failed to update dangerous mode: {exc}"
-        enabled_now = bool(status.get("dangerous_mode_enabled"))
-        sid = str(status.get("session_id") or getattr(client, "active_session_id", ""))
-        return True, (
-            "Dangerous mode is ENABLED.\n"
-            "Human approval is bypassed for permission checks in this session.\n"
-            f"Session: {sid}"
-            if enabled_now
-            else "Dangerous mode is DISABLED.\n"
-            "Human approval is required again.\n"
-            f"Session: {sid}"
-        )
+    if cmd_lower in (
+        "mode",
+        "ask",
+        "auto",
+        "yolo",
+        "dangerously",
+        "danger",
+        "dangerous",
+    ):
+        return await _handle_permission_mode_command(client, cmd_lower, parts)
 
     # /goal — 直接创建 Agent 工作目标
     if cmd_lower == "goal" or (parts and parts[0].lower() == "goal"):
         sub = cmd_text.split(maxsplit=1)[1].strip() if len(parts) > 1 else ""
         sub_l = sub.lower()
-        if not sub or sub_l in ("help", "-h", "?"):
+        if sub_l in ("help", "-h", "?"):
             return True, _goal_help_text()
-        if sub_l in ("list", "ls"):
+        if not sub or sub_l in ("list", "ls"):
             try:
                 res = await client.list_goals()
             except Exception as exc:
@@ -611,7 +1088,10 @@ async def try_handle_slash_command(
 
     if cmd_lower == "skill" or cmd_lower.startswith("skill "):
         name = cmd_text.split(maxsplit=1)[1].strip() if len(parts) > 1 else ""
-        if not name:
+        name_l = name.lower()
+        if name_l in ("help", "-h", "?"):
+            return True, _skill_help_text()
+        if not name or name_l in ("list", "ls"):
             try:
                 res = await client.list_skills()
             except Exception as exc:
@@ -638,6 +1118,36 @@ async def try_handle_slash_command(
         where = "远程工作区" if backend == "remote" else "本地工作区"
         suffix = "，已写入会话上下文" if injected else ""
         return True, f"已强制加载技能 `{name}`（{where}）{suffix}。"
+
+    schedule_view = _schedule_view(raw, parts)
+    if schedule_view is not None:
+        return True, await _render_schedule(client, schedule_view)
+
+    status_view = _simple_command(raw, parts, {"status"})
+    if status_view == "help":
+        return True, "用法: /status"
+    if status_view == "run":
+        return True, await _render_status(client)
+
+    context_view = _simple_command(raw, parts, {"context"})
+    if context_view == "help":
+        return True, "用法: /context"
+    if context_view == "run":
+        return True, await _render_context(client)
+
+    tasks_query = _tasks_query(raw, parts)
+    if tasks_query is not None:
+        return True, await _render_tasks(client, tasks_query)
+
+    retry_view = _simple_command(raw, parts, {"retry", "continue"})
+    if retry_view == "help":
+        return (
+            True,
+            "用法: /retry\n暂停之后让模型从中断处继续。正在执行时请先 /stop。",
+        )
+    if retry_view == "run":
+        _, reply = await prepare_resume_input(client, raw)
+        return (True, reply) if reply else (False, None)
 
     if cmd_lower.startswith("remote-use"):
         parsed, err = _parse_remote_use_args(cmd_text)
@@ -751,6 +1261,8 @@ async def try_handle_slash_command(
 
     # /session 系列
     if cmd_lower != "session":
+        if raw.startswith("/"):
+            return True, f"未知命令: /{cmd_lower}\n输入 /help 查看可用命令。"
         return False, None
 
     sub = parts[1].lower() if len(parts) > 1 else "show"

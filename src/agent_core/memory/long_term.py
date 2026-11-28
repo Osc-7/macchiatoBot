@@ -102,6 +102,7 @@ class LongTermMemory:
         self._md_dir = self._dir / "markdown"
         self._md_dir.mkdir(parents=True, exist_ok=True)
         self._entries: List[MemoryEntry] = self._load()
+        self._removed_entry_ids: set[str] = set()
         self._entries_mtime: float = (
             self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
         )
@@ -122,12 +123,21 @@ class LongTermMemory:
         return entries
 
     def _save(self) -> None:
-        content = "".join(
-            json.dumps(entry.to_dict(), ensure_ascii=False) + "\n"
-            for entry in self._entries
-        )
         with memory_write_lock(self._owner_lock):
+            latest = self._load()
+            current_ids = {entry.id for entry in self._entries}
+            for entry in latest:
+                if (
+                    entry.id not in current_ids
+                    and entry.id not in self._removed_entry_ids
+                ):
+                    self._entries.append(entry)
+            content = "".join(
+                json.dumps(entry.to_dict(), ensure_ascii=False) + "\n"
+                for entry in self._entries
+            )
             atomic_write_text(self._entries_file, content)
+            self._removed_entry_ids.clear()
         self._entries_mtime = (
             self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
         )
@@ -481,6 +491,7 @@ class LongTermMemory:
         )
 
         merged_ids = {e.id for e in to_merge}
+        self._removed_entry_ids.update(merged_ids)
         new_entries: List[MemoryEntry] = []
         inserted = False
         for e in self._entries:

@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import asyncio
 from pathlib import Path
 
 import pytest
 
 from agent_core.config import Config, LLMConfig, MemoryConfig
 from agent_core.memory.memory_corpus import MemoryCorpus
-from agent_core.memory.memory_docs import normalize_memory_doc_name, resolve_memory_doc_path
-from system.tools.memory_tools import MemorySearchTool, MemoryStoreTool, MemoryUpdateTool
+from agent_core.memory.memory_docs import (
+    normalize_memory_doc_name,
+    resolve_memory_doc_path,
+)
+from system.tools.memory_tools import (
+    MemorySearchTool,
+    MemoryStoreTool,
+    MemoryUpdateTool,
+)
 
 
 @pytest.mark.asyncio
@@ -35,7 +43,9 @@ async def test_memory_store_then_search():
 
 @pytest.fixture
 def minimal_config():
-    return Config(llm=LLMConfig(api_key="t", model="t"), memory=MemoryConfig(enabled=True))
+    return Config(
+        llm=LLMConfig(api_key="t", model="t"), memory=MemoryConfig(enabled=True)
+    )
 
 
 @pytest.mark.asyncio
@@ -48,7 +58,9 @@ async def test_memory_store_file_path_md():
         store = MemoryStoreTool(corpus)
         search = MemorySearchTool(corpus)
 
-        stored = await store.execute(file_path=str(src), category="docs", title="lecture")
+        stored = await store.execute(
+            file_path=str(src), category="docs", title="lecture"
+        )
         assert stored.success
         found = await search.execute(query="向量")
         assert found.success
@@ -82,6 +94,35 @@ async def test_memory_update_memory_doc(minimal_config):
         assert result.data["backend"] == "daemon"
         text = mem_md.read_text(encoding="utf-8")
         assert "深色模式" in text
+
+
+@pytest.mark.asyncio
+async def test_memory_update_parallel_threads_keep_both_appends(minimal_config):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        owner = Path(tmpdir) / "cli" / "root" / "long_term"
+        owner.mkdir(parents=True)
+        mem_md = owner / "MEMORY.md"
+        mem_md.write_text("# MEMORY\n", encoding="utf-8")
+        cfg = minimal_config.model_copy(
+            update={
+                "memory": MemoryConfig(enabled=True, memory_base_dir=str(Path(tmpdir)))
+            }
+        )
+        tool = MemoryUpdateTool(cfg)
+        results = await asyncio.gather(
+            *[
+                tool.execute(
+                    doc="memory",
+                    mode="append",
+                    content=f"\n- preference-{index}",
+                    __execution_context__={"source": "cli", "user_id": "root"},
+                )
+                for index in range(20)
+            ]
+        )
+        assert all(result.success for result in results)
+        text = mem_md.read_text(encoding="utf-8")
+        assert all(f"preference-{index}" in text for index in range(20))
 
 
 @pytest.mark.asyncio
@@ -133,7 +174,9 @@ async def test_memory_store_and_search_leave_event_loop():
     seen: dict[str, int] = {}
 
     class _Corpus:
-        def store_text(self, content: str, filename: str, category: str = "notes") -> Path:
+        def store_text(
+            self, content: str, filename: str, category: str = "notes"
+        ) -> Path:
             seen["store"] = threading.get_ident()
             return Path("/tmp") / f"{filename}.md"
 

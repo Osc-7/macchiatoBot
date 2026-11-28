@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .long_term import _QMD_COLLECTION_NAME, _QMD_LOCK, _write_to_qmd_collection
+from .write_lock import atomic_write_text, memory_write_lock, owner_lock_path
 
 _VALID_CATEGORIES = (
     "docs",
@@ -39,6 +40,7 @@ class MemoryCorpus:
     ):
         self._dir = Path(corpus_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
+        self._owner_lock = owner_lock_path(self._dir)
         self._qmd_enabled = qmd_enabled
         self._qmd_command = qmd_command
 
@@ -55,12 +57,13 @@ class MemoryCorpus:
         """将文本写入语料库并触发 embed。"""
         cat = category if category in self.VALID_CATEGORIES else "other"
         cat_dir = self._dir / cat
-        cat_dir.mkdir(parents=True, exist_ok=True)
         safe_name = re.sub(r"[^\w\-.]", "_", filename)
         if not safe_name.endswith(".md"):
             safe_name += ".md"
         md_path = cat_dir / safe_name
-        md_path.write_text(content, encoding="utf-8")
+        with memory_write_lock(self._owner_lock):
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(md_path, content)
         self._embed()
         return md_path
 
@@ -77,19 +80,19 @@ class MemoryCorpus:
 
         cat = category if category in self.VALID_CATEGORIES else "other"
         cat_dir = self._dir / cat
-        cat_dir.mkdir(parents=True, exist_ok=True)
-
         stem = title or src.stem
         safe_name = re.sub(r"[^\w\-.]", "_", stem)
         md_path = cat_dir / f"{safe_name}.md"
 
         if src.suffix.lower() == ".md":
-            md_path.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+            content = src.read_text(encoding="utf-8")
         else:
-            converted = self._convert_with_markitdown(str(src))
-            if converted is None:
+            content = self._convert_with_markitdown(str(src))
+            if content is None:
                 return None
-            md_path.write_text(converted, encoding="utf-8")
+        with memory_write_lock(self._owner_lock):
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(md_path, content)
 
         self._embed()
         return md_path
@@ -100,9 +103,10 @@ class MemoryCorpus:
         """写入单条 entry 镜像（如 recent_topic）。embed=False 时跳过 QMD 同步（调用方自行触发）。"""
         cat = category if category in self.VALID_CATEGORIES else "other"
         cat_dir = self._dir / cat
-        cat_dir.mkdir(parents=True, exist_ok=True)
         md_path = cat_dir / f"{entry_id}.md"
-        md_path.write_text(markdown, encoding="utf-8")
+        with memory_write_lock(self._owner_lock):
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(md_path, markdown)
         if embed:
             self._embed()
         return md_path
@@ -150,9 +154,7 @@ class MemoryCorpus:
                 if sp in seen_paths:
                     continue
                 seen_paths.add(sp)
-                results.append(
-                    {"path": sp, "snippet": snippet[:300], "source": source}
-                )
+                results.append({"path": sp, "snippet": snippet[:300], "source": source})
                 if len(results) >= top_n:
                     return results
 

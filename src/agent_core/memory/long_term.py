@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from .types import MemoryEntry, SessionSummary
+from .write_lock import atomic_write_text, memory_write_lock, owner_lock_path
 
 _QMD_COLLECTION_NAME = "agent_memory"
 # collection add / embed / query 共用一把锁，避免多个工作线程同时打 qmd。
@@ -92,6 +93,7 @@ class LongTermMemory:
     ):
         self._dir = Path(storage_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
+        self._owner_lock = owner_lock_path(self._dir)
         self._entries_file = self._dir / "entries.jsonl"
         self._memory_md = Path(memory_md_path)
         self._qmd_enabled = qmd_enabled
@@ -120,16 +122,24 @@ class LongTermMemory:
         return entries
 
     def _save(self) -> None:
-        with open(self._entries_file, "w", encoding="utf-8") as f:
-            for entry in self._entries:
-                f.write(json.dumps(entry.to_dict(), ensure_ascii=False) + "\n")
+        content = "".join(
+            json.dumps(entry.to_dict(), ensure_ascii=False) + "\n"
+            for entry in self._entries
+        )
+        with memory_write_lock(self._owner_lock):
+            atomic_write_text(self._entries_file, content)
         self._entries_mtime = (
             self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
         )
 
     def _append_entry(self, entry: MemoryEntry) -> None:
-        with open(self._entries_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry.to_dict(), ensure_ascii=False) + "\n")
+        with memory_write_lock(self._owner_lock):
+            with open(self._entries_file, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry.to_dict(), ensure_ascii=False) + "\n")
+                f.flush()
+                import os
+
+                os.fsync(f.fileno())
         self._entries_mtime = (
             self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
         )
@@ -217,7 +227,7 @@ class LongTermMemory:
         """
         for entry in entries:
             md_path = self._md_dir / f"{entry.id}.md"
-            md_path.write_text(entry.to_markdown(), encoding="utf-8")
+            atomic_write_text(md_path, entry.to_markdown())
             self._sync_entry_to_corpus(entry, embed=not defer_qmd)
 
         if self._qmd_enabled and not defer_qmd:
@@ -242,10 +252,11 @@ class LongTermMemory:
 
     @staticmethod
     def _ensure_memory_md_on_path(memory_md: Path) -> None:
-        if memory_md.exists():
-            return
-        memory_md.parent.mkdir(parents=True, exist_ok=True)
-        template = """\
+        with memory_write_lock(memory_md):
+            if memory_md.exists():
+                return
+            memory_md.parent.mkdir(parents=True, exist_ok=True)
+            template = """\
 # MEMORY.md - Agent 长期记忆
 
 > 本文件由记忆系统自动维护，人类可手动编辑以修正或补充。
@@ -266,7 +277,7 @@ class LongTermMemory:
 ## 经验教训
 
 """
-        memory_md.write_text(template, encoding="utf-8")
+            atomic_write_text(memory_md, template)
 
     def _search_qmd(self, query: str, top_n: int) -> List[MemoryEntry]:
         """通过 QMD 语义检索长期记忆（仅命中 _md_dir 下的条目）。"""

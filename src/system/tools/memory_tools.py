@@ -20,6 +20,7 @@ from typing import Optional
 from agent_core.config import Config, get_config
 from agent_core.memory import LongTermMemory, MemoryCorpus
 from agent_core.memory.memory_docs import resolve_memory_doc_path
+from agent_core.memory.write_lock import atomic_write_text, memory_write_lock
 from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
 from system.tools.file_tools import _search_replace_with_fallbacks
 
@@ -307,7 +308,9 @@ class MemoryUpdateTool(BaseTool):
                 message="缺少 doc 参数",
             )
 
-        resolved, err = resolve_memory_doc_path(str(doc), config=self._config, exec_ctx=exec_ctx)
+        resolved, err = resolve_memory_doc_path(
+            str(doc), config=self._config, exec_ctx=exec_ctx
+        )
         if err or resolved is None:
             return ToolResult(
                 success=False,
@@ -315,7 +318,10 @@ class MemoryUpdateTool(BaseTool):
                 message=err or f"无法解析 doc: {doc}",
             )
 
-        if doc.strip().lower() == "memory" or str(doc).split("/")[-1].lower() == "memory":
+        if (
+            doc.strip().lower() == "memory"
+            or str(doc).split("/")[-1].lower() == "memory"
+        ):
             from agent_core.memory.long_term import LongTermMemory
 
             LongTermMemory._ensure_memory_md_on_path(resolved)
@@ -340,41 +346,38 @@ class MemoryUpdateTool(BaseTool):
                     error="MISSING_PARAMS",
                     message="search_replace 需要 old_text 和 new_text",
                 )
-            if not resolved.exists():
-                return ToolResult(
-                    success=False,
-                    error="FILE_NOT_FOUND",
-                    message=f"文档不存在: {resolved}",
-                )
-            try:
-                file_content = resolved.read_text(encoding=encoding)
-            except OSError as exc:
-                return ToolResult(
-                    success=False,
-                    error="IO_ERROR",
-                    message=f"读取失败: {exc}",
-                )
-            new_content, err_msg = _search_replace_with_fallbacks(
-                file_content, old_text, new_text, replace_all
+            ok, err_msg = _write_memory_document(
+                resolved,
+                mode=mode,
+                old_text=str(old_text),
+                new_text=str(new_text),
+                replace_all=replace_all,
+                encoding=encoding,
             )
-            if err_msg:
+            if not ok:
+                if err_msg == "FILE_NOT_FOUND":
+                    error_code = "FILE_NOT_FOUND"
+                elif err_msg and err_msg.startswith(("读取失败", "写入失败")):
+                    error_code = "IO_ERROR"
+                else:
+                    error_code = "SEARCH_REPLACE_FAILED"
                 return ToolResult(
                     success=False,
-                    error="SEARCH_REPLACE_FAILED",
-                    message=err_msg,
-                )
-            assert new_content is not None
-            try:
-                resolved.write_text(new_content, encoding=encoding)
-            except OSError as exc:
-                return ToolResult(
-                    success=False,
-                    error="IO_ERROR",
-                    message=f"写入失败: {exc}",
+                    error=error_code,
+                    message=(
+                        f"文档不存在: {resolved}"
+                        if err_msg == "FILE_NOT_FOUND"
+                        else str(err_msg)
+                    ),
                 )
             return ToolResult(
                 success=True,
-                data={"doc": doc, "path": str(resolved), "backend": "daemon", "mode": mode},
+                data={
+                    "doc": doc,
+                    "path": str(resolved),
+                    "backend": "daemon",
+                    "mode": mode,
+                },
                 message=f"已更新文档: {resolved.name}",
             )
 
@@ -385,24 +388,65 @@ class MemoryUpdateTool(BaseTool):
                 error="MISSING_CONTENT",
                 message="append/overwrite 需要 content",
             )
-        try:
-            resolved.parent.mkdir(parents=True, exist_ok=True)
-            if mode == "append":
-                with open(resolved, "a", encoding=encoding) as f:
-                    f.write(content)
-            else:
-                resolved.write_text(content, encoding=encoding)
-        except OSError as exc:
+        ok, err_msg = _write_memory_document(
+            resolved,
+            mode=mode,
+            content=str(content),
+            encoding=encoding,
+        )
+        if not ok:
             return ToolResult(
                 success=False,
                 error="IO_ERROR",
-                message=f"写入失败: {exc}",
+                message=str(err_msg),
             )
         return ToolResult(
             success=True,
             data={"doc": doc, "path": str(resolved), "backend": "daemon", "mode": mode},
             message=f"已更新文档: {resolved.name}",
         )
+
+
+def _write_memory_document(
+    path: Path,
+    *,
+    mode: str,
+    encoding: str,
+    old_text: str | None = None,
+    new_text: str | None = None,
+    replace_all: bool = False,
+    content: str | None = None,
+) -> tuple[bool, str | None]:
+    """Read, modify and atomically replace one shared owner document."""
+    with memory_write_lock(path):
+        if mode == "search_replace":
+            if not path.exists():
+                return False, "FILE_NOT_FOUND"
+            try:
+                current = path.read_text(encoding=encoding)
+            except OSError as exc:
+                return False, f"读取失败: {exc}"
+            updated, error = _search_replace_with_fallbacks(
+                current, old_text or "", new_text or "", replace_all
+            )
+            if error:
+                return False, error
+            assert updated is not None
+        elif mode == "append":
+            try:
+                current = path.read_text(encoding=encoding) if path.exists() else ""
+            except OSError as exc:
+                return False, f"读取失败: {exc}"
+            updated = current + (content or "")
+        elif mode == "overwrite":
+            updated = content or ""
+        else:
+            return False, f"不支持的写入模式: {mode}"
+        try:
+            atomic_write_text(path, updated, encoding=encoding)
+        except OSError as exc:
+            return False, f"写入失败: {exc}"
+    return True, None
 
 
 # 过渡期别名（不注册到默认工具列表）

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock
 
 import pytest
@@ -41,6 +42,22 @@ def test_long_term_memory_recent_topic_appends_across_instances(tmp_path):
     contents = [t.content for t in topics]
     assert "first" in contents
     assert "second" in contents
+
+
+def test_long_term_memory_parallel_threads_do_not_drop_entries(tmp_path):
+    mem_dir = tmp_path / "owner" / "long_term"
+    memory_md = mem_dir / "MEMORY.md"
+
+    def write(index: int) -> None:
+        LongTermMemory(str(mem_dir), str(memory_md)).add_recent_topic(
+            f"topic-{index}", session_id=f"thread-{index}"
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write, range(40)))
+
+    entries = LongTermMemory(str(mem_dir), str(memory_md)).get_recent_topics(100)
+    assert {entry.content for entry in entries} == {f"topic-{i}" for i in range(40)}
 
 
 @pytest.mark.asyncio
@@ -142,24 +159,18 @@ def test_merge_oldest_chapters_merges_when_over_cap(tmp_path):
 
     # 未超限时不触发
     assert (
-        ltm.merge_oldest_chapters(
-            "feishu:user:ou_abc", max_chapters=8, merge_batch=4
-        )
+        ltm.merge_oldest_chapters("feishu:user:ou_abc", max_chapters=8, merge_batch=4)
         is None
     )
 
     # 其他 base session 的章节不参与计数
     ltm.add_recent_topic("别的会话", session_id="cli:root", tags=["chapter"])
     assert (
-        ltm.merge_oldest_chapters(
-            "feishu:user:ou_abc", max_chapters=8, merge_batch=4
-        )
+        ltm.merge_oldest_chapters("feishu:user:ou_abc", max_chapters=8, merge_batch=4)
         is None
     )
     # cli:root 自己也没超限
-    assert (
-        ltm.merge_oldest_chapters("cli:root", max_chapters=8, merge_batch=4) is None
-    )
+    assert ltm.merge_oldest_chapters("cli:root", max_chapters=8, merge_batch=4) is None
 
 
 def test_merge_oldest_chapters_ignores_non_chapter_entries(tmp_path):
@@ -172,8 +183,6 @@ def test_merge_oldest_chapters_ignores_non_chapter_entries(tmp_path):
     for i in range(10):
         ltm.add_recent_topic(f"普通条目{i}", session_id=sid)
     assert (
-        ltm.merge_oldest_chapters(
-            "feishu:user:ou_abc", max_chapters=8, merge_batch=4
-        )
+        ltm.merge_oldest_chapters("feishu:user:ou_abc", max_chapters=8, merge_batch=4)
         is None
     )

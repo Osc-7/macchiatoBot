@@ -26,9 +26,13 @@ def session_home_path(
     user_id: str,
     profile: Optional[Any] = None,
     bash_workspace_admin: Optional[bool] = None,
+    os_user: Optional[str] = None,
 ) -> Path:
     """
     当前逻辑会话的「家目录」：隔离且非管理员时为工作区单元格；否则为 ``Path.home()``。
+
+    ``os_user`` 与 bash 使用同一个 Linux 账号。有它时家目录就是这个账号的 home，
+    不再按频道名另算一个。
     """
     return resolve_session_capabilities(
         config,
@@ -36,6 +40,7 @@ def session_home_path(
         user_id=user_id,
         profile=profile,
         bash_workspace_admin=bash_workspace_admin,
+        os_user=(os_user or "").strip() or None,
     ).session_home
 
 
@@ -54,6 +59,7 @@ def session_home_path_from_exec_context(
         user_id=uid,
         profile=profile,
         bash_workspace_admin=ctx.get("bash_workspace_admin"),
+        os_user=str(ctx.get("os_user") or "").strip() or None,
     )
 
 
@@ -64,6 +70,7 @@ def session_home_path_from_agent(agent: Any) -> Path:
         source=getattr(agent, "_source", "cli") or "cli",
         user_id=getattr(agent, "_user_id", "root") or "root",
         profile=getattr(agent, "_core_profile", None),
+        os_user=getattr(agent, "_os_user", None),
     )
 
 
@@ -81,6 +88,7 @@ def _use_isolated_tilde_semantics(
         user_id=uid,
         profile=profile,
         bash_workspace_admin=ctx.get("bash_workspace_admin"),
+        os_user=str(ctx.get("os_user") or "").strip() or None,
     ).workspace_isolated
 
 
@@ -128,6 +136,7 @@ def expand_user_path_str_for_session(
         user_id=uid,
         profile=profile,
         bash_workspace_admin=ctx.get("bash_workspace_admin"),
+        os_user=str(ctx.get("os_user") or "").strip() or None,
     )
     isolated = _use_isolated_tilde_semantics(config, exec_ctx=ctx, profile=profile)
     return remap_tilde_path_str(path_str, session_home=home, isolated_cell=isolated)

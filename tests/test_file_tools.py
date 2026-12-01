@@ -954,3 +954,55 @@ class TestFileToolsIntegration:
         result = await r.execute(path="test.txt")
         assert result.success
         assert result.data["content"] == "hello"
+
+
+def test_principal_home_stays_inside_when_channel_label_differs(tmp_path) -> None:
+    """飞书入口不能把 Principal 的家目录算成另一个 Linux 用户。"""
+    from agent_core.prompts.loader import load_skill_content, resolve_skills_roots
+    from system.tools.file_tools import _resolve_read_path_for_file_tool
+
+    home = tmp_path / "homes" / "m_real"
+    skill = home / ".agents" / "skills" / "demo"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
+    config = Config(
+        llm=LLMConfig(api_key="test", model="test"),
+        memory=MemoryConfig(enabled=False, memory_base_dir=str(tmp_path / "memory")),
+        file_tools=FileToolsConfig(enabled=True, allow_read=True, base_dir=str(tmp_path)),
+        command_tools=CommandToolsConfig(
+            base_dir=str(tmp_path),
+            workspace_base_dir=str(tmp_path / "w"),
+            workspace_isolation_enabled=True,
+            bash_os_user_enabled=True,
+            bash_os_user_home_base_dir=str(tmp_path / "homes"),
+            workspace_admin_memory_owners=[],
+        ),
+    )
+    path = str(skill / "SKILL.md")
+    ctx = {
+        "source": "feishu",
+        "user_id": "p_test",
+        "os_user": "m_real",
+        "bash_workspace_admin": False,
+        "session_id": "thread:p_test:t_1",
+    }
+    resolved, err = _resolve_read_path_for_file_tool(
+        path, ctx, config.file_tools, config
+    )
+    assert err is None
+    assert resolved == (skill / "SKILL.md").resolve()
+    roots = resolve_skills_roots(
+        config,
+        source="feishu",
+        user_id="p_test",
+        os_user="m_real",
+    )
+    assert load_skill_content("demo", skill_roots=roots) == "# demo"
+    outside, outside_err = _resolve_read_path_for_file_tool(
+        path,
+        {**ctx, "os_user": ""},
+        config.file_tools,
+        config,
+    )
+    assert outside is None
+    assert outside_err and "当前用户根目录" in outside_err

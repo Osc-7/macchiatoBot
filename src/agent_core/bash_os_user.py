@@ -1,8 +1,8 @@
 """
-Bash 会话以 Linux 系统用户（runuser）运行：每个逻辑用户对应一个稳定 Linux 用户。
+Bash 会话以 Linux 系统用户（runuser）运行。
 
-管理员能力是该逻辑 Linux 用户上的权限（sudoers / sudo group），而不是切换到另一个
-共享管理员账号；这样同一个 Core 的 HOME、技能目录、文件工具与 bash 用户保持一致。
+Principal 的 Linux 账号只由 principal_id 决定，CLI / 飞书登录绑定不再各自生成执行用户。
+管理员的 sudoers / sudo group 挂在这个 Principal 账号上。群 Space 仍按频道和外部群 id 命名。
 """
 
 from __future__ import annotations
@@ -43,6 +43,47 @@ def _sanitize_segment(s: str, *, max_len: int) -> str:
     if len(t) > max_len:
         t = t[:max_len].rstrip("_") or "u"
     return t
+
+
+def canonical_principal_os_user(principal_id: str, *, prefix: str = "m_") -> str:
+    """Linux 用户名只由 Principal id 决定，不随登录频道变化。"""
+    ref = (principal_id or "").strip() or "unknown"
+    return logic_os_user_name("principal", ref, prefix=prefix)
+
+
+def resolve_owner_os_user(
+    *,
+    os_user: str | None = None,
+    legacy_key: str | None = None,
+    owner_ref: str | None = None,
+    source: str | None = None,
+    user_id: str | None = None,
+    prefix: str = "m_",
+) -> str:
+    """解析 Linux 用户名。
+
+    顺序：显式 os_user、Principal id（owner_ref）、legacy_key、source+user_id。
+    群 Space 不传 owner_ref，仍按频道和外部 id 命名。
+    """
+    explicit = (os_user or "").strip()
+    if explicit:
+        return explicit
+    ref = (owner_ref or "").strip()
+    if ref:
+        return canonical_principal_os_user(ref, prefix=prefix)
+    legacy = (legacy_key or "").strip()
+    if legacy and ":" in legacy:
+        src, _, uid = legacy.partition(":")
+        src = src.strip()
+        # legacy_key 形如 cli:local:1000 / feishu:ou_xxx —— uid 段可能含冒号，换下划线。
+        uid = uid.strip().replace(":", "_").replace("/", "_")
+        if src and uid:
+            return logic_os_user_name(src, uid, prefix=prefix)
+    src = (source or "").strip()
+    uid = (user_id or "").strip()
+    if src and uid:
+        return logic_os_user_name(src, uid, prefix=prefix)
+    return canonical_principal_os_user("unknown", prefix=prefix)
 
 
 def logic_os_user_name(
@@ -164,30 +205,48 @@ def chown_tree_to_user(paths: List[Path], posix_name: str) -> None:
         base_r = base.resolve()
         if not base_r.exists():
             continue
+        skip_full_walk = False
         try:
             st = base_r.lstat()
             if st.st_uid == uid and st.st_gid == gid:
-                # 常见重启路径：home 已属目标用户，跳过整树 walk（大 uploads 目录会卡死启动）。
+                # 常见重启路径：home 已属目标用户，跳过整树 walk（大 uploads 目录会卡死启动），
+                # 但仍须校正 daemon 常写入的受管子目录（.macchiato / .agents / data/memory）。
+                skip_full_walk = True
+        except OSError:
+            pass
+        walk_roots: list[Path] = []
+        if skip_full_walk:
+            for rel in (".macchiato", ".agents", "data/memory", ".macchiato-owner.json"):
+                cand = base_r / rel
+                if cand.exists():
+                    walk_roots.append(cand)
+        else:
+            walk_roots.append(base_r)
+
+        for target_root in walk_roots:
+            if target_root.is_file() or target_root.is_symlink():
+                try:
+                    os.chown(target_root, uid, gid, follow_symlinks=False)
+                except OSError:
+                    pass
                 continue
-        except OSError:
-            pass
-        for root, dirs, files in os.walk(base_r, topdown=False, followlinks=False):
-            for name in files:
-                p = Path(root) / name
-                try:
-                    os.chown(p, uid, gid, follow_symlinks=False)
-                except OSError:
-                    pass
-            for name in dirs:
-                p = Path(root) / name
-                try:
-                    os.chown(p, uid, gid, follow_symlinks=False)
-                except OSError:
-                    pass
-        try:
-            os.chown(base_r, uid, gid, follow_symlinks=False)
-        except OSError:
-            pass
+            for root, dirs, files in os.walk(target_root, topdown=False, followlinks=False):
+                for name in files:
+                    p = Path(root) / name
+                    try:
+                        os.chown(p, uid, gid, follow_symlinks=False)
+                    except OSError:
+                        pass
+                for name in dirs:
+                    p = Path(root) / name
+                    try:
+                        os.chown(p, uid, gid, follow_symlinks=False)
+                    except OSError:
+                        pass
+            try:
+                os.chown(target_root, uid, gid, follow_symlinks=False)
+            except OSError:
+                pass
 
 
 def minimal_subprocess_env_for_runuser(
@@ -196,9 +255,10 @@ def minimal_subprocess_env_for_runuser(
     project_root: Path,
     macchiato_real_home: Path,
     home_for_session: Optional[Path] = None,
+    target_user: Optional[str] = None,
 ) -> Dict[str, str]:
     """
-    传给 runuser 子进程的环境（不全量继承服务进程，避免泄露机密 env）。
+    传给 runuser 子进程的环境（不全量继承服务进程，避免泄露机密 env 或 USER=root）。
 
     子 shell 内仍由 workspace / admin 启动脚本导出 MACCHIATO_* 与 PATH 片段。
     ``home_for_session``：会话 ``HOME``/``PWD`` 初始值；默认与 ``cwd`` 相同（租户工作区）。
@@ -206,12 +266,17 @@ def minimal_subprocess_env_for_runuser(
     home = home_for_session if home_for_session is not None else cwd
     base = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "LC_CTYPE")}
     base.setdefault("LANG", "C.UTF-8")
+    effective_user = (target_user or "").strip()
+    if not effective_user:
+        env_user = (os.environ.get("USER") or "").strip()
+        effective_user = "" if env_user == "root" else env_user
     base.update(
         {
             "MACCHIATO_BASH": "1",
             "HOME": str(home),
             "PWD": str(cwd),
-            "USER": os.environ.get("USER", ""),
+            "USER": effective_user,
+            "LOGNAME": effective_user,
             "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
             "TERM": os.environ.get("TERM", "dumb"),
             "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
@@ -255,8 +320,11 @@ def should_use_os_home_for_logic_user(
     user_id: str,
     profile: Optional[Any] = None,
 ) -> bool:
-    """启用 Linux 用户隔离时，逻辑用户的 Linux home 即 canonical workspace/memory 根。"""
-    return bool(getattr(cmd_cfg, "bash_os_user_enabled", False))
+    """启用 Linux 用户与工作区隔离时，逻辑用户的 Linux home 即 canonical workspace/memory 根。"""
+    return bool(
+        getattr(cmd_cfg, "bash_os_user_enabled", False)
+        and getattr(cmd_cfg, "workspace_isolation_enabled", False)
+    )
 
 
 def _user_in_group(username: str, group_name: str) -> bool:
@@ -288,8 +356,32 @@ def _write_admin_sudoers_dropin(cmd_cfg: "CommandToolsConfig", username: str) ->
     path = _sudoers_dropin_path(cmd_cfg, username)
     path.parent.mkdir(parents=True, exist_ok=True)
     content = f"{username} ALL=(ALL) NOPASSWD:ALL\n"
-    path.write_text(content, encoding="utf-8")
-    os.chmod(path, 0o440)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o440)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, 0o440)
+        visudo = shutil.which("visudo")
+        if visudo:
+            proc = subprocess.run(
+                [visudo, "-cf", str(tmp_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"visudo rejected sudoers drop-in for {username}: "
+                    f"{(proc.stderr or proc.stdout or '').strip()}"
+                )
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _remove_admin_sudoers_dropin(cmd_cfg: "CommandToolsConfig", username: str) -> None:
@@ -322,6 +414,272 @@ def _admin_logic_usernames(cmd_cfg: "CommandToolsConfig") -> Dict[str, str]:
     return out
 
 
+def _admin_principal_os_users(cmd_cfg: "CommandToolsConfig") -> set[str]:
+    """管理员 Principal 实际执行 bash 的 Linux 账号。
+
+    ``workspace_admin_memory_owners`` 推出的逻辑用户名不一定等于 Principal.os_user。
+    sudo 必须落在真正被 runuser 使用的那个账号上。
+    """
+    try:
+        from system.automation.auth.store import (
+            AuthStore,
+            default_auth_db_path,
+            principal_bash_identity,
+        )
+    except Exception:
+        logger.debug("admin principal os_user lookup import failed", exc_info=True)
+        return set()
+    path = default_auth_db_path()
+    if not Path(path).is_file():
+        return set()
+    owners = list(getattr(cmd_cfg, "workspace_admin_memory_owners", None) or [])
+    prefix = str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_") or "m_")
+    try:
+        store = AuthStore(path)
+    except Exception:
+        logger.debug("admin principal os_user lookup open failed", exc_info=True)
+        return set()
+    try:
+        rows = store._conn.execute(
+            "SELECT principal_id FROM principals WHERE status='active'"
+        ).fetchall()
+        names: set[str] = set()
+        for row in rows:
+            name, is_admin = principal_bash_identity(
+                store, str(row["principal_id"]), owners, prefix=prefix
+            )
+            if is_admin and name:
+                names.add(name)
+        return names
+    except Exception:
+        logger.debug("admin principal os_user lookup failed", exc_info=True)
+        return set()
+    finally:
+        store.close()
+
+
+def _linux_user_exists(username: str) -> bool:
+    try:
+        pwd.getpwnam(username)
+    except KeyError:
+        return False
+    return True
+
+
+def _run_user_admin(args: List[str]) -> bool:
+    proc = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        logger.warning("linux user command failed %s: %s", args, err)
+        return False
+    return True
+
+
+def _dir_nbytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                total += (Path(root) / name).lstat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _park_linux_user(username: str) -> bool:
+    """腾出已被占位账号占用的 Principal 用户名，家目录改名为 *.previous。"""
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        return True
+    parked = f"m_park_{hashlib.sha256(username.encode()).hexdigest()[:8]}"
+    if parked == username or _linux_user_exists(parked):
+        logger.warning("cannot park linux user %s as %s", username, parked)
+        return False
+    if not _run_user_admin(["usermod", "-l", parked, username]):
+        return False
+    try:
+        gr = grp.getgrgid(pwd.getpwnam(parked).pw_gid)
+    except KeyError:
+        gr = None
+    if gr is not None and gr.gr_name == username:
+        _run_user_admin(["groupmod", "-n", parked, username])
+    home = Path(pw.pw_dir)
+    if home.exists():
+        parked_home = home.with_name(home.name + ".previous")
+        idx = 2
+        while parked_home.exists():
+            parked_home = home.with_name(f"{home.name}.previous.{idx}")
+            idx += 1
+        try:
+            home.rename(parked_home)
+        except OSError as exc:
+            logger.warning("failed to park home %s: %s", home, exc)
+            return False
+        _run_user_admin(["usermod", "-d", str(parked_home), parked])
+    return True
+
+
+def _rename_linux_user(old: str, new: str, home: Path) -> bool:
+    if not _run_user_admin(["usermod", "-l", new, old]):
+        return False
+    try:
+        gr = grp.getgrgid(pwd.getpwnam(new).pw_gid)
+    except KeyError:
+        gr = None
+    if gr is not None and gr.gr_name == old:
+        _run_user_admin(["groupmod", "-n", new, old])
+    if not _run_user_admin(["usermod", "-d", str(home), "-m", new]):
+        logger.warning("renamed %s to %s but failed to move home to %s", old, new, home)
+    return True
+
+
+def adopt_principal_linux_user(
+    old: str, new: str, home: Path, *, prefix: str = "m_"
+) -> bool:
+    """把旧频道账号收成 Principal 账号。
+
+    目标名还没人用时直接改名并搬走家目录。两边都在时，保留家目录更大的那一个；
+    占位用的 Principal 账号会被改名让路，旧家目录挪到 Principal 路径下。
+    """
+    previous = (old or "").strip()
+    target = (new or "").strip()
+    if not target or previous == target:
+        return True
+    # 返回 True 表示 Linux 用户名已经是 target，调用方可以改数据库。
+    # 旧账号还留在原地时必须返回 False，否则 sudo 会跟着一个空账号走。
+    managed_prefix = (prefix or "m_").strip() or "m_"
+    if previous and not previous.startswith(managed_prefix):
+        logger.info("leave non-macchiato linux user %s in place", previous)
+        return False
+    if not previous or not _linux_user_exists(previous):
+        return False
+    if _linux_user_exists(target):
+        try:
+            old_home = Path(pwd.getpwnam(previous).pw_dir)
+            new_home = Path(pwd.getpwnam(target).pw_dir)
+        except KeyError:
+            return False
+        if _dir_nbytes(new_home) >= _dir_nbytes(old_home):
+            logger.info(
+                "principal user %s already holds the larger home; leaving %s",
+                target,
+                previous,
+            )
+            return False
+        logger.info("adopting %s home into principal user %s", previous, target)
+        if not _park_linux_user(target):
+            return False
+    return _rename_linux_user(previous, target, home)
+
+
+def migrate_principal_os_identities(cmd_cfg: "CommandToolsConfig") -> None:
+    """把已落库的频道 Linux 账号改成 principal_id 对应的账号。仅 root daemon 启动时跑。"""
+    if os.geteuid() != 0:
+        return
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get(
+        "MACCHIATO_MIGRATE_PRINCIPAL_OS"
+    ) != "1":
+        return
+    if not getattr(cmd_cfg, "bash_os_user_enabled", False):
+        return
+    try:
+        from system.automation.auth.store import AuthStore, default_auth_db_path
+    except Exception:
+        logger.debug("principal os migration import failed", exc_info=True)
+        return
+    path = default_auth_db_path()
+    if not Path(path).is_file():
+        return
+    prefix = str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_") or "m_")
+    try:
+        store = AuthStore(path)
+    except Exception:
+        logger.debug("principal os migration open failed", exc_info=True)
+        return
+    try:
+        rows = store._conn.execute(
+            "SELECT principal_id, os_user FROM principals WHERE status='active'"
+        ).fetchall()
+        for row in rows:
+            principal_id = str(row["principal_id"])
+            canonical = canonical_principal_os_user(principal_id, prefix=prefix)
+            current = str(row["os_user"] or "").strip()
+            home = resolve_os_user_home(cmd_cfg, canonical)
+            if current and current != canonical:
+                if not adopt_principal_linux_user(
+                    current, canonical, home, prefix=prefix
+                ):
+                    logger.warning(
+                        "principal os migration kept %s for %s",
+                        current,
+                        principal_id,
+                    )
+                    continue
+            if current != canonical:
+                store.assign_principal_os_user(principal_id, canonical)
+                logger.info(
+                    "principal os user %s: %s -> %s",
+                    principal_id,
+                    current or "(empty)",
+                    canonical,
+                )
+    except Exception:
+        logger.warning("principal os migration failed", exc_info=True)
+    finally:
+        store.close()
+
+
+def _admin_sudo_subjects(cmd_cfg: "CommandToolsConfig") -> tuple[set[str], set[str]]:
+    """返回 (保留 sudo 的账号, 收回 sudo 的旧/已降权账号)。
+
+    能解析到管理员 Principal 时，sudo 只留给当前仍具备管理员权限的 Principal 账号；
+    旧的 ``m_cli_*`` / ``m_feishu_*``、旧映射账号以及被降权的非管理员 Principal 均收回 sudo。
+    """
+    principal_names = _admin_principal_os_users(cmd_cfg)
+    logic_names = set(_admin_logic_usernames(cmd_cfg).values())
+    legacy_names = {
+        user.strip()
+        for user in (getattr(cmd_cfg, "bash_os_admin_system_users", {}) or {}).values()
+        if user and user.strip()
+    }
+    stored = _active_principal_os_users()
+    if principal_names:
+        # 凡是当前不在管理员集合中的账号（含已降权的活跃 Principal）都必须撤掉 sudo。
+        retire = (logic_names | legacy_names | stored) - principal_names
+        return principal_names, retire
+    retire = (legacy_names | stored) - logic_names
+    return logic_names, retire
+
+
+def _active_principal_os_users() -> set[str]:
+    """仍写在活跃 Principal 上的 Linux 用户名（供 sudo 对账，确保已降权账号也被收回）。"""
+    try:
+        from system.automation.auth.store import AuthStore, default_auth_db_path
+    except Exception:
+        return set()
+    path = default_auth_db_path()
+    if not Path(path).is_file():
+        return set()
+    try:
+        store = AuthStore(path)
+    except Exception:
+        return set()
+    try:
+        rows = store._conn.execute(
+            "SELECT os_user FROM principals WHERE status='active'"
+        ).fetchall()
+    finally:
+        store.close()
+    return {
+        str(row["os_user"] or "").strip()
+        for row in rows
+        if str(row["os_user"] or "").strip()
+    }
+
+
 def reconcile_admin_sudo_group(cmd_cfg: "CommandToolsConfig") -> None:
     """root daemon 启动时按管理员逻辑用户对账 sudo group 成员。"""
     if not getattr(cmd_cfg, "bash_os_user_enabled", False):
@@ -338,12 +696,7 @@ def reconcile_admin_sudo_group(cmd_cfg: "CommandToolsConfig") -> None:
     if not group_name:
         return
 
-    desired_usernames = set(_admin_logic_usernames(cmd_cfg).values())
-    legacy_usernames = {
-        user.strip()
-        for user in (getattr(cmd_cfg, "bash_os_admin_system_users", {}) or {}).values()
-        if user and user.strip()
-    }
+    desired_usernames, legacy_usernames = _admin_sudo_subjects(cmd_cfg)
 
     for username in sorted(desired_usernames):
         in_group = _user_in_group(username, group_name)
@@ -389,7 +742,8 @@ def reconcile_admin_linux_users(cmd_cfg: "CommandToolsConfig") -> None:
         logger.debug("skip reconcile_admin_linux_users: not running as root")
         return
 
-    desired_usernames = set(_admin_logic_usernames(cmd_cfg).values())
+    migrate_principal_os_identities(cmd_cfg)
+    desired_usernames, retire_usernames = _admin_sudo_subjects(cmd_cfg)
     if desired_usernames:
         logger.info(
             "reconcile_admin_linux_users: reconciling %d admin user(s)",
@@ -426,12 +780,7 @@ def reconcile_admin_linux_users(cmd_cfg: "CommandToolsConfig") -> None:
                 )
 
     if getattr(cmd_cfg, "bash_os_admin_manage_sudo_nopasswd", True):
-        legacy_usernames = {
-            user.strip()
-            for user in (getattr(cmd_cfg, "bash_os_admin_system_users", {}) or {}).values()
-            if user and user.strip()
-        }
-        for username in sorted(legacy_usernames - desired_usernames):
+        for username in sorted(retire_usernames):
             _remove_admin_sudoers_dropin(cmd_cfg, username)
 
     reconcile_admin_sudo_group(cmd_cfg)
@@ -444,6 +793,7 @@ def resolve_bash_run_as_user(
     user_id: str,
     ws_restricted: bool,
     profile: Optional[Any] = None,
+    os_user: Optional[str] = None,
 ) -> Tuple[Optional[str], str]:
     """
     返回 (posix_name, skip_reason)。
@@ -466,4 +816,12 @@ def resolve_bash_run_as_user(
         return None, "not_isolated"
 
     prefix = getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")
-    return logic_os_user_name(source, user_id, prefix=str(prefix)), "ok"
+    return (
+        resolve_owner_os_user(
+            os_user=os_user,
+            source=source,
+            user_id=user_id,
+            prefix=str(prefix),
+        ),
+        "ok",
+    )

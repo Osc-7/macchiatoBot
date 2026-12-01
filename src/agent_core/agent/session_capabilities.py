@@ -47,6 +47,7 @@ def resolve_session_capabilities(
     user_id: str,
     profile: Optional[Any] = None,
     bash_workspace_admin: Optional[bool] = None,
+    os_user: Optional[str] = None,
 ) -> SessionCapabilities:
     from agent_core.agent.memory_paths import resolve_memory_owner_paths
     from agent_core.agent.path_grants import (
@@ -61,8 +62,10 @@ def resolve_session_capabilities(
         resolve_workspace_tmp_dir,
     )
     from agent_core.bash_os_user import (
-        logic_os_user_name,
+        platform_supports_runuser,
         resolve_os_user_home,
+        resolve_owner_os_user,
+        runuser_available,
         should_use_os_home_for_logic_user,
     )
 
@@ -80,10 +83,12 @@ def resolve_session_capabilities(
 
     run_as_user: Optional[str] = None
     if getattr(cmd_cfg, "bash_os_user_enabled", False):
-        if workspace_isolated:
-            run_as_user = logic_os_user_name(
-                source,
-                user_id,
+        runuser_path = str(getattr(cmd_cfg, "bash_runuser_path", "runuser") or "runuser")
+        if workspace_isolated and platform_supports_runuser() and runuser_available(runuser_path):
+            run_as_user = resolve_owner_os_user(
+                os_user=os_user,
+                source=source,
+                user_id=user_id,
                 prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
             )
 
@@ -98,7 +103,9 @@ def resolve_session_capabilities(
         owner_root = resolve_os_user_home(cmd_cfg, run_as_user)
     elif workspace_isolated:
         owner_root = Path(
-            resolve_workspace_owner_dir(cmd_cfg, user_id, source=source)
+            resolve_workspace_owner_dir(
+                cmd_cfg, user_id, source=source, os_user=os_user
+            )
         ).expanduser().resolve()
     else:
         owner_root = Path.home().resolve()
@@ -116,7 +123,7 @@ def resolve_session_capabilities(
     if memory_cfg is not None and getattr(memory_cfg, "enabled", True):
         try:
             mem_paths = resolve_memory_owner_paths(
-                memory_cfg, user_id, config=config, source=source
+                memory_cfg, user_id, config=config, source=source, os_user=os_user
             )
             memory_root = Path(mem_paths["chat_history_db_path"]).parent.resolve()
             readable_roots.append(memory_root)
@@ -192,6 +199,7 @@ def resolve_session_capabilities_from_exec_ctx(
         user_id=uid,
         profile=profile,
         bash_workspace_admin=ctx.get("bash_workspace_admin"),
+        os_user=str(ctx.get("os_user") or "").strip() or None,
     )
 
 
@@ -201,4 +209,5 @@ def resolve_session_capabilities_from_agent(agent: Any) -> SessionCapabilities:
         source=getattr(agent, "_source", "cli") or "cli",
         user_id=getattr(agent, "_user_id", "root") or "root",
         profile=getattr(agent, "_core_profile", None),
+        os_user=getattr(agent, "_os_user", None),
     )

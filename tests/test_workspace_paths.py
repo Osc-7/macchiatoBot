@@ -238,6 +238,71 @@ def test_migrate_legacy_workspace_and_memory_to_home(tmp_path) -> None:
     ) == "memory"
 
 
+def test_migrate_replaces_broken_memory_symlink(tmp_path) -> None:
+    legacy_mem = tmp_path / "legacy-mem" / "cli" / "root"
+    (legacy_mem / "long_term").mkdir(parents=True)
+    (legacy_mem / "long_term" / "MEMORY.md").write_text("kept", encoding="utf-8")
+    home = tmp_path / "homes" / "m_cli_root"
+    (home / "data").mkdir(parents=True)
+    (home / "data" / "memory").symlink_to("../../../../memory/cli/root")
+    cmd = CommandToolsConfig(
+        workspace_base_dir=str(tmp_path / "legacy-ws"),
+        bash_os_user_enabled=True,
+        bash_os_user_home_base_dir=str(tmp_path / "homes"),
+    )
+    mem = MemoryConfig(memory_base_dir=str(tmp_path / "legacy-mem"))
+    migrate_legacy_workspace_and_memory_to_home(
+        cmd,
+        mem,
+        source="cli",
+        user_id="root",
+    )
+    target = home / "data" / "memory" / "long_term" / "MEMORY.md"
+    assert target.is_file()
+    assert target.read_text(encoding="utf-8") == "kept"
+    assert not (home / "data" / "memory").is_symlink()
+
+
+def test_migrate_does_not_follow_live_memory_symlink(tmp_path) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "SECRET").write_text("nope", encoding="utf-8")
+    legacy_mem = tmp_path / "legacy-mem" / "cli" / "root"
+    (legacy_mem / "long_term").mkdir(parents=True)
+    (legacy_mem / "long_term" / "MEMORY.md").write_text("mine", encoding="utf-8")
+    home = tmp_path / "homes" / "m_cli_root"
+    (home / "data").mkdir(parents=True)
+    (home / "data" / "memory").symlink_to(shared)
+    cmd = CommandToolsConfig(
+        workspace_base_dir=str(tmp_path / "legacy-ws"),
+        bash_os_user_enabled=True,
+        bash_os_user_home_base_dir=str(tmp_path / "homes"),
+    )
+    mem = MemoryConfig(memory_base_dir=str(tmp_path / "legacy-mem"))
+    migrate_legacy_workspace_and_memory_to_home(
+        cmd, mem, source="cli", user_id="root"
+    )
+    assert not (shared / "long_term").exists()
+    assert (home / "data" / "memory" / "long_term" / "MEMORY.md").read_text(
+        encoding="utf-8"
+    ) == "mine"
+    assert not (home / "data" / "memory").is_symlink()
+
+
+def test_ensure_memory_layout_replaces_broken_symlink(tmp_path) -> None:
+    from agent_core.agent.memory_paths import ensure_memory_owner_layout
+
+    base = tmp_path / "memory"
+    owner = base / "cli" / "root"
+    owner.parent.mkdir(parents=True)
+    owner.symlink_to(tmp_path / "missing-target")
+    ensure_memory_owner_layout(
+        MemoryConfig(memory_base_dir=str(base)), "root", source="cli"
+    )
+    assert owner.is_dir()
+    assert not owner.is_symlink()
+
+
 def test_validate_rejects_bad_user_for_workspace(tmp_path) -> None:
     cfg = CommandToolsConfig(workspace_base_dir=str(tmp_path / "w"))
     with pytest.raises(ValueError):

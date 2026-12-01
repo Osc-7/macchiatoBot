@@ -15,6 +15,20 @@ def _minimal_config() -> Config:
     )
 
 
+def test_digest_section_skips_highlights_already_in_body():
+    from agent_core.agent.prompt_builder import _digest_section_lines
+
+    lines = _digest_section_lines(
+        "## 最近日摘要",
+        ["今日事件 3 个", "待办任务 2 个", "只在要点里"],
+        "- 今日事件 3 个\n- 待办任务 2 个\n- 逾期任务 0 个",
+    )
+    text = "\n".join(lines)
+    assert text.count("今日事件 3 个") == 1
+    assert text.count("待办任务 2 个") == 1
+    assert "- 只在要点里" in text
+
+
 class TestGetRecipe:
     def test_shuiyuan_recipe(self):
         r = get_recipe("shuiyuan")

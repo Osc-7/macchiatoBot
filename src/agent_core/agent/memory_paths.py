@@ -37,33 +37,52 @@ def validate_logic_namespace_segment(value: str, *, what: str = "segment") -> st
     return s
 
 
+def ensure_real_directory(path: Path) -> bool:
+    """创建真实目录。断掉的符号链接先删掉，避免 mkdir 抛 FileExistsError。"""
+    if path.is_symlink() and not path.is_dir():
+        path.unlink()
+    if path.exists():
+        if not path.is_dir():
+            raise ValueError(f"路径已存在且不是目录: {path}")
+        return False
+    path.mkdir(parents=True, exist_ok=True)
+    return True
+
+
 def ensure_memory_owner_layout(
     mem_cfg: MemoryConfig,
     user_id: str,
     *,
     source: str = "cli",
     config: Optional[Config] = None,
+    os_user: Optional[str] = None,
+    owner_dir_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    在 data/memory/{frontend}/{user}/ 下创建标准目录布局（幂等）。
+    在 data/memory/{frontend}/{user}/（或 Principal 权威目录 / OS home）下创建标准目录布局（幂等）。
 
     返回 memory_owner、default_session_id、已新建的路径列表等。
     """
     fe = validate_logic_namespace_segment(_ns_segment(source, "cli"), what="frontend")
     uid = validate_logic_namespace_segment(_ns_segment(user_id, "root"), what="user_id")
-    paths = resolve_memory_owner_paths(mem_cfg, uid, config=config, source=fe)
+    paths = resolve_memory_owner_paths(
+        mem_cfg,
+        uid,
+        config=config,
+        source=fe,
+        os_user=os_user,
+        owner_dir_override=owner_dir_override,
+    )
     owner = Path(paths["chat_history_db_path"]).parent
     long_term = Path(paths["long_term_dir"])
     content = Path(paths["content_dir"])
     created_paths: List[str] = []
     for p in (owner, long_term, content, owner / "corpus"):
-        if p.exists():
-            if not p.is_dir():
-                raise ValueError(f"路径已存在且不是目录: {p}")
-            continue
-        p.mkdir(parents=True, exist_ok=True)
-        created_paths.append(str(p))
-    home_marker = _logic_user_marker_path(config, source=fe, user_id=uid)
+        if ensure_real_directory(p):
+            created_paths.append(str(p))
+    home_marker = _logic_user_marker_path(
+        config, source=fe, user_id=uid, os_user=os_user
+    )
     if home_marker is not None:
         if not home_marker.parent.exists():
             home_marker.parent.mkdir(parents=True, exist_ok=True)
@@ -127,21 +146,24 @@ def resolve_memory_owner_paths(
     user_id: str,
     config: Optional[Config] = None,
     source: str = "cli",
+    *,
+    os_user: Optional[str] = None,
+    owner_dir_override: Optional[str] = None,
 ) -> Dict[str, str]:
     """
-    计算记忆库路径，统一按 data/memory/{frontend}/{user}/ 划分。
-
-    每个 owner 目录下包含：
-    - content/      内容记忆（笔记、文档）
-    - long_term/    长期记忆（entries.jsonl、MEMORY.md、markdown/）
-    - chat_history.db  对话历史 SQLite
-
-    示例：data/memory/cli/root/、data/memory/feishu/user123/、data/memory/shuiyuan/osc7/
+    计算记忆库路径：优先 ``owner_dir_override``（Principal/Space 权威目录），
+    其次在启用 Linux OS 隔离时与 ``resolve_owner_os_user`` 保持一致，最后回退
+    ``data/memory/{frontend}/{user}/``。
     """
     frontend_id = _ns_segment(source, "cli")
     uid = _ns_segment(user_id, "root")
-    if _should_use_os_home_layout(config, source=frontend_id, user_id=uid):
-        owner_dir = _resolve_os_home_memory_owner_dir(config, source=frontend_id, user_id=uid)
+    override = (owner_dir_override or "").strip()
+    if override:
+        owner_dir = Path(override)
+    elif _should_use_os_home_layout(config, source=frontend_id, user_id=uid):
+        owner_dir = _resolve_os_home_memory_owner_dir(
+            config, source=frontend_id, user_id=uid, os_user=os_user
+        )
     else:
         base = Path((mem_cfg.memory_base_dir or "./data/memory").strip())
         owner_dir = base / frontend_id / uid
@@ -198,29 +220,23 @@ def _resolve_os_home_memory_owner_dir(
     *,
     source: str,
     user_id: str,
+    os_user: Optional[str] = None,
 ) -> Path:
     if config is None:
         raise ValueError("config is required for os-home memory layout")
     from agent_core.bash_os_user import (
-        logic_os_user_name,
         resolve_os_user_home,
-        resolve_admin_system_user,
+        resolve_owner_os_user,
     )
 
     cmd_cfg = config.command_tools
-    # 优先使用管理员指定的系统用户映射
-    admin_user = resolve_admin_system_user(cmd_cfg, source=source, user_id=user_id)
-    if admin_user:
-        posix_name = admin_user
-    else:
-        posix_name = logic_os_user_name(
-            source,
-            user_id,
-            prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
-        )
+    posix_name = resolve_owner_os_user(
+        os_user=os_user,
+        source=source,
+        user_id=user_id,
+        prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
+    )
     home_dir = resolve_os_user_home(cmd_cfg, posix_name)
-    return home_dir / "data" / "memory"
-
     return home_dir / "data" / "memory"
 
 
@@ -229,20 +245,22 @@ def _logic_user_marker_path(
     *,
     source: str,
     user_id: str,
+    os_user: Optional[str] = None,
 ) -> Optional[Path]:
     if not _should_use_os_home_layout(config, source=source, user_id=user_id):
         return None
     if config is None:
         return None
     from agent_core.bash_os_user import (
-        logic_os_user_name,
         resolve_os_user_home,
+        resolve_owner_os_user,
     )
 
     cmd_cfg = config.command_tools
-    posix_name = logic_os_user_name(
-        source,
-        user_id,
+    posix_name = resolve_owner_os_user(
+        os_user=os_user,
+        source=source,
+        user_id=user_id,
         prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
     )
     return resolve_os_user_home(cmd_cfg, posix_name) / ".macchiato-owner.json"

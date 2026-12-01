@@ -151,6 +151,7 @@ class LoadSkillTool(BaseTool):
             user_id=uid,
             profile=None,
             bash_workspace_admin=ctx.get("bash_workspace_admin"),
+            os_user=str(ctx.get("os_user") or "").strip() or None,
         )
         content = load_skill_content(skill_name, skill_roots=roots)
         if not content:

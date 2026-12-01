@@ -1,0 +1,796 @@
+"""SQLite store for principals, bindings and active thread pointers."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .models import LoginBinding, Principal, Space
+
+
+def default_auth_db_path() -> str:
+    """Resolve the default path to principals.db respecting env overrides."""
+    auth_db = os.environ.get("MACCHIATO_AUTH_DB", "").strip()
+    if auth_db:
+        return auth_db
+    test_dir = os.environ.get("SCHEDULE_AGENT_TEST_DATA_DIR", "").strip()
+    if test_dir:
+        return str(Path(test_dir) / "auth" / "principals.db")
+    return "data/auth/principals.db"
+
+
+def principal_bash_identity(
+    store: Any,
+    owner_ref: str,
+    admin_owners: Any = None,
+    *,
+    prefix: str = "m_",
+) -> tuple[str, bool]:
+    """Principal 的 Linux 账号，以及它是否沿用工作区管理员权限。
+
+    新 Principal 的账号由 principal_id 生成。已经在用的 Linux 账号会保留，
+    直到 daemon 能把它改名为 Principal 账号。管理员仍由旧的
+    ``channel:user``、登录绑定或 ``role=admin`` 判定，sudo 挂在当前这个账号上。
+    """
+    ref = (owner_ref or "").strip()
+    if not ref or store is None:
+        return "", False
+    principal = store.get_principal(ref)
+    if principal is None:
+        getter = getattr(store, "get_space", None)
+        space = getter(ref) if callable(getter) else None
+        if space is None:
+            return "", False
+        return str(getattr(space, "os_user", "") or "").strip(), False
+
+    from agent_core.bash_os_user import canonical_principal_os_user
+
+    stored = str(getattr(principal, "os_user", "") or "").strip()
+    name = stored or canonical_principal_os_user(
+        str(principal.principal_id), prefix=prefix
+    )
+
+    owners = {str(item).strip() for item in (admin_owners or []) if str(item).strip()}
+    keys: set[str] = {ref}
+    legacy = str(getattr(principal, "legacy_key", "") or "").strip()
+    if legacy:
+        keys.add(legacy)
+    lister = getattr(store, "list_bindings", None)
+    if callable(lister):
+        for binding in lister(principal.principal_id):
+            channel = str(getattr(binding, "channel_id", "") or "").strip()
+            external = str(getattr(binding, "external_id", "") or "").strip()
+            if channel and external:
+                keys.add(f"{channel}:{external}")
+    is_admin = str(getattr(principal, "role", "") or "") == "admin" or bool(
+        keys & owners
+    )
+    return name, is_admin
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_seen(value: str) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _hash_secret(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+class AuthStore:
+    def __init__(self, db_path: str) -> None:
+        self._path = Path(db_path)
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self._path), check_same_thread=False, timeout=30.0)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS principals (
+                principal_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                os_user TEXT,
+                memory_dir TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                merged_into TEXT,
+                legacy_key TEXT UNIQUE,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS spaces (
+                space_id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                memory_dir TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(channel_id, external_id)
+            );
+            CREATE TABLE IF NOT EXISTS login_bindings (
+                binding_id TEXT PRIMARY KEY,
+                principal_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                revoked_at TEXT,
+                UNIQUE(channel_id, external_id)
+            );
+            CREATE TABLE IF NOT EXISTS binding_codes (
+                code_hash TEXT PRIMARY KEY,
+                principal_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                used_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS channel_credentials (
+                channel_id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS active_threads (
+                owner_ref TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS endpoint_overrides (
+                principal_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                endpoint_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(principal_id, channel_id, endpoint_id)
+            );
+            CREATE TABLE IF NOT EXISTS endpoint_presence (
+                owner_ref TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                endpoint_id TEXT NOT NULL,
+                delivery TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                thread_id TEXT,
+                PRIMARY KEY(owner_ref, channel_id, endpoint_id)
+            );
+            CREATE TABLE IF NOT EXISTS principal_remote_workspaces (
+                principal_id TEXT PRIMARY KEY,
+                login TEXT NOT NULL,
+                path TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        self._ensure_presence_thread_column()
+        self._conn.commit()
+
+    def _ensure_presence_thread_column(self) -> None:
+        cols = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(endpoint_presence)")
+        }
+        if "thread_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE endpoint_presence ADD COLUMN thread_id TEXT"
+            )
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Cursor]:
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                yield cur
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+            finally:
+                cur.close()
+
+    def ensure_principal(
+        self,
+        *,
+        display_name: str,
+        memory_dir: str,
+        os_user: str | None = None,
+        role: str = "user",
+        legacy_key: str | None = None,
+        principal_id: str | None = None,
+    ) -> Principal:
+        if legacy_key:
+            found = self.get_principal_by_legacy(legacy_key)
+            if found is not None:
+                return found
+        principal_id = principal_id or f"p_{uuid.uuid4().hex}"
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO principals
+                    (principal_id, display_name, role, os_user, memory_dir, legacy_key, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (principal_id, display_name, role, os_user, memory_dir, legacy_key, _now()),
+            )
+        return self.get_principal(principal_id)  # type: ignore[return-value]
+
+    def get_principal(self, principal_id: str) -> Principal | None:
+        row = self._conn.execute(
+            "SELECT * FROM principals WHERE principal_id=?",
+            (principal_id,),
+        ).fetchone()
+        return _principal(row) if row else None
+
+    def get_principal_by_legacy(self, legacy_key: str) -> Principal | None:
+        row = self._conn.execute(
+            "SELECT * FROM principals WHERE legacy_key=?",
+            (legacy_key,),
+        ).fetchone()
+        return _principal(row) if row else None
+
+    def ensure_space(
+        self, *, channel_id: str, external_id: str, memory_dir: str
+    ) -> Space:
+        row = self._conn.execute(
+            "SELECT * FROM spaces WHERE channel_id=? AND external_id=?",
+            (channel_id, external_id),
+        ).fetchone()
+        if row is not None:
+            return _space(row)
+        space_id = f"s_{uuid.uuid4().hex}"
+        with self._write() as cur:
+            cur.execute(
+                "INSERT INTO spaces(space_id, channel_id, external_id, memory_dir, created_at) VALUES (?, ?, ?, ?, ?)",
+                (space_id, channel_id, external_id, memory_dir, _now()),
+            )
+        return self.get_space(space_id)  # type: ignore[return-value]
+
+    def get_space(self, space_id: str) -> Space | None:
+        row = self._conn.execute(
+            "SELECT * FROM spaces WHERE space_id=?",
+            (space_id,),
+        ).fetchone()
+        return _space(row) if row else None
+
+    def get_space_by_external(self, channel_id: str, external_id: str) -> Space | None:
+        row = self._conn.execute(
+            "SELECT * FROM spaces WHERE channel_id=? AND external_id=?",
+            (channel_id, external_id),
+        ).fetchone()
+        return _space(row) if row else None
+
+    def bind_login(
+        self, *, principal_id: str, channel_id: str, external_id: str
+    ) -> LoginBinding:
+        existing = self.find_binding(channel_id, external_id)
+        # 已绑定的外部身份不能改挂到另一个 Principal。要换人须先撤销绑定。
+        if existing is not None:
+            if existing.principal_id != principal_id:
+                raise ValueError("该外部身份已绑定到其他 Principal，不能改挂")
+            return existing
+        binding_id = (
+            existing.binding_id
+            if existing is not None
+            else f"b_{uuid.uuid4().hex}"
+        )
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO login_bindings
+                    (binding_id, principal_id, channel_id, external_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, external_id) DO UPDATE SET
+                    principal_id=excluded.principal_id,
+                    binding_id=excluded.binding_id,
+                    revoked_at=NULL
+                """,
+                (binding_id, principal_id, channel_id, external_id, _now()),
+            )
+        found = self.find_binding(channel_id, external_id)
+        if found is None:
+            raise RuntimeError("binding 写入失败")
+        return found
+
+    def list_bindings(self, principal_id: str) -> list[LoginBinding]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM login_bindings
+            WHERE principal_id=? AND revoked_at IS NULL
+            """,
+            (principal_id,),
+        ).fetchall()
+        return [
+            LoginBinding(
+                binding_id=str(row["binding_id"]),
+                principal_id=str(row["principal_id"]),
+                channel_id=str(row["channel_id"]),
+                external_id=str(row["external_id"]),
+                revoked_at=row["revoked_at"],
+            )
+            for row in rows
+        ]
+
+    def find_binding(self, channel_id: str, external_id: str) -> LoginBinding | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM login_bindings
+            WHERE channel_id=? AND external_id=? AND revoked_at IS NULL
+            """,
+            (channel_id, external_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return LoginBinding(
+            binding_id=str(row["binding_id"]),
+            principal_id=str(row["principal_id"]),
+            channel_id=str(row["channel_id"]),
+            external_id=str(row["external_id"]),
+            revoked_at=row["revoked_at"],
+        )
+
+    def issue_binding_code(
+        self, principal_id: str, channel_id: str, *, ttl_seconds: int = 600
+    ) -> str:
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        expires = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
+        with self._write() as cur:
+            cur.execute(
+                "INSERT INTO binding_codes(code_hash, principal_id, channel_id, expires_at) VALUES (?, ?, ?, ?)",
+                (_hash_secret(code), principal_id, channel_id, expires),
+            )
+        return code
+
+    def redeem_binding_code(self, code: str, *, channel_id: str, external_id: str) -> LoginBinding:
+        digest = _hash_secret(code.strip())
+        row = self._conn.execute(
+            "SELECT * FROM binding_codes WHERE code_hash=?",
+            (digest,),
+        ).fetchone()
+        if row is None or row["used_at"] is not None:
+            raise ValueError("绑定码无效")
+        if str(row["channel_id"]) != channel_id:
+            raise ValueError("绑定码频道不匹配")
+        if str(row["expires_at"]) < _now():
+            raise ValueError("绑定码已过期")
+        existing = self.find_binding(channel_id, external_id)
+        if existing is not None and existing.principal_id != str(row["principal_id"]):
+            raise ValueError("该外部身份已绑定到其他 Principal，不能改挂")
+        with self._write() as cur:
+            cur.execute(
+                "UPDATE binding_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL",
+                (_now(), digest),
+            )
+            if cur.rowcount != 1:
+                raise ValueError("绑定码无效")
+        return self.bind_login(
+            principal_id=str(row["principal_id"]),
+            channel_id=channel_id,
+            external_id=external_id,
+        )
+
+    def set_channel_token(self, channel_id: str, token: str) -> None:
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO channel_credentials(channel_id, token_hash) VALUES (?, ?)
+                ON CONFLICT(channel_id) DO UPDATE SET token_hash=excluded.token_hash
+                """,
+                (channel_id, _hash_secret(token)),
+            )
+
+    def clear_channel_token(self, channel_id: str) -> None:
+        with self._write() as cur:
+            cur.execute(
+                "DELETE FROM channel_credentials WHERE channel_id=?",
+                (channel_id,),
+            )
+
+    def verify_channel_token(
+        self,
+        channel_id: str,
+        token: str | None,
+        *,
+        allow_unconfigured: bool = True,
+    ) -> bool:
+        row = self._conn.execute(
+            "SELECT token_hash FROM channel_credentials WHERE channel_id=?",
+            (channel_id,),
+        ).fetchone()
+        if row is None:
+            return bool(allow_unconfigured)
+        if not token:
+            return False
+        return hmac.compare_digest(str(row["token_hash"]), _hash_secret(token))
+
+    def set_active_thread(self, owner_ref: str, thread_id: str) -> None:
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO active_threads(owner_ref, thread_id, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(owner_ref) DO UPDATE SET thread_id=excluded.thread_id, updated_at=excluded.updated_at
+                """,
+                (owner_ref, thread_id, _now()),
+            )
+
+    def get_active_thread(self, owner_ref: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT thread_id FROM active_threads WHERE owner_ref=?",
+            (owner_ref,),
+        ).fetchone()
+        return str(row["thread_id"]) if row else None
+
+    def set_endpoint_override(
+        self, principal_id: str, channel_id: str, endpoint_id: str, thread_id: str
+    ) -> None:
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO endpoint_overrides
+                    (principal_id, channel_id, endpoint_id, thread_id, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(principal_id, channel_id, endpoint_id) DO UPDATE SET
+                    thread_id=excluded.thread_id, updated_at=excluded.updated_at
+                """,
+                (principal_id, channel_id, endpoint_id, thread_id, _now()),
+            )
+
+    def clear_endpoint_override(
+        self, principal_id: str, channel_id: str, endpoint_id: str
+    ) -> None:
+        with self._write() as cur:
+            row = cur.execute(
+                """
+                SELECT thread_id FROM endpoint_overrides
+                WHERE principal_id=? AND channel_id=? AND endpoint_id=?
+                """,
+                (principal_id, channel_id, endpoint_id),
+            ).fetchone()
+            cur.execute(
+                """
+                DELETE FROM endpoint_overrides
+                WHERE principal_id=? AND channel_id=? AND endpoint_id=?
+                """,
+                (principal_id, channel_id, endpoint_id),
+            )
+            if row is not None:
+                cur.execute(
+                    """
+                    UPDATE endpoint_presence
+                    SET thread_id=NULL
+                    WHERE channel_id=? AND endpoint_id=? AND thread_id=?
+                    """,
+                    (channel_id, endpoint_id, row["thread_id"]),
+                )
+
+    def get_endpoint_override(
+        self, principal_id: str, channel_id: str, endpoint_id: str
+    ) -> str | None:
+        row = self._conn.execute(
+            """
+            SELECT thread_id FROM endpoint_overrides
+            WHERE principal_id=? AND channel_id=? AND endpoint_id=?
+            """,
+            (principal_id, channel_id, endpoint_id),
+        ).fetchone()
+        return str(row["thread_id"]) if row else None
+
+    def touch_presence(
+        self,
+        owner_ref: str,
+        channel_id: str,
+        endpoint_id: str,
+        delivery: str = "{}",
+        *,
+        thread_id: str | None = None,
+    ) -> None:
+        tid = (thread_id or "").strip() or None
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO endpoint_presence
+                    (owner_ref, channel_id, endpoint_id, delivery, last_seen_at, thread_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(owner_ref, channel_id, endpoint_id) DO UPDATE SET
+                    delivery=excluded.delivery,
+                    last_seen_at=excluded.last_seen_at,
+                    thread_id=COALESCE(excluded.thread_id, endpoint_presence.thread_id)
+                """,
+                (owner_ref, channel_id, endpoint_id, delivery, _now(), tid),
+            )
+
+    def gc_stale_presence(self, max_age_seconds: float = 7 * 24 * 3600) -> int:
+        """Drop presence rows that have not been seen within ``max_age_seconds``."""
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=max_age_seconds)
+        removed = 0
+        with self._write() as cur:
+            rows = cur.execute(
+                "SELECT owner_ref, channel_id, endpoint_id, last_seen_at FROM endpoint_presence"
+            ).fetchall()
+            for row in rows:
+                seen = _parse_seen(str(row["last_seen_at"] or ""))
+                if seen is None or seen >= cutoff:
+                    continue
+                cur.execute(
+                    """
+                    DELETE FROM endpoint_presence
+                    WHERE owner_ref=? AND channel_id=? AND endpoint_id=?
+                    """,
+                    (row["owner_ref"], row["channel_id"], row["endpoint_id"]),
+                )
+                removed += 1
+        return removed
+
+    def list_presence(
+        self, owner_ref: str
+    ) -> list[tuple[str, str, str | None, str]]:
+        """Return ``(channel_id, endpoint_id, thread_id, last_seen_at)`` newest first."""
+        self.gc_stale_presence()
+        rows = self._conn.execute(
+            """
+            SELECT channel_id, endpoint_id, thread_id, last_seen_at
+            FROM endpoint_presence
+            WHERE owner_ref=?
+            ORDER BY last_seen_at DESC
+            """,
+            (owner_ref,),
+        ).fetchall()
+        return [
+            (
+                str(row["channel_id"]),
+                str(row["endpoint_id"]),
+                str(row["thread_id"]) if row["thread_id"] else None,
+                str(row["last_seen_at"]),
+            )
+            for row in rows
+        ]
+
+    def list_endpoint_overrides(self, principal_id: str) -> list[tuple[str, str, str]]:
+        """Return ``(channel_id, endpoint_id, thread_id)`` newest first."""
+        rows = self._conn.execute(
+            """
+            SELECT channel_id, endpoint_id, thread_id FROM endpoint_overrides
+            WHERE principal_id=? ORDER BY updated_at DESC
+            """,
+            (principal_id,),
+        ).fetchall()
+        return [
+            (str(row["channel_id"]), str(row["endpoint_id"]), str(row["thread_id"]))
+            for row in rows
+        ]
+
+    def latest_endpoint(self, owner_ref: str) -> tuple[str, str] | None:
+        row = self._conn.execute(
+            """
+            SELECT channel_id, endpoint_id FROM endpoint_presence
+            WHERE owner_ref=? ORDER BY last_seen_at DESC LIMIT 1
+            """,
+            (owner_ref,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["channel_id"]), str(row["endpoint_id"])
+
+    def get_owner(self, owner_ref: str) -> Principal | Space | None:
+        """Look up either a Principal or a Space by ``owner_ref``."""
+        principal = self.get_principal(owner_ref)
+        if principal is not None:
+            return principal
+        return self.get_space(owner_ref)
+
+    def list_active_owners(self) -> list[tuple[str, str, str | None]]:
+        """Return ``(owner_ref, memory_dir, os_user)`` for all active Principals and Spaces."""
+        owners: list[tuple[str, str, str | None]] = []
+        p_rows = self._conn.execute(
+            "SELECT principal_id, memory_dir, os_user FROM principals WHERE status='active'"
+        ).fetchall()
+        for row in p_rows:
+            owners.append(
+                (
+                    str(row["principal_id"]),
+                    str(row["memory_dir"]),
+                    str(row["os_user"]) if row["os_user"] else None,
+                )
+            )
+        s_rows = self._conn.execute(
+            "SELECT space_id, channel_id, external_id, memory_dir FROM spaces"
+        ).fetchall()
+        for row in s_rows:
+            space = Space(
+                space_id=str(row["space_id"]),
+                channel_id=str(row["channel_id"]),
+                external_id=str(row["external_id"]),
+                memory_dir=str(row["memory_dir"]),
+            )
+            owners.append((space.space_id, space.memory_dir, space.os_user))
+        return owners
+
+    def set_remote_workspace(self, principal_id: str, login: str, path: str) -> None:
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO principal_remote_workspaces(principal_id, login, path, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(principal_id) DO UPDATE SET
+                    login=excluded.login, path=excluded.path, updated_at=excluded.updated_at
+                """,
+                (principal_id, login, path, _now()),
+            )
+
+    def get_remote_workspace(self, principal_id: str) -> tuple[str, str] | None:
+        row = self._conn.execute(
+            "SELECT login, path FROM principal_remote_workspaces WHERE principal_id=?",
+            (principal_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row["login"]), str(row["path"])
+
+    def clear_remote_workspace(self, principal_id: str) -> None:
+        with self._write() as cur:
+            cur.execute(
+                "DELETE FROM principal_remote_workspaces WHERE principal_id=?",
+                (principal_id,),
+            )
+
+    def mark_merged(self, source_id: str, target_id: str) -> None:
+        """Atomically merge source Principal metadata into target Principal."""
+        with self._write() as cur:
+            src_row = cur.execute(
+                "SELECT role FROM principals WHERE principal_id=?",
+                (source_id,),
+            ).fetchone()
+            if src_row is not None and str(src_row["role"] or "") == "admin":
+                cur.execute(
+                    "UPDATE principals SET role='admin' WHERE principal_id=?",
+                    (target_id,),
+                )
+            # Migrate active login bindings to target so bound channels stay usable.
+            cur.execute(
+                "UPDATE login_bindings SET principal_id=? WHERE principal_id=?",
+                (target_id, source_id),
+            )
+            # Migrate endpoint overrides where target does not already have one.
+            overrides = cur.execute(
+                "SELECT channel_id, endpoint_id, thread_id, updated_at FROM endpoint_overrides WHERE principal_id=?",
+                (source_id,),
+            ).fetchall()
+            for row in overrides:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO endpoint_overrides
+                        (principal_id, channel_id, endpoint_id, thread_id, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target_id,
+                        row["channel_id"],
+                        row["endpoint_id"],
+                        row["thread_id"],
+                        row["updated_at"],
+                    ),
+                )
+            cur.execute(
+                "DELETE FROM endpoint_overrides WHERE principal_id=?",
+                (source_id,),
+            )
+            # Migrate endpoint presence.
+            presences = cur.execute(
+                "SELECT channel_id, endpoint_id, delivery, last_seen_at, thread_id FROM endpoint_presence WHERE owner_ref=?",
+                (source_id,),
+            ).fetchall()
+            for row in presences:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO endpoint_presence
+                        (owner_ref, channel_id, endpoint_id, delivery, last_seen_at, thread_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target_id,
+                        row["channel_id"],
+                        row["endpoint_id"],
+                        row["delivery"],
+                        row["last_seen_at"],
+                        row["thread_id"],
+                    ),
+                )
+            cur.execute(
+                "DELETE FROM endpoint_presence WHERE owner_ref=?",
+                (source_id,),
+            )
+            # Preserve active_thread if target has none.
+            src_active = cur.execute(
+                "SELECT thread_id, updated_at FROM active_threads WHERE owner_ref=?",
+                (source_id,),
+            ).fetchone()
+            if src_active is not None:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO active_threads(owner_ref, thread_id, updated_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (target_id, src_active["thread_id"], src_active["updated_at"]),
+                )
+                cur.execute(
+                    "DELETE FROM active_threads WHERE owner_ref=?",
+                    (source_id,),
+                )
+            cur.execute(
+                "UPDATE principals SET status='merged', merged_into=? WHERE principal_id=?",
+                (target_id, source_id),
+            )
+
+    def set_principal_os_user(self, principal_id: str, os_user: str) -> Principal | None:
+        name = (os_user or "").strip()
+        if not name:
+            return self.get_principal(principal_id)
+        with self._write() as cur:
+            cur.execute(
+                "UPDATE principals SET os_user=? WHERE principal_id=? AND (os_user IS NULL OR os_user='')",
+                (name, principal_id),
+            )
+        return self.get_principal(principal_id)
+
+    def assign_principal_os_user(self, principal_id: str, os_user: str) -> Principal | None:
+        """把 Principal 的 Linux 账号写成给定名字，覆盖早先按频道回填的值。"""
+        name = (os_user or "").strip()
+        if not name:
+            return self.get_principal(principal_id)
+        with self._write() as cur:
+            cur.execute(
+                "UPDATE principals SET os_user=? WHERE principal_id=?",
+                (name, principal_id),
+            )
+        return self.get_principal(principal_id)
+
+    def resolve_principal_os_user(self, principal: Principal) -> str:
+        """已有 Linux 账号保持不变；缺账号时按 principal_id 分配。"""
+        from agent_core.bash_os_user import canonical_principal_os_user
+
+        current = (principal.os_user or "").strip()
+        if current:
+            return current
+        name = canonical_principal_os_user(principal.principal_id)
+        updated = self.assign_principal_os_user(principal.principal_id, name)
+        if updated is not None and (updated.os_user or "").strip():
+            return str(updated.os_user)
+        return name
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
+def _principal(row: sqlite3.Row) -> Principal:
+    return Principal(
+        principal_id=str(row["principal_id"]),
+        display_name=str(row["display_name"]),
+        role=str(row["role"]),
+        os_user=row["os_user"],
+        memory_dir=str(row["memory_dir"]),
+        status=str(row["status"]),
+        merged_into=row["merged_into"],
+        legacy_key=row["legacy_key"],
+    )
+
+
+def _space(row: sqlite3.Row) -> Space:
+    return Space(
+        space_id=str(row["space_id"]),
+        channel_id=str(row["channel_id"]),
+        external_id=str(row["external_id"]),
+        memory_dir=str(row["memory_dir"]),
+    )

@@ -2861,6 +2861,7 @@ class AgentCore:
                     project_root=resolve_project_root().resolve(),
                     macchiato_real_home=Path.home().resolve(),
                     home_for_session=caps.session_home,
+                    target_user=posix_run_as,
                 )
             rt_config = BashRuntimeConfig(
                 shell_path=cmd_cfg.shell_path,

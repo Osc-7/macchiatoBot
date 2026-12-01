@@ -103,6 +103,7 @@ def resolve_skills_cli_path(
     user_id: str,
     profile: Optional[Any] = None,
     bash_workspace_admin: Optional[bool] = None,
+    os_user: Optional[str] = None,
 ) -> Optional[Path]:
     """
     当前 Core 使用的 **主** Skills CLI 根目录（``.agents/skills``）。
@@ -116,6 +117,7 @@ def resolve_skills_cli_path(
         user_id=user_id,
         profile=profile,
         bash_workspace_admin=bash_workspace_admin,
+        os_user=os_user,
     )
     for root in roots:
         if root.name == "skills" and root.parent.name == ".agents":
@@ -130,6 +132,7 @@ def resolve_skills_roots(
     user_id: str,
     profile: Optional[Any] = None,
     bash_workspace_admin: Optional[bool] = None,
+    os_user: Optional[str] = None,
 ) -> list[Path]:
     """
     有序技能根目录：``.macchiato/skills`` → ``.agents/skills``（同名前者优先）。
@@ -146,6 +149,7 @@ def resolve_skills_roots(
         user_id=user_id,
         profile=profile,
         bash_workspace_admin=bash_workspace_admin,
+        os_user=os_user,
     )
     prefer_default = home.resolve() == Path.home().resolve() and default_cli is not None
     return merge_skill_roots(
@@ -363,7 +367,7 @@ def build_system_prompt(
         return _load_section(name, max_section_chars)
 
     if mode == "none":
-        stem = rec.identity or "identity"
+        stem = rec.identity or "system/identity"
         _maybe_append(parts, _load_relative_md(stem, max_section_chars))
         return "\n\n".join(parts)
 

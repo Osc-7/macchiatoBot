@@ -175,21 +175,20 @@ def resolve_workspace_owner_dir(
     *,
     source: str = "cli",
     profile: Optional[Any] = None,
+    os_user: Optional[str] = None,
 ) -> str:
     """返回 {workspace_base_dir}/{frontend}/{user_id}/ 目录路径字符串。"""
+    from agent_core.bash_os_user import resolve_owner_os_user
+
     fe = validate_logic_namespace_segment(_ns_segment(source, "cli"), what="frontend")
     uid = validate_logic_namespace_segment(_ns_segment(user_id, "root"), what="user_id")
     if should_use_os_home_for_logic_user(cmd_cfg, source=fe, user_id=uid, profile=None):
-        from agent_core.bash_os_user import resolve_admin_system_user
-        admin_user = resolve_admin_system_user(cmd_cfg, source=fe, user_id=uid)
-        if admin_user:
-            posix_name = admin_user
-        else:
-            posix_name = logic_os_user_name(
-                fe,
-                uid,
-                prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
-            )
+        posix_name = resolve_owner_os_user(
+            os_user=os_user,
+            source=fe,
+            user_id=uid,
+            prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
+        )
         return str(resolve_os_user_home(cmd_cfg, posix_name))
     base = Path((cmd_cfg.workspace_base_dir or "./data/workspace").strip())
     return str(base / fe / uid)
@@ -214,6 +213,7 @@ def ensure_workspace_owner_layout(
     source: str = "cli",
     app_config: Optional["Config"] = None,
     profile: Optional[Any] = None,
+    os_user: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     在 {workspace_base_dir}/{frontend}/{user}/ 与 /tmp/macchiato/{frontend}/{user}/
@@ -224,21 +224,31 @@ def ensure_workspace_owner_layout(
     fe = validate_logic_namespace_segment(_ns_segment(source, "cli"), what="frontend")
     uid = validate_logic_namespace_segment(_ns_segment(user_id, "root"), what="user_id")
     owner = Path(
-        resolve_workspace_owner_dir(cmd_cfg, uid, source=fe, profile=profile)
+        resolve_workspace_owner_dir(
+            cmd_cfg, uid, source=fe, profile=profile, os_user=os_user
+        )
     ).resolve()
     tmp_dir = tmp_macchiato_base_dir() / fe / uid
     created_paths: List[str] = []
     for path_obj, label in ((owner, "工作区路径"), (tmp_dir, "临时目录路径")):
-        if path_obj.exists():
-            if not path_obj.is_dir():
-                raise ValueError(f"{label}已存在且不是目录: {path_obj}")
-        else:
-            path_obj.mkdir(parents=True, exist_ok=True)
+        from agent_core.agent.memory_paths import ensure_real_directory
+
+        try:
+            created = ensure_real_directory(path_obj)
+        except ValueError as exc:
+            raise ValueError(f"{label}已存在且不是目录: {path_obj}") from exc
+        if created:
             created_paths.append(str(path_obj))
 
     if should_use_os_home_for_logic_user(cmd_cfg, source=fe, user_id=uid, profile=None):
         if app_config is not None and getattr(app_config, "memory", None) is not None:
-            ensure_memory_owner_layout(app_config.memory, uid, source=fe, config=app_config)
+            ensure_memory_owner_layout(
+                app_config.memory,
+                uid,
+                source=fe,
+                config=app_config,
+                os_user=os_user,
+            )
     else:
         try:
             ensure_workspace_data_memory_symlink(
@@ -279,20 +289,24 @@ def migrate_legacy_workspace_and_memory_to_home(
     *,
     source: str,
     user_id: str,
+    os_user: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     将 legacy {workspace_base_dir}/{fe}/{uid} 与 {memory_base_dir}/{fe}/{uid} 合并迁入 Linux home。
 
     仅在 tenant Linux 用户隔离模式下生效；幂等，不覆盖目标已有同名文件。
     """
+    from agent_core.bash_os_user import resolve_owner_os_user
+
     fe = validate_logic_namespace_segment(_ns_segment(source, "cli"), what="frontend")
     uid = validate_logic_namespace_segment(_ns_segment(user_id, "root"), what="user_id")
     if not should_use_os_home_for_logic_user(cmd_cfg, source=fe, user_id=uid, profile=None):
         return {"migrated": False, "reason": "os_home_disabled"}
 
-    posix_name = logic_os_user_name(
-        fe,
-        uid,
+    posix_name = resolve_owner_os_user(
+        os_user=os_user,
+        source=fe,
+        user_id=uid,
         prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
     )
     home_root = resolve_os_user_home(cmd_cfg, posix_name)
@@ -320,6 +334,13 @@ def migrate_legacy_workspace_and_memory_to_home(
         )
     if legacy_memory_root is not None:
         target_memory_root = home_root / "data" / "memory"
+        # 断掉的符号链接或同名文件会让 mkdir(exist_ok=True) 抛 FileExistsError，
+        # 启动时主任务直接退出。只删掉这个名字本身，不跟随链接。
+        # 无论链接是否还能指向目录，都不顺着它合并，避免写进共享树或递归到自身。
+        if target_memory_root.is_symlink() or (
+            target_memory_root.exists() and not target_memory_root.is_dir()
+        ):
+            target_memory_root.unlink()
         target_memory_root.mkdir(parents=True, exist_ok=True)
         if legacy_memory_root != target_memory_root:
             _merge_move_tree(
@@ -358,17 +379,23 @@ def _merge_move_tree(
     migrated_paths: List[str],
     skipped_paths: List[str],
     skip_relative_paths: Optional[set[str]] = None,
+    rel_prefix: str = "",
 ) -> None:
-    if not src.exists():
+    if src.is_symlink() or not src.exists():
         return
     skip = {s.strip("/").strip() for s in (skip_relative_paths or set()) if s.strip()}
     dst.mkdir(parents=True, exist_ok=True)
     for child in list(src.iterdir()):
-        rel = child.name
-        if rel in skip:
+        if child.is_symlink():
+            skipped_paths.append(str(child))
+            continue
+        rel = f"{rel_prefix}/{child.name}".strip("/")
+        if rel in skip or child.name in skip:
             skipped_paths.append(str(child))
             continue
         target = dst / child.name
+        if target.is_symlink():
+            target.unlink()
         if not target.exists():
             shutil.move(str(child), str(target))
             migrated_paths.append(f"{child} -> {target}")
@@ -379,6 +406,8 @@ def _merge_move_tree(
                 target,
                 migrated_paths=migrated_paths,
                 skipped_paths=skipped_paths,
+                skip_relative_paths=skip,
+                rel_prefix=rel,
             )
             try:
                 child.rmdir()
@@ -422,6 +451,7 @@ def resolve_bash_working_dir(
     *,
     source: str = "cli",
     profile: Optional[Any] = None,
+    os_user: Optional[str] = None,
 ) -> str:
     """
     解析 BashRuntime 应使用的初始 cwd。
@@ -431,7 +461,7 @@ def resolve_bash_working_dir(
     """
     if cmd_cfg.workspace_isolation_enabled:
         layout = ensure_workspace_owner_layout(
-            cmd_cfg, user_id, source=source, profile=profile
+            cmd_cfg, user_id, source=source, profile=profile, os_user=os_user
         )
         return layout["owner_dir"]
     return (cmd_cfg.base_dir or ".").strip() or "."

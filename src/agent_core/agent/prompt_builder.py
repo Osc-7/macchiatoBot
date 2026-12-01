@@ -37,6 +37,33 @@ def _format_topic_ts(created_at: str, tz_name: str) -> str:
         return created_at[:10]
 
 
+def _digest_section_lines(
+    title: str,
+    highlights: list | None,
+    content_md: str | None,
+    *,
+    max_len: int = 800,
+) -> list[str]:
+    """Render one digest. Skip highlight bullets already present in the body."""
+    lines = [title]
+    content = (content_md or "").strip()
+    extra: list[str] = []
+    for item in (highlights or [])[:5]:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if text in content or f"- {text}" in content:
+            continue
+        extra.append(f"- {text}")
+    lines.extend(extra)
+    if content:
+        excerpt = content if len(content) <= max_len else content[:max_len] + "\n..."
+        if extra:
+            lines.append("")
+        lines.append(excerpt)
+    return lines
+
+
 def _visible_scopes(agent: Any) -> set:
     """返回当前 Core 可见的记忆 scope 集合；无 profile 时视为全部可见（向后兼容）。"""
     profile = getattr(agent, "_core_profile", None)
@@ -91,6 +118,7 @@ def build_agent_system_prompt(agent: Any) -> str:
             source=getattr(agent, "_source", "cli") or "cli",
             user_id=getattr(agent, "_user_id", "root") or "root",
             profile=getattr(agent, "_core_profile", None),
+            os_user=getattr(agent, "_os_user", None),
         )
     prompt = build_prompt(
         config=agent._config,
@@ -101,6 +129,22 @@ def build_agent_system_prompt(agent: Any) -> str:
         skills_roots=skills_roots,
         skills_index_override=skills_override,
     )
+
+    # 标准 Agent 行为：full / sub 模式下在本地工作区自动加载 AGENTS.md / CLAUDE.md / .macchiato/rules / .cursor/rules 等规范。
+    # 远程工作区激活时绝不注入本机工作区规则，避免上下文串台。
+    if _loader_prompt_mode(agent) == "full" and not remote_active:
+        try:
+            from agent_core.prompts.workspace_rules import (
+                format_workspace_rules_section,
+                resolve_workspace_rule_roots_for_agent,
+            )
+
+            rule_roots = resolve_workspace_rule_roots_for_agent(agent)
+            workspace_rules_section = format_workspace_rules_section(rule_roots)
+        except Exception:
+            workspace_rules_section = ""
+        if workspace_rules_section:
+            prompt += "\n\n" + workspace_rules_section
 
     if agent._memory_enabled:
         parts: List[str] = []
@@ -169,32 +213,24 @@ def build_agent_system_prompt(agent: Any) -> str:
             weekly_digest = None
 
     if daily_digest is not None:
-        digest_sections.append("## 最近日摘要")
-        for item in (daily_digest.highlights or [])[:5]:
-            digest_sections.append(f"- {item}")
-        if daily_digest.content_md:
-            content = daily_digest.content_md
-            max_len = 800
-            excerpt = (
-                content if len(content) <= max_len else content[:max_len] + "\n..."
+        digest_sections.extend(
+            _digest_section_lines(
+                "## 最近日摘要",
+                daily_digest.highlights,
+                daily_digest.content_md,
             )
-            digest_sections.append("")
-            digest_sections.append(excerpt)
+        )
 
     if weekly_digest is not None:
         if digest_sections:
             digest_sections.append("")
-        digest_sections.append("## 最近周摘要")
-        for item in (weekly_digest.highlights or [])[:5]:
-            digest_sections.append(f"- {item}")
-        if weekly_digest.content_md:
-            content = weekly_digest.content_md
-            max_len = 800
-            excerpt = (
-                content if len(content) <= max_len else content[:max_len] + "\n..."
+        digest_sections.extend(
+            _digest_section_lines(
+                "## 最近周摘要",
+                weekly_digest.highlights,
+                weekly_digest.content_md,
             )
-            digest_sections.append("")
-            digest_sections.append(excerpt)
+        )
 
     if recipe.include_digest and digest_sections:
         prompt += "\n\n# 自动化摘要\n\n" + "\n".join(digest_sections)
@@ -221,8 +257,14 @@ def build_agent_system_prompt(agent: Any) -> str:
     if runtime_section:
         prompt += "\n\n" + runtime_section
 
-    prompt += (
-        "\n\n每次工具调用都必须填写 purpose：用一句话说明这次调用要完成什么、依据是什么。"
-        "不要写「调用工具」。"
-    )
+    has_any_tools = False
+    try:
+        has_any_tools = len(agent._tool_registry) > 0
+    except Exception:
+        has_any_tools = True
+    if has_any_tools and mode != "background":
+        prompt += (
+            "\n\n每次工具调用都必须填写 purpose：用一句话说明这次调用要完成什么、依据是什么。"
+            "不要写「调用工具」。"
+        )
     return prompt

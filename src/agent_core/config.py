@@ -735,14 +735,29 @@ class MCPServerConfig(BaseModel):
 
     name: str = Field(..., description="MCP Server 名称，用于工具名前缀和日志定位")
     enabled: bool = Field(default=True, description="是否启用该 MCP Server")
-    transport: str = Field(default="stdio", description="传输类型，当前仅支持 stdio")
+    transport: str = Field(
+        default="stdio",
+        description="传输类型：stdio | streamable_http（别名 http）| sse",
+    )
     command: Optional[str] = Field(
         default=None,
-        description="启动 MCP Server 的命令；location=remote 时可省略",
+        description="启动 MCP Server 的命令；transport=streamable_http/sse 或 location=remote 时可省略",
     )
     args: List[str] = Field(default_factory=list, description="MCP Server 命令参数")
     env: dict = Field(default_factory=dict, description="传递给 MCP Server 的环境变量")
     cwd: Optional[str] = Field(default=None, description="MCP Server 工作目录")
+    url: Optional[str] = Field(
+        default=None,
+        description="远程 HTTP/SSE MCP Server 地址（transport=streamable_http/sse 时必填）",
+    )
+    headers: Dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP 请求头，支持 ${VAR} 与 ${env:VAR} 环境变量占位符",
+    )
+    trust_env: bool = Field(
+        default=True,
+        description="HTTP 传输是否读取系统 HTTP_PROXY/HTTPS_PROXY/NO_PROXY 环境变量",
+    )
     tool_name_prefix: Optional[str] = Field(
         default=None,
         description="本地工具名前缀，默认使用 name",
@@ -782,12 +797,25 @@ class MCPServerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_location_attach(self) -> "MCPServerConfig":
+        raw_transport = (self.transport or "stdio").strip().lower()
+        if raw_transport in {"http", "streamable-http", "streamablehttp"}:
+            raw_transport = "streamable_http"
+        elif (
+            raw_transport == "stdio"
+            and (self.url or "").strip()
+            and not (self.command or "").strip()
+        ):
+            raw_transport = "streamable_http"
+        if raw_transport not in {"stdio", "streamable_http", "sse"}:
+            raise ValueError(
+                f"MCP server {self.name!r}: 不支持的 transport={self.transport!r}"
+            )
+        object.__setattr__(self, "transport", raw_transport)
+
         loc = self.location
         attach = self.attach_on
-        # remote 默认 attach_on=remote_use（若调用方仍写了 boot 则报错）
-        if loc == "remote" and attach == "boot":
-            # Allow implicit default from model: if user omitted attach_on and
-            # pydantic filled "boot", rewrite to remote_use for remote servers.
+        # remote 默认 attach_on=remote_use（仅当用户未显式设置 attach_on 时回填；显式写了 boot 则报错）
+        if loc == "remote" and attach == "boot" and "attach_on" not in self.model_fields_set:
             object.__setattr__(self, "attach_on", "remote_use")
             attach = "remote_use"
         if loc == "local" and attach == "remote_use":
@@ -798,10 +826,17 @@ class MCPServerConfig(BaseModel):
             raise ValueError(
                 f"MCP server {self.name!r}: location=remote 不能使用 attach_on=boot"
             )
-        if loc == "local" and not (self.command or "").strip():
-            raise ValueError(
-                f"MCP server {self.name!r}: location=local 时 command 必填"
-            )
+        if loc == "local":
+            if raw_transport == "stdio" and not (self.command or "").strip():
+                raise ValueError(
+                    f"MCP server {self.name!r}: location=local 时 command 必填"
+                )
+            if raw_transport in {"streamable_http", "sse"} and not (
+                self.url or ""
+            ).strip():
+                raise ValueError(
+                    f"MCP server {self.name!r}: transport={raw_transport} 时 url 必填"
+                )
         return self
 
 
@@ -827,6 +862,29 @@ class MCPConfig(BaseModel):
         default_factory=list,
         description="MCP Server 列表",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _merge_mcp_servers_map(cls, data: Any) -> Any:
+        """兼容 Cursor/Claude 风格的 mcpServers 映射写法并合入 servers。"""
+        if not isinstance(data, dict) or "mcpServers" not in data:
+            return data
+        copied = dict(data)
+        mcp_servers_map = copied.pop("mcpServers", None)
+        if not isinstance(mcp_servers_map, dict):
+            return copied
+        existing = list(copied.get("servers") or [])
+        existing_names = {
+            (item.name if isinstance(item, MCPServerConfig) else item.get("name"))
+            for item in existing
+            if isinstance(item, (dict, MCPServerConfig))
+        }
+        for srv_name, srv_spec in mcp_servers_map.items():
+            if not isinstance(srv_spec, dict) or srv_name in existing_names:
+                continue
+            existing.append({"name": str(srv_name), **srv_spec})
+        copied["servers"] = existing
+        return copied
 
 
 class MemoryConfig(BaseModel):
@@ -1539,7 +1597,7 @@ class ErrorReportingConfig(BaseModel):
     dedupe_seconds: float = Field(
         default=300.0,
         gt=0,
-        description="同类错误（同会话+同类型+同 provider）的推送限流窗口（秒）。",
+        description="同类错误（同渠道+同类型+同 provider，不按会话拆）的推送限流窗口（秒）。",
     )
     public_fallback_enabled: bool = Field(
         default=True,
@@ -2064,14 +2122,14 @@ def load_config(config_path: Optional[Path] = None) -> Config:
     # 兼容旧配置：user 已迁移至 prompts/system/user.md
     raw_config.pop("user", None)
 
-    # MCP servers 配置中的环境变量替换（支持 ${ENV_VAR} 语法）
-    if "mcp" in raw_config and "servers" in raw_config["mcp"]:
+    # MCP servers / mcpServers 配置中的环境变量替换（支持 ${ENV_VAR} 与 ${env:ENV_VAR}）
+    if isinstance(raw_config.get("mcp"), dict):
         import re
 
         def expand_env_vars(obj):
-            """递归替换字符串中的 ${ENV_VAR} 为环境变量值"""
+            """递归替换字符串中的 ${ENV_VAR} 或 ${env:ENV_VAR} 为环境变量值"""
             if isinstance(obj, str):
-                pattern = r"\$\{([^}]+)\}"
+                pattern = r"\$\{(?:env:)?([^}]+)\}"
 
                 def replacer(match):
                     var_name = match.group(1)
@@ -2084,7 +2142,12 @@ def load_config(config_path: Optional[Path] = None) -> Config:
                 return {k: expand_env_vars(v) for k, v in obj.items()}
             return obj
 
-        raw_config["mcp"]["servers"] = expand_env_vars(raw_config["mcp"]["servers"])
+        if "servers" in raw_config["mcp"]:
+            raw_config["mcp"]["servers"] = expand_env_vars(raw_config["mcp"]["servers"])
+        if "mcpServers" in raw_config["mcp"]:
+            raw_config["mcp"]["mcpServers"] = expand_env_vars(
+                raw_config["mcp"]["mcpServers"]
+            )
 
     cfg = Config(**raw_config)
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from agent_core.mcp.proxy_tool import _schema_to_parameters
+from agent_core.mcp.proxy_tool import _schema_to_parameters, sanitize_mcp_call_arguments
 from agent_core.tools.base import BaseTool, ToolDefinition, ToolResult
 
 
@@ -65,7 +65,7 @@ class RemoteMCPProxyTool(BaseTool):
                 session_id=self._session_id,
                 server_name=self._server_name,
                 tool_name=self._remote_name,
-                arguments=kwargs,
+                arguments=sanitize_mcp_call_arguments(kwargs, self._input_schema),
                 timeout_seconds=self._call_timeout_seconds,
             )
         except Exception as exc:

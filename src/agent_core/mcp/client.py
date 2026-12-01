@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional
 from agent_core.config import MCPConfig, MCPServerConfig
 from agent_core.tools.base import ToolResult
 
-from .pool import get_shared_mcp_pool, should_pool_stdio_server
+from .http_transport import connect_http_mcp_with_retries
+from .pool import get_shared_mcp_pool, should_pool_mcp_server
 from .proxy_tool import MCPProxyTool
 from .stdio_transport import MCPServerRuntime, connect_stdio_mcp_with_retries
 
@@ -50,6 +51,7 @@ class MCPClientManager:
         self._config = config
         self._exit_stack = AsyncExitStack()
         self._server_stacks: List[AsyncExitStack] = []
+        self._server_stacks_by_name: Dict[str, Any] = {}
         self._servers: Dict[str, MCPServerRuntime] = {}
         self._proxy_tools: List[MCPProxyTool] = []
         self._connected = False
@@ -87,9 +89,13 @@ class MCPClientManager:
                 continue
             if getattr(server, "attach_on", "boot") != "boot":
                 continue
-            if server.transport != "stdio":
-                continue
-            if not (server.command or "").strip():
+            if server.transport == "stdio":
+                if not (server.command or "").strip():
+                    continue
+            elif server.transport in {"streamable_http", "sse"}:
+                if not (server.url or "").strip():
+                    continue
+            else:
                 continue
 
             await self._connect_one_server(server, pool=pool)
@@ -141,9 +147,11 @@ class MCPClientManager:
                 self._pooled_release_keys.remove(pool_key)
             await get_shared_mcp_pool().release(pool_key)
         self._servers.pop(name, None)
-        # Non-pooled stacks are closed only on full close(); per-server stack
-        # tracking would require richer bookkeeping. Exclusive servers stay in
-        # _server_stacks until manager.close().
+        exclusive_stack = self._server_stacks_by_name.pop(name, None)
+        if exclusive_stack is not None:
+            if exclusive_stack in self._server_stacks:
+                self._server_stacks.remove(exclusive_stack)
+            await exclusive_stack.aclose()
         return removed
 
     def get_proxy_tools_for(self, server_name: str) -> List[MCPProxyTool]:
@@ -151,7 +159,7 @@ class MCPClientManager:
         return [t for t in self._proxy_tools if t.server_name == name]
 
     async def _connect_one_server(self, server: MCPServerConfig, *, pool: Any) -> None:
-        if should_pool_stdio_server(server):
+        if should_pool_mcp_server(server):
             pooled = await pool.acquire(server)
             if pooled is None:
                 return
@@ -178,7 +186,10 @@ class MCPClientManager:
                 )
             return
 
-        connected = await connect_stdio_mcp_with_retries(server)
+        if server.transport in {"streamable_http", "sse"}:
+            connected = await connect_http_mcp_with_retries(server)
+        else:
+            connected = await connect_stdio_mcp_with_retries(server)
         if connected is None:
             return
         attempt_stack, runtime = connected
@@ -224,6 +235,7 @@ class MCPClientManager:
             )
 
         self._server_stacks.append(attempt_stack)
+        self._server_stacks_by_name[server.name] = attempt_stack
 
     def get_proxy_tools(self) -> List[MCPProxyTool]:
         """获取已构建的 MCP 代理工具列表。"""
@@ -295,6 +307,7 @@ class MCPClientManager:
         for stack in self._server_stacks:
             await stack.aclose()
         self._server_stacks.clear()
+        self._server_stacks_by_name.clear()
         await self._exit_stack.aclose()
         self._servers.clear()
         self._proxy_tools.clear()

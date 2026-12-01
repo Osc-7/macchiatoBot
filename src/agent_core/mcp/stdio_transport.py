@@ -17,6 +17,22 @@ from agent_core.config import MCPServerConfig
 
 logger = logging.getLogger(__name__)
 
+_ENV_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL")
+
+
+def _stdio_subprocess_env(extra: dict[str, str]) -> dict[str, str]:
+    """交给 MCP 子进程的环境去掉密钥，只保留系统变量和该 server 显式配置。"""
+    cleaned: dict[str, str] = {}
+    for key, value in os.environ.items():
+        upper = key.upper()
+        if any(marker in upper for marker in _ENV_SECRET_MARKERS):
+            continue
+        cleaned[key] = value
+    cleaned.update(extra)
+    cleaned["NODE_NO_WARNINGS"] = "1"
+    cleaned["NODE_ENV"] = "production"
+    return cleaned
+
 
 @dataclass
 class MCPServerRuntime:
@@ -68,10 +84,12 @@ async def connect_stdio_mcp_with_retries(
 
         attempt_stack: Optional[AsyncExitStack] = None
         try:
+            from .http_transport import expand_mcp_env_map
+
             t_attempt = time.perf_counter()
-            merged_env = {**os.environ, **(server.env or {})}
-            merged_env["NODE_NO_WARNINGS"] = "1"
-            merged_env["NODE_ENV"] = "production"
+            merged_env = _stdio_subprocess_env(
+                expand_mcp_env_map(server.env, server_name=server.name)
+            )
 
             server_params = StdioServerParameters(
                 command=server.command,

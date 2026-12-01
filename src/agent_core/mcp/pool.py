@@ -22,6 +22,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agent_core.config import MCPServerConfig
 
+from .http_transport import (
+    connect_http_mcp_with_retries,
+    expand_mcp_env_map,
+    expand_mcp_env_str,
+)
 from .stdio_transport import MCPServerRuntime, connect_stdio_mcp_with_retries
 
 logger = logging.getLogger(__name__)
@@ -38,18 +43,33 @@ def should_pool_stdio_server(server: MCPServerConfig) -> bool:
     return True
 
 
+def should_pool_mcp_server(server: MCPServerConfig) -> bool:
+    """是否可对外部 MCP（stdio 或远程 HTTP/SSE）使用进程内共享池。"""
+    if server.transport in {"streamable_http", "sse"}:
+        return bool((server.url or "").strip())
+    return should_pool_stdio_server(server)
+
+
 def mcp_pool_identity_key(server: MCPServerConfig) -> str:
     """
     用于池分桶的稳定身份键（不含 tool_name_prefix / name / 超时等纯客户端策略字段）。
-    配置等价的两个 server 会共用同一子进程。
+    配置等价的两个 server 会共用同一底层连接。
     """
-    payload = {
-        "transport": server.transport,
-        "command": server.command,
-        "args": list(server.args),
-        "cwd": server.cwd or "",
-        "env": sorted((server.env or {}).items()),
-    }
+    if server.transport in {"streamable_http", "sse"}:
+        payload: Dict[str, Any] = {
+            "transport": server.transport,
+            "url": expand_mcp_env_str(server.url or ""),
+            "headers": sorted(expand_mcp_env_map(server.headers or {}).items()),
+            "trust_env": bool(getattr(server, "trust_env", True)),
+        }
+    else:
+        payload = {
+            "transport": server.transport,
+            "command": server.command,
+            "args": list(server.args),
+            "cwd": server.cwd or "",
+            "env": sorted(expand_mcp_env_map(server.env or {}).items()),
+        }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -71,70 +91,87 @@ class SharedMCPPool:
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
+        self._key_locks: Dict[str, asyncio.Lock] = {}
         self._entries: Dict[str, _PooledEntry] = {}
+
+    async def _lock_for_key(self, key: str) -> asyncio.Lock:
+        async with self._lock:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._key_locks[key] = lock
+            return lock
 
     async def acquire(
         self, server: MCPServerConfig
     ) -> Optional[Tuple[str, MCPServerRuntime, List[ToolMeta]]]:
-        """引用 +1；首次命中桶时拉起子进程并 list_tools。失败返回 None。"""
+        """引用 +1；首次命中桶时在单桶锁下拉起连接并 list_tools，不阻塞其他 MCP。"""
         key = mcp_pool_identity_key(server)
-        async with self._lock:
-            if key not in self._entries:
+        key_lock = await self._lock_for_key(key)
+        async with key_lock:
+            async with self._lock:
+                existing = self._entries.get(key)
+                if existing is not None:
+                    existing.refcount += 1
+                    return key, existing.runtime, list(existing.tool_metas)
+
+            if server.transport in {"streamable_http", "sse"}:
+                connected = await connect_http_mcp_with_retries(server)
+            else:
                 connected = await connect_stdio_mcp_with_retries(server)
-                if connected is None:
-                    return None
-                stack, runtime = connected
-                try:
-                    t_list = time.perf_counter()
-                    tool_resp = await asyncio.wait_for(
-                        runtime.session.list_tools(),
-                        timeout=server.init_timeout_seconds,
-                    )
-                    logger.info(
-                        "MCP pool list_tools done in %.2fs (server=%s, key=%s…)",
-                        time.perf_counter() - t_list,
-                        server.name,
-                        key[:12],
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "MCP pool list_tools failed for %s (%s) after %.2fs: %s",
-                        server.name,
-                        key[:12],
-                        time.perf_counter() - t_list,
-                        exc,
-                    )
-                    await stack.aclose()
-                    return None
-
-                tools = getattr(tool_resp, "tools", []) or []
-                metas: List[ToolMeta] = []
-                for tool in tools:
-                    remote_name = getattr(tool, "name", "")
-                    if not remote_name:
-                        continue
-                    metas.append(
-                        (
-                            remote_name,
-                            getattr(tool, "description", "") or "MCP 远程工具",
-                            getattr(tool, "inputSchema", None)
-                            or getattr(tool, "input_schema", None)
-                            or {"type": "object", "properties": {}},
-                        )
-                    )
-
-                self._entries[key] = _PooledEntry(
-                    stack=stack, runtime=runtime, tool_metas=metas
+            if connected is None:
+                return None
+            stack, runtime = connected
+            t_list = time.perf_counter()
+            try:
+                tool_resp = await asyncio.wait_for(
+                    runtime.session.list_tools(),
+                    timeout=server.init_timeout_seconds,
                 )
                 logger.info(
-                    "MCP pool: new shared connection %s… (server=%s, tools=%d)",
-                    key[:12],
+                    "MCP pool list_tools done in %.2fs (server=%s, key=%s…)",
+                    time.perf_counter() - t_list,
                     server.name,
-                    len(metas),
+                    key[:12],
+                )
+            except Exception as exc:
+                logger.warning(
+                    "MCP pool list_tools failed for %s (%s) after %.2fs: %s",
+                    server.name,
+                    key[:12],
+                    time.perf_counter() - t_list,
+                    exc,
+                )
+                await stack.aclose()
+                return None
+
+            tools = getattr(tool_resp, "tools", []) or []
+            metas: List[ToolMeta] = []
+            for tool in tools:
+                remote_name = getattr(tool, "name", "")
+                if not remote_name:
+                    continue
+                metas.append(
+                    (
+                        remote_name,
+                        getattr(tool, "description", "") or "MCP 远程工具",
+                        getattr(tool, "inputSchema", None)
+                        or getattr(tool, "input_schema", None)
+                        or {"type": "object", "properties": {}},
+                    )
                 )
 
-            entry = self._entries[key]
-            entry.refcount += 1
+            entry = _PooledEntry(
+                stack=stack, runtime=runtime, tool_metas=metas, refcount=1
+            )
+            async with self._lock:
+                self._entries[key] = entry
+            logger.info(
+                "MCP pool: new shared connection %s… (server=%s, tools=%d)",
+                key[:12],
+                server.name,
+                len(metas),
+            )
             return key, entry.runtime, list(entry.tool_metas)
 
     async def release(self, key: str) -> None:

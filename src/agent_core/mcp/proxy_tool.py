@@ -31,10 +31,31 @@ def _schema_to_parameters(input_schema: Dict[str, Any]) -> List[ToolParameter]:
                 description=schema.get("description", ""),
                 required=name in required,
                 enum=schema.get("enum"),
+                items=schema.get("items"),
                 default=schema.get("default"),
             )
         )
     return params
+
+
+def sanitize_mcp_call_arguments(
+    kwargs: Dict[str, Any], input_schema: Dict[str, Any]
+) -> Dict[str, Any]:
+    """剥离框架内部注入字段（如 __execution_context__、未声明的 purpose），仅转发真实 MCP 参数。"""
+    props = (
+        input_schema.get("properties", {})
+        if isinstance(input_schema, dict)
+        else {}
+    )
+    has_purpose_prop = isinstance(props, dict) and "purpose" in props
+    cleaned: Dict[str, Any] = {}
+    for k, v in kwargs.items():
+        if k.startswith("__") and k.endswith("__"):
+            continue
+        if k == "purpose" and not has_purpose_prop:
+            continue
+        cleaned[k] = v
+    return cleaned
 
 
 class MCPProxyTool(BaseTool):
@@ -60,6 +81,10 @@ class MCPProxyTool(BaseTool):
     def name(self) -> str:
         return self._local_name
 
+    @property
+    def server_name(self) -> str:
+        return self._server_name
+
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
             name=self._local_name,
@@ -75,5 +100,5 @@ class MCPProxyTool(BaseTool):
         return await self._manager.call_tool(
             server_name=self._server_name,
             remote_tool_name=self._remote_name,
-            arguments=kwargs,
+            arguments=sanitize_mcp_call_arguments(kwargs, self._input_schema),
         )

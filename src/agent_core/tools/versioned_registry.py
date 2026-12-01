@@ -316,6 +316,14 @@ class VersionedToolRegistry:
         purpose, rejection = take_purpose(kwargs)
         if rejection is not None:
             return rejection
+        # 若工具自身参数表显式声明了 purpose（如某些外部 MCP 工具），将值透传给工具本体
+        if purpose:
+            try:
+                defn = tool.get_definition()
+                if any(p.name == "purpose" for p in getattr(defn, "parameters", ()) or ()):
+                    kwargs["purpose"] = purpose
+            except Exception:
+                pass
         try:
             result = await tool.execute(**kwargs)
         except Exception as exc:

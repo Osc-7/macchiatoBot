@@ -11,12 +11,19 @@ from agent_core.thread.importer import (
     merge_principal_threads,
     migrate_memory_base,
 )
-from system.automation.auth.store import AuthStore
+from system.automation.auth.cleanup import (
+    DEFAULT_EXTRA_DROP_LEGACY,
+    cleanup_principals_db,
+    format_cleanup_report,
+)
+from system.automation.auth.store import AuthStore, default_auth_db_path
 
 
 def main_thread_admin(argv: list[str]) -> int:
     if not argv:
-        print("用法: macchiato migrate threads | macchiato principal bootstrap|merge")
+        print(
+            "用法: macchiato migrate threads | macchiato principal bootstrap|merge|cleanup"
+        )
         return 2
     if argv[0] == "migrate":
         return _migrate(argv[1:])
@@ -30,7 +37,7 @@ def _migrate(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="macchiato migrate")
     parser.add_argument("topic", nargs="?", default="threads")
     parser.add_argument("--memory-base", default="data/memory")
-    parser.add_argument("--auth-db", default="data/auth/principals.db")
+    parser.add_argument("--auth-db", default=default_auth_db_path())
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.topic != "threads":
@@ -53,19 +60,43 @@ def _migrate(argv: list[str]) -> int:
 def _principal(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="macchiato principal")
     sub = parser.add_subparsers(dest="action", required=True)
+    default_db = default_auth_db_path()
     boot = sub.add_parser("bootstrap")
     boot.add_argument("--name", required=True)
     boot.add_argument("--uid", type=int, default=0)
     boot.add_argument("--host-id", default="local")
-    boot.add_argument("--auth-db", default="data/auth/principals.db")
+    boot.add_argument("--auth-db", default=default_db)
     boot.add_argument("--memory-dir", default="data/principals/admin")
     merge = sub.add_parser("merge")
     merge.add_argument("--from", dest="source_id", required=True)
     merge.add_argument("--into", dest="target_id", required=True)
-    merge.add_argument("--auth-db", default="data/auth/principals.db")
+    merge.add_argument("--auth-db", default=default_db)
     merge.add_argument("--source-db", default=None)
     merge.add_argument("--target-db", default=None)
+    cleanup = sub.add_parser(
+        "cleanup",
+        help="清理 principals.db 中的历史脏数据（默认 dry-run，不修改数据库）",
+    )
+    cleanup.add_argument("--auth-db", default=default_db)
+    cleanup.add_argument(
+        "--apply",
+        action="store_true",
+        help="先创建时间戳备份再执行清理（默认仅 dry-run 检查）",
+    )
+    cleanup.add_argument(
+        "--drop-legacy",
+        action="append",
+        default=[],
+        help="额外要删除的 legacy_key（可重复传入）",
+    )
     args = parser.parse_args(argv)
+    if args.action == "cleanup":
+        extra = list(DEFAULT_EXTRA_DROP_LEGACY) + list(args.drop_legacy or [])
+        report = cleanup_principals_db(
+            args.auth_db, apply=bool(args.apply), extra_drop_legacy=extra
+        )
+        print(format_cleanup_report(report))
+        return 0
     auth = AuthStore(args.auth_db)
     try:
         if args.action == "bootstrap":

@@ -171,11 +171,13 @@ class AuthStore:
                 principal_id TEXT PRIMARY KEY,
                 login TEXT NOT NULL,
                 path TEXT NOT NULL,
+                snapshot_json TEXT,
                 updated_at TEXT NOT NULL
             );
             """
         )
         self._ensure_presence_thread_column()
+        self._ensure_remote_workspace_snapshot_column()
         self._conn.commit()
 
     def _ensure_presence_thread_column(self) -> None:
@@ -617,26 +619,64 @@ class AuthStore:
             owners.append((space.space_id, space.memory_dir, space.os_user))
         return owners
 
-    def set_remote_workspace(self, principal_id: str, login: str, path: str) -> None:
+    def _ensure_remote_workspace_snapshot_column(self) -> None:
+        cols = {
+            str(r[1])
+            for r in self._conn.execute(
+                "PRAGMA table_info(principal_remote_workspaces)"
+            ).fetchall()
+        }
+        if "snapshot_json" not in cols:
+            with self._write() as cur:
+                cur.execute(
+                    "ALTER TABLE principal_remote_workspaces ADD COLUMN snapshot_json TEXT"
+                )
+
+    def set_remote_workspace(
+        self, principal_id: str, snapshot: dict[str, Any]
+    ) -> None:
+        import json
+
+        login = str(snapshot.get("login") or "").strip()
+        path = str(
+            snapshot.get("resolved_path") or snapshot.get("requested_path") or ""
+        ).strip()
+        blob = json.dumps(snapshot, ensure_ascii=False, default=str)
         with self._write() as cur:
             cur.execute(
                 """
-                INSERT INTO principal_remote_workspaces(principal_id, login, path, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO principal_remote_workspaces(principal_id, login, path, snapshot_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(principal_id) DO UPDATE SET
-                    login=excluded.login, path=excluded.path, updated_at=excluded.updated_at
+                    login=excluded.login,
+                    path=excluded.path,
+                    snapshot_json=excluded.snapshot_json,
+                    updated_at=excluded.updated_at
                 """,
-                (principal_id, login, path, _now()),
+                (principal_id, login, path, blob, _now()),
             )
 
-    def get_remote_workspace(self, principal_id: str) -> tuple[str, str] | None:
+    def get_remote_workspace(self, principal_id: str) -> dict[str, Any] | None:
+        import json
+
         row = self._conn.execute(
-            "SELECT login, path FROM principal_remote_workspaces WHERE principal_id=?",
+            "SELECT login, path, snapshot_json FROM principal_remote_workspaces WHERE principal_id=?",
             (principal_id,),
         ).fetchone()
         if row is None:
             return None
-        return str(row["login"]), str(row["path"])
+        raw = row["snapshot_json"]
+        if raw:
+            try:
+                parsed = json.loads(str(raw))
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        return {
+            "login": str(row["login"]),
+            "requested_path": str(row["path"]),
+        }
 
     def clear_remote_workspace(self, principal_id: str) -> None:
         with self._write() as cur:

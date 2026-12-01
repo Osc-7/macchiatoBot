@@ -76,12 +76,12 @@ async def main_async(args: Optional[List[str]] = None):
     raw_args = args if args is not None else sys.argv
     if not raw_args:
         raw_args = ["main.py"]
-    remaining, use_kernel_shell = _parse_args(raw_args)
-
-    if len(remaining) > 1 and remaining[1] in {"migrate", "principal"}:
+    if len(raw_args) > 1 and raw_args[1] in {"migrate", "principal"}:
         from macchiato_bot_cli.thread_admin import main_thread_admin
 
-        raise SystemExit(main_thread_admin(remaining[1:]))
+        raise SystemExit(main_thread_admin(raw_args[1:]))
+
+    remaining, use_kernel_shell = _parse_args(raw_args)
 
     _load_config()
 

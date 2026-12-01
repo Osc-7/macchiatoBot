@@ -61,6 +61,7 @@ def may_switch_workspace(
         or template in _WORKSPACE_SWITCH_DENIED_TEMPLATES
         or sid.startswith("shuiyuan:")
         or sid.startswith("cron:")
+        or sid.startswith("thread:s_")
         or mode == "background"
     ):
         return False

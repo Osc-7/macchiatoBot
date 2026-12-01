@@ -34,6 +34,13 @@ _READ_ONLY_TOOLS = frozenset(
         "get_events",
         "get_tasks",
         "get_schedule",
+        "get_current_time",
+        "get_sync_status",
+        "get_digest",
+        "list_notifications",
+        "get_automation_activity",
+        "list_scheduled_jobs",
+        "list_scheduled_wakes",
         "web_search",
         "extract_web_content",
         "recognize_image",
@@ -43,35 +50,18 @@ _READ_ONLY_TOOLS = frozenset(
         "get_subagent_status",
         "ask_user",
         "request_permission",
+        "canvas_list_courses",
+        "canvas_list_assignments",
+        "canvas_get_assignment",
+        "canvas_list_files",
+        "canvas_list_announcements",
+        "shuiyuan_browse_latest",
+        "shuiyuan_browse_top",
+        "shuiyuan_get_topic",
+        "shuiyuan_search",
+        "shuiyuan_get_user_activity",
+        "shuiyuan_list_categories",
     }
-)
-
-_SIDE_EFFECT_PREFIXES = (
-    "write_",
-    "edit_",
-    "modify_",
-    "delete_",
-    "remove_",
-    "create_",
-    "update_",
-    "add_",
-    "cancel_",
-    "reap_",
-    "memory_store",
-    "memory_update",
-    "memory_delete",
-    "schedule_",
-    "send_",
-    "reply_",
-    "remote_",
-    "bash",
-    "goal_create",
-    "goal_update",
-    "goal_complete",
-    "goal_cancel",
-    "switch_workspace",
-    "shuiyuan_post_",
-    "shuiyuan_reply_",
 )
 
 
@@ -91,15 +81,24 @@ def args_hash(tool_name: str, arguments: dict[str, Any] | None) -> str:
 
 
 def tool_has_side_effect(tool_name: str, definition: Any = None) -> bool:
+    """Default-deny side-effect classifier.
+
+    Explicit ``definition.side_effect=True`` always returns True. Only tools in
+    ``_READ_ONLY_TOOLS`` (or explicitly marked ``read_only=True`` without
+    ``side_effect=True``) are treated as side-effect-free.
+    """
     if definition is not None and bool(getattr(definition, "side_effect", False)):
         return True
     name = (tool_name or "").strip()
-    if not name or name in _READ_ONLY_TOOLS:
-        return False
-    # External MCP proxy tools (prefix__remote) may mutate external state unless explicitly read-only
+    if not name:
+        return True
     if "__" in name:
         return True
-    return any(name.startswith(prefix) for prefix in _SIDE_EFFECT_PREFIXES)
+    if name in _READ_ONLY_TOOLS:
+        return False
+    if definition is not None and bool(getattr(definition, "read_only", False)):
+        return False
+    return True
 
 
 def replay_finished_tool(
@@ -156,7 +155,12 @@ def _read_journal_json(raw: str, *, store: Any = None) -> dict[str, Any] | None:
         base = getattr(store, "_path", None)
         if not rel or base is None:
             return None
-        blob_path = Path(base).parent / rel
+        base_dir = Path(base).parent.resolve()
+        blob_path = (base_dir / rel).resolve()
+        try:
+            blob_path.relative_to(base_dir)
+        except ValueError:
+            return None
         if not blob_path.is_file():
             return None
         try:

@@ -136,6 +136,7 @@ def resolve_session_capabilities(
         source,
         user_id,
         app_config=config,
+        os_user=os_user,
     )
     writable_roots.extend(extra_write_roots)
     readable_roots.extend(extra_write_roots)

@@ -72,12 +72,18 @@ class AgentEndpoint:
         self.core_acquires = 0
 
     def _ensure_group_space(self, channel_id: str, chat_id: str):
-        space = self._auth.get_space_by_external(channel_id, chat_id)
+        from agent_core.agent.memory_paths import validate_logic_namespace_segment
+
+        ch = (channel_id or "").strip()
+        cid = (chat_id or "").strip()
+        try:
+            validate_logic_namespace_segment(ch, what="channel_id")
+            validate_logic_namespace_segment(cid, what="chat_id")
+        except ValueError as exc:
+            raise AuthRequired("群会话缺少合法 chat_id") from exc
+        space = self._auth.get_space_by_external(ch, cid)
         if space is not None:
             return space
-        safe = chat_id.replace("/", "_").replace("\\", "_")
-        if not safe or ".." in safe:
-            raise AuthRequired("群会话缺少 chat_id")
         import os
         from pathlib import Path
 
@@ -92,11 +98,11 @@ class AgentEndpoint:
             except Exception:
                 base_dir = "data/memory"
 
-        memory_dir = Path(base_dir) / channel_id / safe
+        memory_dir = Path(base_dir) / ch / cid
         memory_dir.mkdir(parents=True, exist_ok=True)
         return self._auth.ensure_space(
-            channel_id=channel_id,
-            external_id=chat_id,
+            channel_id=ch,
+            external_id=cid,
             memory_dir=str(memory_dir),
         )
 
@@ -152,6 +158,8 @@ class AgentEndpoint:
             )
         if identity is None:
             raise AuthRequired("未登录")
+        if (identity.channel_id or "").strip() != session.channel_id:
+            raise AuthError("身份频道与连接频道不匹配")
         if identity.chat_type != "p2p":
             chat_id = (identity.chat_id or "").strip()
             if not chat_id:

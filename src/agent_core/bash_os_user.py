@@ -191,6 +191,24 @@ def provision_system_user(
         raise RuntimeError(f"useradd {posix_name} failed: {err}")
 
 
+def _safe_contained_subpath(base_r: Path, rel: str) -> Optional[Path]:
+    """Resolve ``base_r / rel`` only if NO component between base_r and leaf is a symlink."""
+    cur = base_r
+    for part in Path(rel).parts:
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return None
+        except OSError:
+            return None
+    try:
+        resolved = cur.resolve()
+        resolved.relative_to(base_r)
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
 def chown_tree_to_user(paths: List[Path], posix_name: str) -> None:
     """将路径及其内容递归 chown 为 posix 用户的主 UID/GID。需 root；非 root 时静默跳过。"""
     try:
@@ -200,7 +218,10 @@ def chown_tree_to_user(paths: List[Path], posix_name: str) -> None:
     uid, gid = pw.pw_uid, pw.pw_gid
 
     for base in paths:
-        if not base.exists():
+        try:
+            if base.is_symlink() or not base.exists():
+                continue
+        except OSError:
             continue
         base_r = base.resolve()
         if not base_r.exists():
@@ -217,8 +238,8 @@ def chown_tree_to_user(paths: List[Path], posix_name: str) -> None:
         walk_roots: list[Path] = []
         if skip_full_walk:
             for rel in (".macchiato", ".agents", "data/memory", ".macchiato-owner.json"):
-                cand = base_r / rel
-                if cand.exists():
+                cand = _safe_contained_subpath(base_r, rel)
+                if cand is not None and cand.exists():
                     walk_roots.append(cand)
         else:
             walk_roots.append(base_r)
@@ -231,14 +252,15 @@ def chown_tree_to_user(paths: List[Path], posix_name: str) -> None:
                     pass
                 continue
             for root, dirs, files in os.walk(target_root, topdown=False, followlinks=False):
+                root_p = Path(root)
                 for name in files:
-                    p = Path(root) / name
+                    p = root_p / name
                     try:
                         os.chown(p, uid, gid, follow_symlinks=False)
                     except OSError:
                         pass
                 for name in dirs:
-                    p = Path(root) / name
+                    p = root_p / name
                     try:
                         os.chown(p, uid, gid, follow_symlinks=False)
                     except OSError:
@@ -247,6 +269,12 @@ def chown_tree_to_user(paths: List[Path], posix_name: str) -> None:
                 os.chown(target_root, uid, gid, follow_symlinks=False)
             except OSError:
                 pass
+        # 隔离租户目录收敛为 0700，避免同机其他 m_* 用户直接只读遍历家目录
+        try:
+            if base_r.is_dir() and base_r.name == posix_name:
+                os.chmod(base_r, 0o700)
+        except OSError:
+            pass
 
 
 def minimal_subprocess_env_for_runuser(
@@ -338,11 +366,14 @@ def _user_in_group(username: str, group_name: str) -> bool:
     return username in set(gr.gr_mem or [])
 
 
+_POSIX_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,30}$")
+
+
 def _sudoers_dropin_path(cmd_cfg: "CommandToolsConfig", username: str) -> Path:
     base = Path(
         (getattr(cmd_cfg, "bash_os_admin_sudoers_dir", "/etc/sudoers.d") or "/etc/sudoers.d").strip()
     ).expanduser()
-    safe_user = re.sub(r"[^a-zA-Z0-9_.-]+", "_", username).strip("._") or "user"
+    safe_user = re.sub(r"[^a-zA-Z0-9_-]+", "_", username).strip("_") or "user"
     return base / f"macchiato-{safe_user}"
 
 
@@ -353,6 +384,8 @@ def _ensure_admin_home_owned(cmd_cfg: "CommandToolsConfig", username: str) -> No
 
 
 def _write_admin_sudoers_dropin(cmd_cfg: "CommandToolsConfig", username: str) -> None:
+    if not _POSIX_USERNAME_RE.fullmatch(username or ""):
+        raise ValueError(f"invalid POSIX username for sudoers drop-in: {username!r}")
     path = _sudoers_dropin_path(cmd_cfg, username)
     path.parent.mkdir(parents=True, exist_ok=True)
     content = f"{username} ALL=(ALL) NOPASSWD:ALL\n"
@@ -519,6 +552,15 @@ def _park_linux_user(username: str) -> bool:
             logger.warning("failed to park home %s: %s", home, exc)
             return False
         _run_user_admin(["usermod", "-d", str(parked_home), parked])
+    # 撤掉占位/归档账号的 sudo 组和 sudoers drop-in
+    if _user_in_group(parked, "sudo"):
+        _run_user_admin(["gpasswd", "-d", parked, "sudo"])
+    for stale_name in (username, parked):
+        dropin = Path("/etc/sudoers.d") / f"macchiato-{re.sub(r'[^a-zA-Z0-9_-]+', '_', stale_name).strip('_')}"
+        try:
+            dropin.unlink()
+        except OSError:
+            pass
     return True
 
 
@@ -632,11 +674,54 @@ def migrate_principal_os_identities(cmd_cfg: "CommandToolsConfig") -> None:
         store.close()
 
 
+def _existing_managed_sudo_accounts(cmd_cfg: "CommandToolsConfig") -> set[str]:
+    """Discover existing macchiato-managed accounts present in sudoers.d or sudo group."""
+    found: set[str] = set()
+    prefix = (getattr(cmd_cfg, "bash_os_user_prefix", "m_") or "m_").strip() or "m_"
+    sudoers_dir = Path(
+        (
+            getattr(cmd_cfg, "bash_os_admin_sudoers_dir", "/etc/sudoers.d")
+            or "/etc/sudoers.d"
+        ).strip()
+    ).expanduser()
+    try:
+        if sudoers_dir.is_dir():
+            for item in sudoers_dir.glob("macchiato-*"):
+                name = item.name[len("macchiato-") :]
+                if name and _POSIX_USERNAME_RE.fullmatch(name):
+                    found.add(name)
+    except OSError:
+        pass
+    group_name = (
+        getattr(cmd_cfg, "bash_os_admin_sudo_group", "sudo") or "sudo"
+    ).strip()
+    if group_name:
+        try:
+            gr = grp.getgrnam(group_name)
+            for member in gr.gr_mem or []:
+                m = str(member).strip()
+                if m and (m.startswith(prefix) or m.startswith("m_park_")):
+                    found.add(m)
+        except KeyError:
+            pass
+    return found
+
+
+def _auth_db_exists() -> bool:
+    try:
+        from system.automation.auth.store import default_auth_db_path
+
+        return Path(default_auth_db_path()).is_file()
+    except Exception:
+        return False
+
+
 def _admin_sudo_subjects(cmd_cfg: "CommandToolsConfig") -> tuple[set[str], set[str]]:
     """返回 (保留 sudo 的账号, 收回 sudo 的旧/已降权账号)。
 
-    能解析到管理员 Principal 时，sudo 只留给当前仍具备管理员权限的 Principal 账号；
-    旧的 ``m_cli_*`` / ``m_feishu_*``、旧映射账号以及被降权的非管理员 Principal 均收回 sudo。
+    存在 principals.db 时以 Principal 管理员集合为唯一权威（即使最后一位管理员被降权，
+    也不再回退给旧 logic_names 重新发 sudo）；同时扫描所有历史 principals、sudoers.d
+    与 sudo 组中托管账号，确保已合并/删除/降权/parked 的旧管理员均收回 sudo。
     """
     principal_names = _admin_principal_os_users(cmd_cfg)
     logic_names = set(_admin_logic_usernames(cmd_cfg).values())
@@ -645,17 +730,17 @@ def _admin_sudo_subjects(cmd_cfg: "CommandToolsConfig") -> tuple[set[str], set[s
         for user in (getattr(cmd_cfg, "bash_os_admin_system_users", {}) or {}).values()
         if user and user.strip()
     }
-    stored = _active_principal_os_users()
-    if principal_names:
-        # 凡是当前不在管理员集合中的账号（含已降权的活跃 Principal）都必须撤掉 sudo。
-        retire = (logic_names | legacy_names | stored) - principal_names
+    stored = _all_principal_os_users()
+    managed = _existing_managed_sudo_accounts(cmd_cfg)
+    if principal_names or _auth_db_exists():
+        retire = (logic_names | legacy_names | stored | managed) - principal_names
         return principal_names, retire
-    retire = (legacy_names | stored) - logic_names
+    retire = (legacy_names | stored | managed) - logic_names
     return logic_names, retire
 
 
-def _active_principal_os_users() -> set[str]:
-    """仍写在活跃 Principal 上的 Linux 用户名（供 sudo 对账，确保已降权账号也被收回）。"""
+def _all_principal_os_users() -> set[str]:
+    """Principals 表中所有（含 active/merged/disabled）Linux 用户名，供 sudo 对账收回。"""
     try:
         from system.automation.auth.store import AuthStore, default_auth_db_path
     except Exception:
@@ -669,7 +754,7 @@ def _active_principal_os_users() -> set[str]:
         return set()
     try:
         rows = store._conn.execute(
-            "SELECT os_user FROM principals WHERE status='active'"
+            "SELECT os_user FROM principals WHERE os_user IS NOT NULL AND os_user != ''"
         ).fetchall()
     finally:
         store.close()

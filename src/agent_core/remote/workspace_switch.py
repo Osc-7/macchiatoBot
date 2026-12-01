@@ -307,6 +307,7 @@ def _session_daemon_workspace_root(agent: Any) -> str:
             source=str(getattr(agent, "_source", "") or "cli"),
             user_id=str(getattr(agent, "_user_id", "") or "root"),
             profile=getattr(agent, "_core_profile", None),
+            os_user=getattr(agent, "_os_user", None),
         )
         return str(caps.initial_cwd)
     except Exception as exc:  # noqa: BLE001

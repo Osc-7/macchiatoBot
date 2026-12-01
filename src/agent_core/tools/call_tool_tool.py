@@ -94,6 +94,12 @@ class CallToolTool(BaseTool):
                 ),
             )
 
+        if name == "call_tool":
+            return ToolResult(
+                success=False,
+                error="RECURSIVE_CALL_TOOL",
+                message="禁止通过 call_tool 递归调用 call_tool",
+            )
         if self._profile_getter is not None:
             profile = self._profile_getter()
             if profile is not None and not profile.is_tool_allowed(name):
@@ -135,13 +141,11 @@ class CallToolTool(BaseTool):
         require_inner = isinstance(exec_ctx, dict) and bool(
             exec_ctx.get("require_tool_purpose")
         )
-        nested_ctx = arguments.get("__execution_context__")
-        if isinstance(nested_ctx, dict):
-            ctx = dict(nested_ctx)
-        elif isinstance(exec_ctx, dict):
-            ctx = dict(exec_ctx)
-        else:
-            ctx = None
+        # 严禁信任模型在 arguments 中伪造的 __execution_context__ / __* 内部控制字段。
+        arguments = {
+            k: v for k, v in arguments.items() if not str(k).startswith("__")
+        }
+        ctx = dict(exec_ctx) if isinstance(exec_ctx, dict) else None
         if ctx is not None:
             inner_purpose = arguments.get("purpose")
             if isinstance(inner_purpose, str) and inner_purpose.strip():

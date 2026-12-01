@@ -199,7 +199,74 @@ class AgentKernel:
                 # 优先使用 agent 自身的 per-session registry（已过 CoreProfile 过滤），
                 # 避免 call_tool 通过全局 registry 绕过权限限制。
                 agent_registry = getattr(agent, "_tool_registry", None) or self._tools
-                tool_impl = agent_registry.get(action.tool_name)
+                parsed_args, parse_err = self._parse_arguments(action.arguments)
+                # 展开 call_tool 内部目标工具，用于统一的 deny_tools_extra、block_side_effects 与 tool_journal。
+                effective_tool_name = action.tool_name
+                effective_tool_args: dict = (
+                    dict(parsed_args) if isinstance(parsed_args, dict) else {}
+                )
+                if parse_err is None and isinstance(parsed_args, dict):
+                    # 剥离模型可能伪造的顶层及嵌套 __* 内部控制字段
+                    parsed_args = {
+                        k: v
+                        for k, v in parsed_args.items()
+                        if not str(k).startswith("__")
+                    }
+                    if action.tool_name == "call_tool":
+                        inner_name = str(parsed_args.get("name") or "").strip()
+                        raw_inner_args = parsed_args.get("arguments")
+                        if isinstance(raw_inner_args, dict):
+                            clean_inner_args = {
+                                k: v
+                                for k, v in raw_inner_args.items()
+                                if not str(k).startswith("__")
+                            }
+                            parsed_args["arguments"] = clean_inner_args
+                        else:
+                            clean_inner_args = {}
+                        if inner_name == "call_tool":
+                            from agent_core.tools.base import ToolResult as _ToolResult
+
+                            denied_result = _ToolResult(
+                                success=False,
+                                data=None,
+                                message="禁止通过 call_tool 递归调用 call_tool",
+                                error="RECURSIVE_CALL_TOOL",
+                            )
+                            action = await gen.asend(
+                                ToolResultEvent(
+                                    tool_call_id=action.tool_call_id,
+                                    result=denied_result,
+                                )
+                            )
+                            continue
+                        if inner_name:
+                            effective_tool_name = inner_name
+                            effective_tool_args = clean_inner_args
+                            if (
+                                turn_profile is not None
+                                and inner_name
+                                in getattr(turn_profile, "deny_tools_extra", ())
+                            ):
+                                from agent_core.tools.base import (
+                                    ToolResult as _ToolResult,
+                                )
+
+                                denied_result = _ToolResult(
+                                    success=False,
+                                    data=None,
+                                    message=f"权限拒绝：当前入口不允许调用工具 {inner_name}",
+                                    error="TOOL_DENIED",
+                                )
+                                action = await gen.asend(
+                                    ToolResultEvent(
+                                        tool_call_id=action.tool_call_id,
+                                        result=denied_result,
+                                    )
+                                )
+                                continue
+
+                tool_impl = agent_registry.get(effective_tool_name)
                 tool_definition = (
                     tool_impl.get_definition()
                     if tool_impl is not None
@@ -208,10 +275,14 @@ class AgentKernel:
                 )
                 from agent_core.thread.journal import tool_has_side_effect
 
-                is_side_effect = tool_has_side_effect(action.tool_name, tool_definition)
-                if turn_profile is not None and getattr(
-                    turn_profile, "block_side_effects", False
-                ) and is_side_effect:
+                is_side_effect = tool_has_side_effect(
+                    effective_tool_name, tool_definition
+                )
+                if (
+                    turn_profile is not None
+                    and getattr(turn_profile, "block_side_effects", False)
+                    and is_side_effect
+                ):
                     from agent_core.tools.base import ToolResult as _ToolResult
 
                     denied_result = _ToolResult(
@@ -227,7 +298,6 @@ class AgentKernel:
                         )
                     )
                     continue
-                parsed_args, parse_err = self._parse_arguments(action.arguments)
                 if parse_err is not None:
                     from agent_core.tools.base import ToolResult as _ToolResult
 
@@ -386,7 +456,7 @@ class AgentKernel:
                             replayed = None
                             try:
                                 replayed = replay_finished_tool(
-                                    agent, action.tool_name, parsed_args
+                                    agent, effective_tool_name, effective_tool_args
                                 )
                             except Exception:
                                 logger.debug(

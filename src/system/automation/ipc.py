@@ -172,10 +172,19 @@ class AutomationIPCServer:
         self._server = await asyncio.start_unix_server(
             self._handle_client, path=str(path), limit=_STREAM_LIMIT
         )
-        # The daemon may run as root (for runuser-based bash isolation) while
-        # frontends such as Feishu run as the deploy user, so the Unix socket
-        # must be connectable across service users.
-        path.chmod(0o666)
+        # Restrict socket permissions to root + deploy user group (0o660) when the
+        # parent directory belongs to a non-root deploy user, so isolated m_* bash
+        # sandbox users cannot connect to automation.sock while root daemon and
+        # deploy-user CLI/Feishu/Dashboard/Shuiyuan services connect seamlessly.
+        try:
+            dir_st = path.parent.stat()
+            if os.geteuid() == 0 and (dir_st.st_uid != 0 or dir_st.st_gid != 0):
+                os.chown(path, dir_st.st_uid, dir_st.st_gid)
+                path.chmod(0o660)
+            else:
+                path.chmod(0o660)
+        except OSError:
+            path.chmod(0o660)
         self._stopped.clear()
 
     async def stop(self) -> None:
@@ -1098,6 +1107,9 @@ class AutomationIPCServer:
         auth = self._auth_contexts.get(client_id)
         if auth is None:
             raise AuthRequired("未登录")
+        if method in {"thread_switch", "thread_new", "thread_delete"}:
+            if str(getattr(auth, "author_ref", "") or "").startswith("ext:"):
+                raise AuthError("未绑定的外部身份不能修改群 Thread 状态")
         if method == "thread_list":
             return {"threads": endpoint.list_threads(auth)}
         if method == "thread_switch":
@@ -1114,6 +1126,12 @@ class AutomationIPCServer:
                 raise ValueError("thread_id 不能为空")
             return {"deleted": endpoint.delete_thread(auth, thread_id)}
         if method == "thread_bind_feishu":
+            if (
+                auth.channel_id != "cli"
+                or auth.owner_ref != auth.principal_id
+                or not auth.binding_id
+            ):
+                raise AuthError("只能在已绑定的 CLI 会话中签发飞书绑定码")
             code = self._auth_store.issue_binding_code(auth.principal_id, "feishu")
             return {"code": code}
         if method == "thread_input":
@@ -1178,6 +1196,34 @@ class AutomationIPCServer:
 
         auth = self._auth_contexts.get(client_id)
         if auth is not None:
+            if str(getattr(auth, "author_ref", "") or "").startswith("ext:") and method in {
+                "clear_context",
+                "compress_context",
+                "goal_create",
+                "model_switch",
+                "model_add",
+                "model_reload",
+                "remote_workspace_use",
+                "remote_workspace_release",
+                "mcp_attach",
+                "mcp_detach",
+                "mcp_reload",
+                "session_set_dangerous_mode",
+                "session_set_review_mode",
+                "session_switch",
+                "session_delete",
+                "session_expire",
+            }:
+                from system.automation.auth.models import AuthError
+
+                raise AuthError("未绑定的外部身份无权执行该变更操作")
+            if method in {"remote_workspace_use", "remote_workspace_release"} and (
+                str(getattr(auth, "role", "") or "") != "admin"
+                or auth.owner_ref != auth.principal_id
+            ):
+                from system.automation.auth.models import AuthError
+
+                raise AuthError("仅管理员个人会话允许切换或释放远程工作区")
             endpoint = self._endpoint()
             active_tid = endpoint.active_thread(auth) or endpoint.existing_chat_thread(
                 auth
@@ -1513,6 +1559,13 @@ class AutomationIPCServer:
 
         if method == "session_set_dangerous_mode":
             enabled = bool(params.get("enabled", False))
+            if auth is not None:
+                from system.automation.auth.models import AuthError
+
+                if str(getattr(auth, "role", "") or "") != "admin":
+                    raise AuthError("仅管理员可切换全自动跳过审批模式（/yolo）")
+                if enabled and str(getattr(auth, "owner_ref", "") or "").startswith("s_"):
+                    raise AuthError("群会话禁止开启跳过审批模式（/yolo）")
             return await self._gateway.set_dangerous_mode(
                 enabled=enabled,
                 session_id=self._chat_kernel_session(client_id, active_session),

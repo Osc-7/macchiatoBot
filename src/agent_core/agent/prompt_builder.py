@@ -195,11 +195,20 @@ def build_agent_system_prompt(agent: Any) -> str:
         if parts:
             prompt += "\n\n# 记忆上下文\n\n" + "\n".join(parts)
 
-    # automation 摘要：由 PromptRecipe.include_digest 与 long_term scope 共同控制
+    # automation 摘要：仅注入给管理员或非多租户隔离会话，避免全局摘要泄漏给普通成员或群 Space
     digest_sections: List[str] = []
     daily_digest = None
     weekly_digest = None
-    if recipe.include_digest and "long_term" in scopes:
+    _digest_profile = getattr(agent, "_core_profile", None)
+    _digest_uid = str(getattr(agent, "_user_id", "") or "")
+    _allow_global_digest = True
+    if _digest_uid.startswith(("p_", "s_")):
+        _allow_global_digest = bool(
+            _digest_profile is not None
+            and getattr(_digest_profile, "bash_workspace_admin", False)
+            and not _digest_uid.startswith("s_")
+        )
+    if recipe.include_digest and "long_term" in scopes and _allow_global_digest:
         try:
             from system.automation.repositories import (  # type: ignore[import]
                 DigestRepository,

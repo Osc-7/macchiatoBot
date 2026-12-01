@@ -402,41 +402,119 @@ class AuthStore:
     def issue_binding_code(
         self, principal_id: str, channel_id: str, *, ttl_seconds: int = 600
     ) -> str:
-        code = f"{secrets.randbelow(1_000_000):06d}"
+        now = _now()
         expires = (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).isoformat()
         with self._write() as cur:
-            cur.execute(
-                "INSERT INTO binding_codes(code_hash, principal_id, channel_id, expires_at) VALUES (?, ?, ?, ?)",
-                (_hash_secret(code), principal_id, channel_id, expires),
-            )
-        return code
+            cur.execute("DELETE FROM binding_codes WHERE expires_at < ?", (now,))
+            for _ in range(10):
+                code = f"{secrets.randbelow(1_000_000):06d}"
+                try:
+                    cur.execute(
+                        "INSERT INTO binding_codes(code_hash, principal_id, channel_id, expires_at) VALUES (?, ?, ?, ?)",
+                        (_hash_secret(code), principal_id, channel_id, expires),
+                    )
+                    return code
+                except sqlite3.IntegrityError:
+                    continue
+        raise RuntimeError("生成绑定码失败，请重试")
+
+    _BIND_MAX_FAILS = 5
+    _BIND_WINDOW_SECONDS = 600.0
+
+    def _record_bind_failure(self, external_id: str) -> None:
+        import time as _time
+
+        now = _time.monotonic()
+        fails_map = getattr(self, "_bind_failures", None)
+        if fails_map is None:
+            fails_map = {}
+            self._bind_failures = fails_map
+        bucket = [
+            ts for ts in fails_map.get(external_id, []) if now - ts < self._BIND_WINDOW_SECONDS
+        ]
+        bucket.append(now)
+        fails_map[external_id] = bucket
+
+    def _check_bind_rate_limit(self, external_id: str) -> None:
+        import time as _time
+
+        now = _time.monotonic()
+        fails_map = getattr(self, "_bind_failures", None)
+        if not fails_map:
+            return
+        bucket = [
+            ts for ts in fails_map.get(external_id, []) if now - ts < self._BIND_WINDOW_SECONDS
+        ]
+        fails_map[external_id] = bucket
+        if len(bucket) >= self._BIND_MAX_FAILS:
+            raise ValueError("绑定码尝试次数过多，请 10 分钟后重试")
 
     def redeem_binding_code(self, code: str, *, channel_id: str, external_id: str) -> LoginBinding:
+        self._check_bind_rate_limit(external_id)
         digest = _hash_secret(code.strip())
-        row = self._conn.execute(
-            "SELECT * FROM binding_codes WHERE code_hash=?",
-            (digest,),
-        ).fetchone()
-        if row is None or row["used_at"] is not None:
-            raise ValueError("绑定码无效")
-        if str(row["channel_id"]) != channel_id:
-            raise ValueError("绑定码频道不匹配")
-        if str(row["expires_at"]) < _now():
-            raise ValueError("绑定码已过期")
-        existing = self.find_binding(channel_id, external_id)
-        if existing is not None and existing.principal_id != str(row["principal_id"]):
-            raise ValueError("该外部身份已绑定到其他 Principal，不能改挂")
+        now = _now()
         with self._write() as cur:
+            row = cur.execute(
+                "SELECT * FROM binding_codes WHERE code_hash=?",
+                (digest,),
+            ).fetchone()
+            if row is None or row["used_at"] is not None:
+                self._record_bind_failure(external_id)
+                raise ValueError("绑定码无效")
+            if str(row["channel_id"]) != channel_id:
+                self._record_bind_failure(external_id)
+                raise ValueError("绑定码频道不匹配")
+            if str(row["expires_at"]) < now:
+                self._record_bind_failure(external_id)
+                raise ValueError("绑定码已过期")
+            target_pid = str(row["principal_id"])
+            p_row = cur.execute(
+                "SELECT status FROM principals WHERE principal_id=?",
+                (target_pid,),
+            ).fetchone()
+            if p_row is None or str(p_row["status"] or "") != "active":
+                raise ValueError("目标 Principal 不可用")
+            existing = cur.execute(
+                """
+                SELECT binding_id, principal_id FROM login_bindings
+                WHERE channel_id=? AND external_id=? AND revoked_at IS NULL
+                """,
+                (channel_id, external_id),
+            ).fetchone()
+            if existing is not None and str(existing["principal_id"]) != target_pid:
+                raise ValueError("该外部身份已绑定到其他 Principal，不能改挂")
             cur.execute(
                 "UPDATE binding_codes SET used_at=? WHERE code_hash=? AND used_at IS NULL",
-                (_now(), digest),
+                (now, digest),
             )
             if cur.rowcount != 1:
                 raise ValueError("绑定码无效")
-        return self.bind_login(
-            principal_id=str(row["principal_id"]),
+            binding_id = (
+                str(existing["binding_id"])
+                if existing is not None
+                else f"b_{uuid.uuid4().hex}"
+            )
+            cur.execute(
+                """
+                INSERT INTO login_bindings
+                    (binding_id, principal_id, channel_id, external_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(channel_id, external_id) DO UPDATE SET
+                    principal_id=excluded.principal_id,
+                    binding_id=excluded.binding_id,
+                    revoked_at=NULL
+                """,
+                (binding_id, target_pid, channel_id, external_id, now),
+            )
+        fails_map = getattr(self, "_bind_failures", None)
+        if fails_map is not None:
+            fails_map.pop(external_id, None)
+        return LoginBinding(
+            binding_id=binding_id,
+            principal_id=target_pid,
             channel_id=channel_id,
             external_id=external_id,
+            revoked_at=None,
         )
 
     def set_channel_token(self, channel_id: str, token: str) -> None:
@@ -535,9 +613,9 @@ class AuthStore:
                     """
                     UPDATE endpoint_presence
                     SET thread_id=NULL
-                    WHERE channel_id=? AND endpoint_id=? AND thread_id=?
+                    WHERE owner_ref=? AND channel_id=? AND endpoint_id=? AND thread_id=?
                     """,
-                    (channel_id, endpoint_id, row["thread_id"]),
+                    (principal_id, channel_id, endpoint_id, row["thread_id"]),
                 )
 
     def get_endpoint_override(
@@ -750,12 +828,22 @@ class AuthStore:
 
     def mark_merged(self, source_id: str, target_id: str) -> None:
         """Atomically merge source Principal metadata into target Principal."""
+        if source_id == target_id:
+            raise ValueError("不能将 Principal 合并到自身")
         with self._write() as cur:
             src_row = cur.execute(
-                "SELECT role FROM principals WHERE principal_id=?",
+                "SELECT role, status FROM principals WHERE principal_id=?",
                 (source_id,),
             ).fetchone()
-            if src_row is not None and str(src_row["role"] or "") == "admin":
+            dst_row = cur.execute(
+                "SELECT status FROM principals WHERE principal_id=?",
+                (target_id,),
+            ).fetchone()
+            if src_row is None or dst_row is None:
+                raise ValueError("source 或 target Principal 不存在")
+            if str(dst_row["status"] or "") != "active":
+                raise ValueError("target Principal 必须为 active 状态")
+            if str(src_row["role"] or "") == "admin":
                 cur.execute(
                     "UPDATE principals SET role='admin' WHERE principal_id=?",
                     (target_id,),
@@ -831,6 +919,33 @@ class AuthStore:
                     "DELETE FROM active_threads WHERE owner_ref=?",
                     (source_id,),
                 )
+            src_rw = cur.execute(
+                "SELECT login, path, updated_at, snapshot_json FROM principal_remote_workspaces WHERE principal_id=?",
+                (source_id,),
+            ).fetchone()
+            if src_rw is not None:
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO principal_remote_workspaces
+                        (principal_id, login, path, updated_at, snapshot_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        target_id,
+                        src_rw["login"],
+                        src_rw["path"],
+                        src_rw["updated_at"],
+                        src_rw["snapshot_json"],
+                    ),
+                )
+                cur.execute(
+                    "DELETE FROM principal_remote_workspaces WHERE principal_id=?",
+                    (source_id,),
+                )
+            cur.execute(
+                "DELETE FROM binding_codes WHERE principal_id=?",
+                (source_id,),
+            )
             cur.execute(
                 "UPDATE principals SET status='merged', merged_into=? WHERE principal_id=?",
                 (target_id, source_id),

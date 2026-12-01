@@ -2983,6 +2983,7 @@ class AgentCore:
                         self._config.memory if self._memory_enabled else None,
                         source=self._source,
                         user_id=self._user_id,
+                        os_user=self._os_user,
                     )
                     ch_paths = [
                         caps.owner_root.resolve(),

@@ -618,13 +618,21 @@ class DashboardBackend:
     def _web_session_prefix(username: str) -> str:
         return f"web:{username.strip()}" if username.strip() else "web:root"
 
+    @classmethod
+    def _session_matches_user(cls, session_id: str, username: str) -> bool:
+        sid = (session_id or "").strip()
+        if not sid or "/" in sid or "\\" in sid or ".." in sid:
+            return False
+        prefix = cls._web_session_prefix(username)
+        return sid == prefix or sid.startswith(f"{prefix}:")
+
     def _filter_sessions_for_user(
         self, sessions: list[str], username: str
     ) -> list[str]:
         if self._is_admin(username):
             return list(sessions)
         prefix = self._web_session_prefix(username)
-        filtered = [s for s in sessions if s.startswith(prefix)]
+        filtered = [s for s in sessions if self._session_matches_user(s, username)]
         # Ensure the user's default session always appears in the dropdown
         # even if it hasn't been created yet on the gateway.
         if prefix not in filtered:
@@ -634,17 +642,18 @@ class DashboardBackend:
     def _filter_cores_for_user(self, cores: list[dict], username: str) -> list[dict]:
         if self._is_admin(username):
             return list(cores)
-        prefix = self._web_session_prefix(username)
-        return [c for c in cores if str(c.get("session_id") or "").startswith(prefix)]
+        return [
+            c
+            for c in cores
+            if self._session_matches_user(str(c.get("session_id") or ""), username)
+        ]
 
     def _assert_session_access(self, session_id: str | None, username: str) -> None:
         """Raise 403 if the user is not allowed to touch this session."""
-        if not session_id:
+        if not username or self._is_admin(username):
             return
-        if self._is_admin(username):
-            return
-        prefix = self._web_session_prefix(username)
-        if not session_id.startswith(prefix):
+        sid = (session_id or "").strip()
+        if not sid or not self._session_matches_user(sid, username):
             raise HTTPException(status_code=403, detail="Access denied to this session")
 
     async def _with_client(
@@ -662,6 +671,16 @@ class DashboardBackend:
             kwargs["timeout_seconds"] = timeout_seconds
         client = AutomationIPCClient(**kwargs)
         await client.connect()
+        if username.strip() and not self._is_admin(username):
+            # Pin non-admin IPC clients to their own web:{username} session so they
+            # can never default onto cli:root.
+            try:
+                await client.switch_session(
+                    session_id=self._web_session_prefix(username),
+                    create_if_missing=True,
+                )
+            except Exception:
+                pass
         return client
 
     async def kernel_snapshot(self, username: str = "") -> Dict[str, Any]:
@@ -1048,7 +1067,54 @@ class DashboardBackend:
                 "output": "请在聊天窗口输入 /retry 或 /continue，续跑的审批通知和附件会在那里显示。",
             }
 
+        is_restricted = bool(username.strip() and not self._is_admin(username))
+        if is_restricted and not session_id:
+            session_id = self._web_session_prefix(username)
         self._assert_session_access(session_id, username)
+
+        if is_restricted and raw.startswith("/"):
+            cmd_head = (
+                raw.lstrip("/").split()[0].lower() if raw.lstrip("/").split() else ""
+            )
+            if cmd_head in {
+                "session",
+                "sessions",
+                "remote-use",
+                "remote-release",
+                "remote-status",
+                "remote-login",
+                "dangerously",
+                "yolo",
+                "auto",
+                "model",
+                "mcp",
+                "goal",
+            }:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Admin privilege required for /{cmd_head}",
+                )
+        if is_restricted and not raw.startswith("/"):
+            try:
+                _peek_parts = shlex.split(raw)
+            except ValueError:
+                _peek_parts = []
+            if _peek_parts and _peek_parts[0].lower() in {
+                "queue",
+                "jobs",
+                "cron",
+                "automation",
+                "tasks",
+                "usage-stats",
+                "usage_stats",
+                "user",
+                "users",
+                "spawn",
+            }:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Admin privilege required for console command: {_peek_parts[0].lower()}",
+                )
 
         client = await self._with_client(username=username)
         try:
@@ -1454,8 +1520,16 @@ def create_dashboard_app(
         dashboard_auth.clear_session_cookie(resp)
         return resp
 
+    def _require_admin(request: Request) -> None:
+        if not dashboard_auth.config.enabled:
+            return
+        username = getattr(request.state, "dashboard_user", "")
+        if not service._is_admin(username):
+            raise HTTPException(status_code=403, detail="Admin privilege required")
+
     @console.get("/api/config")
-    async def get_config_api() -> Dict[str, Any]:
+    async def get_config_api(request: Request) -> Dict[str, Any]:
+        _require_admin(request)
         try:
             content = service.read_config()
             cfg_path = service.resolve_config_path()
@@ -1474,7 +1548,10 @@ def create_dashboard_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.put("/api/config")
-    async def put_config_api(payload: ConfigUpdateRequest) -> Dict[str, Any]:
+    async def put_config_api(
+        payload: ConfigUpdateRequest, request: Request
+    ) -> Dict[str, Any]:
+        _require_admin(request)
         try:
             if payload.yaml_text is not None:
                 parsed = yaml.safe_load(payload.yaml_text) or {}
@@ -1502,6 +1579,7 @@ def create_dashboard_app(
 
     @console.post("/api/kernel/model/reload")
     async def post_kernel_model_reload(request: Request) -> Dict[str, Any]:
+        _require_admin(request)
         try:
             username = getattr(request.state, "dashboard_user", "")
             return {
@@ -1512,7 +1590,8 @@ def create_dashboard_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.get("/api/config/backups")
-    async def get_config_backups_api() -> Dict[str, Any]:
+    async def get_config_backups_api(request: Request) -> Dict[str, Any]:
+        _require_admin(request)
         try:
             return {"items": service.list_backups()}
         except Exception as exc:  # noqa: BLE001
@@ -1520,8 +1599,9 @@ def create_dashboard_app(
 
     @console.post("/api/config/backups")
     async def post_config_backup_api(
-        payload: ConfigBackupCreateRequest,
+        payload: ConfigBackupCreateRequest, request: Request
     ) -> Dict[str, Any]:
+        _require_admin(request)
         try:
             backup = service.create_backup(reason=payload.reason)
             return {"ok": True, "backup": backup}
@@ -1529,7 +1609,10 @@ def create_dashboard_app(
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.post("/api/config/restore")
-    async def post_config_restore_api(payload: ConfigRestoreRequest) -> Dict[str, Any]:
+    async def post_config_restore_api(
+        payload: ConfigRestoreRequest, request: Request
+    ) -> Dict[str, Any]:
+        _require_admin(request)
         try:
             path = service.restore_backup(payload.backup_name)
             return {"ok": True, "path": str(path)}
@@ -1566,11 +1649,13 @@ def create_dashboard_app(
     async def post_kernel_kill(
         payload: SessionActionRequest, request: Request
     ) -> Dict[str, Any]:
+        username = getattr(request.state, "dashboard_user", "")
+        service._assert_session_access(payload.session_id.strip(), username)
         try:
-            username = getattr(request.state, "dashboard_user", "")
-            service._assert_session_access(payload.session_id.strip(), username)
             await service.kernel_kill(payload.session_id.strip())
             return {"ok": True}
+        except HTTPException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1592,6 +1677,7 @@ def create_dashboard_app(
     async def post_kernel_spawn(
         payload: SessionActionRequest, request: Request
     ) -> Dict[str, Any]:
+        _require_admin(request)
         username = getattr(request.state, "dashboard_user", "")
         service._assert_session_access(payload.session_id.strip(), username)
         try:
@@ -1642,6 +1728,8 @@ def create_dashboard_app(
     ) -> Dict[str, Any]:
         username = getattr(request.state, "dashboard_user", "")
         session_id = (payload.session_id or "").strip() or None
+        if not session_id and username and not service._is_admin(username):
+            session_id = service._web_session_prefix(username)
         service._assert_session_access(session_id, username)
         try:
             return await service.kernel_exec(
@@ -1664,22 +1752,26 @@ def create_dashboard_app(
         if not text:
             raise HTTPException(status_code=400, detail="text is required")
         username = getattr(request.state, "dashboard_user", "")
-        service._assert_session_access(
-            (payload.session_id or "").strip() or None, username
-        )
+        session_id = (payload.session_id or "").strip() or None
+        if not session_id and username and not service._is_admin(username):
+            session_id = service._web_session_prefix(username)
+        service._assert_session_access(session_id, username)
         try:
             return await service.chat(
                 text,
-                session_id=(payload.session_id or "").strip() or None,
+                session_id=session_id,
                 username=username,
             )
+        except HTTPException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     @console.post("/api/permission/resolve")
     async def post_permission_resolve(
-        payload: PermissionResolveRequest,
+        payload: PermissionResolveRequest, request: Request
     ) -> Dict[str, Any]:
+        _require_admin(request)
         pid = (payload.permission_id or "").strip()
         if not pid:
             raise HTTPException(status_code=400, detail="permission_id is required")
@@ -1707,6 +1799,8 @@ def create_dashboard_app(
             raise HTTPException(status_code=400, detail="text is required")
         session_id = (payload.session_id or "").strip() or None
         username = getattr(request.state, "dashboard_user", "")
+        if not session_id and username and not service._is_admin(username):
+            session_id = service._web_session_prefix(username)
         service._assert_session_access(session_id, username)
 
         async def gen() -> AsyncIterator[bytes]:

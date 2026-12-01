@@ -67,6 +67,7 @@ def merged_bash_write_root_paths(
     *,
     app_config: Optional["Config"] = None,
     include_canonical_memory_owner: bool = True,
+    os_user: Optional[str] = None,
 ) -> List[Path]:
     """全局 bash_extra_write_roots + 每用户 ACL + 可选真实 data/memory/{fe}/{uid}，去重后供 BashSecurity/file_tools。"""
     pr = resolve_project_root().resolve()
@@ -92,7 +93,9 @@ def merged_bash_write_root_paths(
         mem = getattr(app_config, "memory", None)
         if mem is not None and getattr(mem, "enabled", True):
             try:
-                mp = resolve_memory_owner_paths(mem, user_id, config=app_config, source=source)
+                mp = resolve_memory_owner_paths(
+                    mem, user_id, config=app_config, source=source, os_user=os_user
+                )
                 mem_paths.append(Path(mp["chat_history_db_path"]).parent.resolve())
             except Exception:
                 pass

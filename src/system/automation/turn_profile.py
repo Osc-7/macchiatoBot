@@ -71,6 +71,10 @@ def build_thread_core_profile(
             _, is_admin = principal_bash_identity(auth_store, auth.owner_ref, owners)
     if is_admin:
         profile.bash_workspace_admin = True
+    # 仅管理员 Principal（非群 Space、非普通成员）允许挂载/切换宿主机远程 worker，避免跨租户劫持笔记本
+    profile.allow_workspace_switch = bool(
+        is_admin and auth.owner_ref == auth.principal_id
+    )
 
     reviewer, bypass = _thread_runtime_prefs(thread_store, thread_id)
     if reviewer:

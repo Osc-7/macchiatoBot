@@ -446,7 +446,9 @@ async def test_ipc_client_expire_session_calls_gateway_evict(tmp_path: Path):
         expired = await client.expire_session("cli:work", reason="manual_new")
 
         assert expired is True
-        scheduler.core_pool.evict.assert_awaited_once_with("cli:work")
+        scheduler.core_pool.evict.assert_awaited_once_with(
+            "cli:work", release_remote=True
+        )
     finally:
         await client.close()
         await server.stop()

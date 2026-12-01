@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
 import os
+import threading
 from collections import defaultdict, deque
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -32,6 +34,9 @@ _STREAM_RECOVERY_MAXLEN = 100
 # 测试可 monkeypatch 为更短间隔；<=0 关闭 keepalive。
 _STREAM_KEEPALIVE_INTERVAL_SECONDS = 15.0
 logger = logging.getLogger(__name__)
+_IPC_PEER_UID: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "ipc_peer_uid", default=None
+)
 
 
 _IPC_ERROR_HINTS: dict[str, str] = {
@@ -149,6 +154,12 @@ class AutomationIPCServer:
         self._stream_recoveries_by_client: Dict[str, deque[Dict[str, Any]]] = (
             defaultdict(lambda: deque(maxlen=_STREAM_RECOVERY_MAXLEN))
         )
+        self._auth_store: Any = None
+        self._agent_endpoint: Any = None
+        self._channel_sessions: Dict[str, Any] = {}
+        self._auth_contexts: Dict[str, Any] = {}
+        self._thread_stores: Dict[str, Any] = {}
+        self._thread_stores_lock = threading.Lock()
 
     @property
     def socket_path(self) -> str:
@@ -180,6 +191,25 @@ class AutomationIPCServer:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        coord = getattr(self, "_thread_coordinator", None)
+        if coord is not None:
+            from system.automation.thread_session import clear_thread_runtime
+
+            clear_thread_runtime(coordinator=coord)
+            self._thread_coordinator = None
+        with self._thread_stores_lock:
+            for store in list(self._thread_stores.values()):
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            self._thread_stores.clear()
+        if getattr(self, "_auth_store", None) is not None:
+            try:
+                self._auth_store.close()
+            except Exception:
+                pass
+            self._auth_store = None
         path = Path(self._socket_path)
         if path.exists():
             path.unlink()
@@ -213,6 +243,7 @@ class AutomationIPCServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        peer_token = _IPC_PEER_UID.set(self._peer_uid(writer))
         try:
             while True:
                 try:
@@ -245,6 +276,7 @@ class AutomationIPCServer:
                 )
                 await writer.drain()
         finally:
+            _IPC_PEER_UID.reset(peer_token)
             try:
                 writer.close()
                 await writer.wait_closed()
@@ -257,7 +289,7 @@ class AutomationIPCServer:
         params: Dict[str, Any],
         writer: asyncio.StreamWriter,
     ) -> None:
-        client_id = str(params.get("client_id") or "default")
+        client_id = self._client_key(str(params.get("client_id") or "default"))
         if client_id not in self._client_active_session:
             self._client_active_session[client_id] = f"{self._source}:{self._owner_id}"
         active_session = self._client_active_session[client_id]
@@ -369,13 +401,63 @@ class AutomationIPCServer:
             meta_dict["_ipc_permission_session_id"] = active_session
             meta_dict["_ipc_workspace_notice_forward"] = _forward_workspace_notice
 
-            result = await self._gateway.inject_message(
-                InjectMessageCommand(
-                    session_id=active_session,
-                    input=AgentRunInput(text=text, metadata=meta_dict),
-                ),
-                hooks=hooks,
-            )
+            # 默认优先走 Thread 入口；仅显式 thread_endpoint=false 时使用旧 session 路径。
+            use_thread_endpoint = bool(params.get("thread_endpoint", True))
+            if use_thread_endpoint:
+                from system.automation.auth.models import AuthRequired
+                from system.automation.endpoint import AgentRequest
+
+                auth = self._auth_contexts.get(client_id)
+                if auth is not None:
+                    runtime_metadata = {
+                        key: meta_dict.pop(key)
+                        for key in list(meta_dict)
+                        if key.startswith("_ipc_")
+                    }
+                    runtime_metadata["_endpoint_hooks"] = hooks
+                    handle = await self._endpoint().handle_input(
+                        auth,
+                        AgentRequest(
+                            text=text,
+                            thread_id=params.get("thread_id"),
+                            content_refs=(
+                                list(meta_dict.get("content_refs") or [])
+                                if isinstance(meta_dict.get("content_refs"), list)
+                                else []
+                            ),
+                            metadata=meta_dict,
+                            runtime_metadata=runtime_metadata,
+                        ),
+                    )
+                    active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
+                    result = AgentRunResult(
+                        output_text=handle.output_text,
+                        metadata={
+                            "thread_id": handle.thread_id,
+                            "head_seq": handle.head_seq,
+                        },
+                    )
+                elif params.get("thread_endpoint"):
+                    # 显式要求 thread endpoint 时，保持未登录报错语义。
+                    raise AuthRequired("未登录")
+                else:
+                    self._require_session_access(client_id, active_session)
+                    result = await self._gateway.inject_message(
+                        InjectMessageCommand(
+                            session_id=active_session,
+                            input=AgentRunInput(text=text, metadata=meta_dict),
+                        ),
+                        hooks=hooks,
+                    )
+            else:
+                self._require_session_access(client_id, active_session)
+                result = await self._gateway.inject_message(
+                    InjectMessageCommand(
+                        session_id=active_session,
+                        input=AgentRunInput(text=text, metadata=meta_dict),
+                    ),
+                    hooks=hooks,
+                )
             if stream_closed:
                 recovery_sent = True
                 self._buffer_stream_recovery(
@@ -503,11 +585,13 @@ class AutomationIPCServer:
     def _serialize_run_result_for_push(
         self, request_id: str, session_id: str, result: AgentRunResult
     ) -> Dict[str, Any]:
+        from system.automation.core_gateway import sanitize_push_metadata
+
         return {
             "request_id": request_id,
             "session_id": session_id,
             "output_text": result.output_text,
-            "metadata": result.metadata if isinstance(result.metadata, dict) else {},
+            "metadata": sanitize_push_metadata(getattr(result, "metadata", None)),
             "attachments": (
                 getattr(result, "attachments", [])
                 if isinstance(getattr(result, "attachments", []), list)
@@ -515,14 +599,597 @@ class AutomationIPCServer:
             ),
         }
 
+    def _peer_uid(self, writer: asyncio.StreamWriter) -> Optional[int]:
+        from system.automation.auth.peercred import read_peer_uid
+
+        return read_peer_uid(writer.get_extra_info("socket"))
+
+    def _client_key(self, client_id: str) -> str:
+        """登录状态按连接的 uid 隔开，避免别的本地用户复用 client_id。"""
+        uid = _IPC_PEER_UID.get()
+        raw = (client_id or "").strip() or "default"
+        if uid is None:
+            return raw
+        return f"uid:{int(uid)}:{raw}"
+
+    def _require_session_access(
+        self,
+        client_id: str,
+        session_id: str,
+        *,
+        allow_channel_push: bool = False,
+    ) -> None:
+        sid = (session_id or "").strip()
+        if not sid.startswith("thread:"):
+            return
+        from system.automation.auth.models import AuthRequired
+
+        auth = self._auth_contexts.get(client_id)
+        parts = sid.split(":", 2)
+        owner = parts[1] if len(parts) >= 3 else ""
+        if auth is not None and str(getattr(auth, "owner_ref", "") or "") == owner:
+            return
+        if allow_channel_push:
+            channel_session = self._channel_sessions.get(client_id)
+            if channel_session is not None and channel_session.channel_id in {
+                "feishu",
+                "dsh",
+            }:
+                if self._gateway.frontend_of_session(sid) == channel_session.channel_id:
+                    return
+        raise AuthRequired("未登录")
+
+    def init_thread_runtime(self):
+        """Eagerly initialize AuthStore, ThreadCoordinator, wake runner and pending replay."""
+        return self._endpoint()
+
+    def _endpoint(self):
+        if self._agent_endpoint is not None:
+            return self._agent_endpoint
+        from pathlib import Path
+
+        from agent_core.config import get_config
+        from agent_core.thread.store import ThreadStore
+        from system.automation.auth.models import AuthContext
+        from system.automation.auth.store import AuthStore, default_auth_db_path
+        from system.automation.endpoint import AgentEndpoint, AgentRequest
+        from system.automation.thread_coordinator import CommitPayload, ThreadCoordinator
+        from system.automation.turn_profile import (
+            build_thread_core_profile,
+            build_turn_profile,
+        )
+
+        self._auth_store = AuthStore(default_auth_db_path())
+        try:
+            verification_token = str(
+                getattr(get_config().feishu, "verification_token", None) or ""
+            ).strip()
+            if verification_token:
+                self._auth_store.set_channel_token("feishu", verification_token)
+            else:
+                # 配置里没有 token 时清掉历史哈希，避免空 token 被旧凭证拒绝。
+                self._auth_store.clear_channel_token("feishu")
+        except Exception:
+            logger.debug("failed to initialize feishu channel token", exc_info=True)
+
+        def store_for(owner_ref: str) -> ThreadStore:
+            ref = (owner_ref or "").strip()
+            if (
+                not ref
+                or ref in {".", ".."}
+                or "/" in ref
+                or "\\" in ref
+                or ".." in ref
+            ):
+                raise ValueError("非法 owner_ref")
+            with self._thread_stores_lock:
+                cached = self._thread_stores.get(ref)
+                if cached is not None:
+                    return cached
+                principal = self._auth_store.get_principal(ref)
+                space = (
+                    None
+                    if principal is not None
+                    else self._auth_store.get_space(ref)
+                )
+                if principal is None and space is None:
+                    raise ValueError("未知 owner_ref")
+                memory_dir = (
+                    principal.memory_dir
+                    if principal is not None
+                    else space.memory_dir
+                )
+                Path(memory_dir).mkdir(parents=True, exist_ok=True)
+                store = ThreadStore(str(Path(memory_dir) / "threads.db"), ref)
+                self._thread_stores[ref] = store
+                return store
+
+        async def runner(auth, thread_id, request, _record, _base_seq, _profile):
+            metadata = dict(request.metadata)
+            metadata["source"] = auth.channel_id
+            metadata["user_id"] = auth.owner_ref
+            metadata["memory_owner"] = auth.owner_ref
+            metadata["content_refs"] = list(request.content_refs)
+            owner_memory_dir = str(auth.memory_dir or "").strip()
+            if not owner_memory_dir:
+                principal = self._auth_store.get_principal(auth.owner_ref)
+                space = (
+                    None
+                    if principal is not None
+                    else self._auth_store.get_space(auth.owner_ref)
+                )
+                owner_memory_dir = (
+                    principal.memory_dir
+                    if principal is not None
+                    else space.memory_dir
+                    if space is not None
+                    else ""
+                )
+            if owner_memory_dir:
+                metadata["_memory_owner_dir"] = owner_memory_dir
+            owner_os_user = str(auth.os_user or "").strip()
+            if not owner_os_user:
+                principal = self._auth_store.get_principal(auth.owner_ref)
+                if principal is not None:
+                    owner_os_user = self._auth_store.resolve_principal_os_user(principal)
+                else:
+                    space = self._auth_store.get_space(auth.owner_ref)
+                    if space is not None:
+                        owner_os_user = space.os_user
+            if owner_os_user:
+                metadata["_principal_os_user"] = owner_os_user
+            legacy_key = None
+            principal_for_profile = self._auth_store.get_principal(auth.owner_ref)
+            if principal_for_profile is not None:
+                legacy_key = principal_for_profile.legacy_key
+            metadata["_core_profile"] = build_thread_core_profile(
+                auth,
+                legacy_key=legacy_key,
+                thread_id=thread_id,
+                thread_store=store_for(auth.owner_ref),
+                auth_store=self._auth_store,
+            )
+            hooks = metadata.pop("_endpoint_hooks", None)
+            commit_sink: list[CommitPayload] = []
+            metadata["_thread_commit_sink"] = commit_sink
+            session_id = f"thread:{auth.owner_ref}:{thread_id}"
+            from system.automation.thread_session import register_thread_session_channel
+
+            register_thread_session_channel(session_id, auth.channel_id)
+            result = await self._gateway.inject_message(
+                InjectMessageCommand(
+                    session_id=session_id,
+                    input=AgentRunInput(text=request.text, metadata=metadata),
+                ),
+                hooks=hooks if isinstance(hooks, AgentHooks) else None,
+            )
+            payload = commit_sink[-1] if commit_sink else None
+            if not isinstance(payload, CommitPayload):
+                raise RuntimeError("AgentCore 未返回 Thread 提交载荷")
+            payload.output_text = result.output_text
+            return payload
+
+        def _build_system_auth(owner_ref: str, channel_id: str, endpoint_id: str) -> AuthContext:
+            principal = self._auth_store.get_principal(owner_ref)
+            if principal is not None:
+                return AuthContext(
+                    principal_id=principal.principal_id,
+                    owner_ref=principal.principal_id,
+                    channel_id=channel_id or "cli",
+                    endpoint_id=endpoint_id or "system",
+                    binding_id="",
+                    role=principal.role,
+                    author_ref=principal.principal_id,
+                    os_user=self._auth_store.resolve_principal_os_user(principal),
+                    memory_dir=principal.memory_dir,
+                    thread_scope_id=endpoint_id or "system",
+                )
+            space = self._auth_store.get_space(owner_ref)
+            if space is not None:
+                return AuthContext(
+                    principal_id=space.space_id,
+                    owner_ref=space.space_id,
+                    channel_id=channel_id or space.channel_id or "feishu",
+                    endpoint_id=endpoint_id or space.external_id,
+                    binding_id="",
+                    role="user",
+                    author_ref=space.space_id,
+                    os_user=space.os_user,
+                    memory_dir=space.memory_dir,
+                    thread_scope_id=space.external_id,
+                )
+            raise ValueError(f"未知 owner_ref: {owner_ref}")
+
+        def wake_runner_factory(store: ThreadStore, thread_id: str):
+            owner_ref = store.owner_ref
+            session_id = f"thread:{owner_ref}:{thread_id}"
+
+            async def _wake_runner(record: Any, base_seq: int) -> CommitPayload:
+                from agent_core.tools.bash_job_notify import (
+                    build_feishu_inject_metadata,
+                )
+                from system.automation.thread_session import (
+                    INBOX_WAKE_CUE,
+                    channel_of_thread_session,
+                    feishu_chat_hint_for_thread_session,
+                )
+
+                channel = channel_of_thread_session(session_id) or "cli"
+                auth = _build_system_auth(owner_ref, channel, "thread_inbox")
+                profile = build_turn_profile(auth)
+                wake_text = str(
+                    getattr(getattr(record, "input", None), "text", None)
+                    or INBOX_WAKE_CUE
+                )
+                metadata: Dict[str, Any] = {
+                    "source": auth.channel_id,
+                    "user_id": auth.owner_ref,
+                    "memory_owner": auth.owner_ref,
+                    "inbox_wake": True,
+                    "_thread_store": store,
+                    "_thread_id": thread_id,
+                    "_thread_owner_ref": auth.owner_ref,
+                    "_thread_turn_id": record.turn_id,
+                    "_thread_base_seq": base_seq,
+                    "_thread_profile": profile,
+                    "_thread_author_ref": auth.author_ref,
+                    "_thread_channel_id": auth.channel_id,
+                    "_thread_endpoint_id": auth.endpoint_id,
+                }
+                if auth.memory_dir:
+                    metadata["_memory_owner_dir"] = auth.memory_dir
+                if auth.os_user:
+                    metadata["_principal_os_user"] = auth.os_user
+                legacy_key = None
+                p_obj = self._auth_store.get_principal(auth.owner_ref)
+                if p_obj is not None:
+                    legacy_key = p_obj.legacy_key
+                metadata["_core_profile"] = build_thread_core_profile(
+                    auth,
+                    legacy_key=legacy_key,
+                    thread_id=thread_id,
+                    thread_store=store,
+                    auth_store=self._auth_store,
+                )
+                hooks = None
+                core_pool = getattr(
+                    getattr(self._gateway, "_kernel_scheduler", None),
+                    "core_pool",
+                    None,
+                )
+                feishu_md = build_feishu_inject_metadata(
+                    session_id,
+                    core_pool,
+                    chat_id_hint=feishu_chat_hint_for_thread_session(session_id),
+                    markdown_header_title="后台事件",
+                )
+                if feishu_md:
+                    raw_hooks = feishu_md.pop("_hooks", None)
+                    if isinstance(raw_hooks, AgentHooks):
+                        hooks = raw_hooks
+                    metadata.update(feishu_md)
+                commit_sink: list[CommitPayload] = []
+                metadata["_thread_commit_sink"] = commit_sink
+                result = await self._gateway.inject_message(
+                    InjectMessageCommand(
+                        session_id=session_id,
+                        input=AgentRunInput(text=wake_text, metadata=metadata),
+                    ),
+                    hooks=hooks,
+                )
+                payload = commit_sink[-1] if commit_sink else None
+                if not isinstance(payload, CommitPayload):
+                    raise RuntimeError("AgentCore 未返回 Thread 唤醒提交载荷")
+                payload.output_text = result.output_text
+                # 推送唤醒回复到前端（已清理内部 metadata，绝不污染 JSON 队列）。
+                if hasattr(self._gateway, "enqueue_push_result"):
+                    self._gateway.enqueue_push_result(
+                        session_id,
+                        f"wake-{thread_id}-{record.turn_id}",
+                        result,
+                    )
+                # 若这是 cron 子线程的后台任务唤醒，唤醒轮完成后再尝试延迟归档。
+                try:
+                    from system.automation.cron_thread_notify import (
+                        flush_deferred_cron_archive,
+                    )
+
+                    flush_deferred_cron_archive(
+                        session_id, ignore_pending_wake=True
+                    )
+                except Exception:
+                    logger.debug(
+                        "wake_runner: deferred cron archive skipped", exc_info=True
+                    )
+                return payload
+
+            return _wake_runner
+
+        def _make_pending_runner(owner_ref: str, store: ThreadStore):
+            async def _pending_runner(record: Any, base_seq: int) -> CommitPayload:
+                channel = str(getattr(record, "channel_id", "") or "cli")
+                endpoint_id = str(getattr(record, "endpoint_id", "") or "recovery")
+                auth = _build_system_auth(owner_ref, channel, endpoint_id)
+                profile = build_turn_profile(auth)
+                raw_input = getattr(record, "input", None)
+                text = str(getattr(raw_input, "text", "") or "")
+                content_refs = list(getattr(raw_input, "content_refs", None) or [])
+                base_meta = dict(getattr(raw_input, "metadata", None) or {})
+                req = AgentRequest(
+                    text=text,
+                    thread_id=record.thread_id,
+                    content_refs=content_refs,
+                    metadata={
+                        **base_meta,
+                        "_thread_store": store,
+                        "_thread_id": record.thread_id,
+                        "_thread_owner_ref": auth.owner_ref,
+                        "_thread_turn_id": record.turn_id,
+                        "_thread_base_seq": base_seq,
+                        "_thread_profile": profile,
+                        "_thread_author_ref": auth.author_ref,
+                        "_thread_channel_id": auth.channel_id,
+                        "_thread_endpoint_id": auth.endpoint_id,
+                    },
+                )
+                return await runner(
+                    auth, record.thread_id, req, record, base_seq, profile
+                )
+
+            return _pending_runner
+
+        # 交互回合超时与 subagent_max_seconds 解耦，避免正常长对话在 600s 被误杀。
+        submit_timeout: float | None = 3600.0
+        try:
+            raw_to = getattr(get_config().agent, "turn_timeout_seconds", None)
+            if raw_to is not None:
+                val = float(raw_to)
+                submit_timeout = None if val <= 0 else val
+        except Exception:
+            submit_timeout = 3600.0
+        coordinator = ThreadCoordinator(
+            submit_timeout_seconds=submit_timeout,
+            wake_runner_factory=wake_runner_factory,
+        )
+        coordinator.set_wake_runner_factory(wake_runner_factory)
+        self._thread_coordinator = coordinator
+        from system.automation.thread_session import set_thread_runtime
+
+        set_thread_runtime(coordinator=coordinator, store_for=store_for)
+        self._schedule_pending_replay(coordinator, _make_pending_runner, store_for)
+        self._agent_endpoint = AgentEndpoint(
+            self._auth_store, coordinator, store_for, runner
+        )
+        return self._agent_endpoint
+
+    def _schedule_pending_replay(
+        self, coordinator: Any, pending_runner_factory: Any, store_for: Any
+    ) -> None:
+        if getattr(self, "_pending_replay_started", False):
+            return
+        self._pending_replay_started = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _replay() -> None:
+            from system.automation.thread_recovery import pending_thread_turns
+
+            for owner, _db_path, turn in pending_thread_turns():
+                try:
+                    store = store_for(owner)
+                    turn_runner = pending_runner_factory(owner, store)
+                    await coordinator.resume_pending(store, turn, turn_runner)
+                except Exception:
+                    logger.exception(
+                        "replay pending turn failed owner=%s thread=%s turn=%s",
+                        owner,
+                        getattr(turn, "thread_id", ""),
+                        getattr(turn, "turn_id", ""),
+                    )
+
+        loop.create_task(_replay(), name="thread-pending-replay")
+
+    async def _dispatch_thread(
+        self, method: str, client_id: str, params: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from system.automation.auth.models import (
+            AuthError,
+            AuthRequired,
+            ChannelHello,
+            ExternalIdentity,
+        )
+        from system.automation.endpoint import AgentRequest
+
+        endpoint = self._endpoint()
+        if method == "hello":
+            session = endpoint.hello(
+                ChannelHello(
+                    channel_id=str(params.get("channel_id") or "cli"),
+                    channel_token=params.get("channel_token"),
+                    peer_uid=_IPC_PEER_UID.get(),
+                    host_id=str(params.get("host_id") or "local"),
+                    endpoint_id=str(params.get("endpoint_id") or client_id),
+                )
+            )
+            self._channel_sessions[client_id] = session
+            return {"channel_id": session.channel_id, "peer_uid": session.peer_uid}
+
+        session = self._channel_sessions.get(client_id)
+        if session is None:
+            raise AuthRequired("未登录")
+        if method == "thread_bind_redeem":
+            if session.channel_id != "feishu":
+                raise AuthError("绑定码只适用于飞书")
+            external_id = str(params.get("external_id") or "").strip()
+            if not external_id:
+                raise AuthRequired("缺少飞书 open_id")
+            binding = self._auth_store.redeem_binding_code(
+                str(params.get("code") or ""),
+                channel_id="feishu",
+                external_id=external_id,
+            )
+            return {
+                "binding_id": binding.binding_id,
+                "principal_id": binding.principal_id,
+                "external_id": binding.external_id,
+            }
+        if method == "thread_login":
+            identity = None
+            if session.channel_id != "cli":
+                identity = ExternalIdentity(
+                    channel_id=session.channel_id,
+                    external_id=str(params.get("external_id") or ""),
+                    chat_id=params.get("chat_id"),
+                    chat_type=str(params.get("chat_type") or "p2p"),
+                )
+            auth = endpoint.authenticate(session, identity)
+            self._auth_contexts[client_id] = auth
+            endpoint.note_online(auth)
+            return auth.as_dict()
+
+        auth = self._auth_contexts.get(client_id)
+        if auth is None:
+            raise AuthRequired("未登录")
+        if method == "thread_list":
+            return {"threads": endpoint.list_threads(auth)}
+        if method == "thread_switch":
+            thread_id = endpoint.switch_thread(auth, str(params.get("thread_id") or ""))
+            return {"thread_id": thread_id}
+        if method == "thread_new":
+            title = params.get("title")
+            return {"thread_id": endpoint.new_thread(auth, None if title is None else str(title))}
+        if method == "thread_follow":
+            return {"thread_id": endpoint.follow_default(auth)}
+        if method == "thread_delete":
+            thread_id = str(params.get("thread_id") or "").strip()
+            if not thread_id:
+                raise ValueError("thread_id 不能为空")
+            return {"deleted": endpoint.delete_thread(auth, thread_id)}
+        if method == "thread_bind_feishu":
+            code = self._auth_store.issue_binding_code(auth.principal_id, "feishu")
+            return {"code": code}
+        if method == "thread_input":
+            handle = await endpoint.handle_input(
+                auth, AgentRequest(text=str(params.get("text") or ""), thread_id=params.get("thread_id"))
+            )
+            return {
+                "thread_id": handle.thread_id,
+                "head_seq": handle.head_seq,
+                "output_text": handle.output_text,
+            }
+        raise ValueError(f"未知 thread 方法: {method}")
+
+    def _kernel_session_id(self, client_id: str, session_id: str) -> str:
+        """把登录后的裸 thread id 补成内核 inflight 使用的 thread:{owner}:{id}。"""
+        sid = (session_id or "").strip()
+        if not sid or ":" in sid:
+            return sid
+        auth = self._auth_contexts.get(client_id)
+        owner = str(getattr(auth, "owner_ref", "") or "").strip()
+        if owner:
+            return f"thread:{owner}:{sid}"
+        active = str(self._client_active_session.get(client_id) or "")
+        if active.startswith("thread:") and active.rsplit(":", 1)[-1] == sid:
+            return active
+        return sid
+
+    def _chat_kernel_session(self, client_id: str, active_session: str) -> str:
+        """审批开关落在这个登录身份正在聊的 Thread 上。
+
+        ``active_thread`` 只看本连接的 override。斜杠命令每次新建连接，
+        override 是空的，于是 ``/auto`` 会改到连接默认的旧 ``feishu:user:`` 会话，
+        正在进行的 Thread 仍在等人工批准。
+        """
+        auth = self._auth_contexts.get(client_id)
+        if auth is None:
+            return active_session
+        return self._endpoint().kernel_session_for_chat(auth)
+
     async def _dispatch(self, method: str, params: Dict[str, Any]) -> Dict[str, Any]:
-        client_id = str(params.get("client_id") or "default")
+        client_id = self._client_key(str(params.get("client_id") or "default"))
         if client_id not in self._client_active_session:
             self._client_active_session[client_id] = f"{self._source}:{self._owner_id}"
         active_session = self._client_active_session[client_id]
 
         if method == "ping":
             return {"status": "ok"}
+
+        if method in {
+            "hello",
+            "thread_login",
+            "thread_list",
+            "thread_switch",
+            "thread_new",
+            "thread_follow",
+            "thread_delete",
+            "thread_bind_feishu",
+            "thread_bind_redeem",
+            "thread_input",
+        }:
+            return await self._dispatch_thread(method, client_id, params)
+
+        auth = self._auth_contexts.get(client_id)
+        if auth is not None:
+            endpoint = self._endpoint()
+            active_tid = endpoint.active_thread(auth)
+            if active_tid:
+                active_session = f"thread:{auth.owner_ref}:{active_tid}"
+                self._client_active_session[client_id] = active_session
+        if auth is not None and method.startswith("session_"):
+            endpoint = self._endpoint()
+            if method == "session_get":
+                active_tid = endpoint.active_thread(auth)
+                return {
+                    "owner_id": auth.owner_ref,
+                    "source": auth.channel_id,
+                    "active_session_id": active_tid or "",
+                }
+            if method == "session_list":
+                threads = endpoint.list_threads(auth, limit=200)
+                return {
+                    "sessions": [str(item.get("thread_id")) for item in threads],
+                    "active_session_id": endpoint.active_thread(auth),
+                }
+            if method == "session_switch":
+                thread_id = str(params.get("session_id") or "").strip()
+                if not thread_id:
+                    raise ValueError("session_id 不能为空")
+                endpoint.switch_thread(auth, thread_id)
+                return {"created": False, "active_session_id": thread_id}
+            if method == "session_delete":
+                thread_id = str(params.get("session_id") or "").strip()
+                if not thread_id:
+                    raise ValueError("session_id 不能为空")
+                return {
+                    "deleted": endpoint.delete_thread(auth, thread_id),
+                    "active_session_id": endpoint.active_thread(auth),
+                }
+            if method == "session_expire":
+                # Thread 模式：支持归档当前活跃或指定 Thread，并驱逐 CorePool 内存态。
+                thread_id = str(params.get("session_id") or "").strip()
+                current_active = endpoint.active_thread(auth) or ""
+                if not thread_id:
+                    thread_id = current_active
+                if not thread_id:
+                    return {"expired": False, "active_session_id": ""}
+                if thread_id == current_active:
+                    # 先切出新对话或清除 override，再归档原 Thread。
+                    endpoint._clear_override(auth)
+                deleted = endpoint.delete_thread(auth, thread_id)
+                if deleted:
+                    try:
+                        await self._gateway.expire_session(
+                            reason=str(params.get("reason") or "manual"),
+                            session_id=f"thread:{auth.owner_ref}:{thread_id}",
+                        )
+                    except Exception:
+                        logger.debug("thread session_expire core evict skipped", exc_info=True)
+                return {
+                    "expired": bool(deleted),
+                    "active_session_id": endpoint.active_thread(auth),
+                }
 
         if method == "session_get":
             return {
@@ -541,6 +1208,7 @@ class AutomationIPCServer:
             session_id = str(params.get("session_id") or "").strip()
             if not session_id:
                 raise ValueError("session_id 不能为空")
+            self._require_session_access(client_id, session_id)
             create_if_missing = bool(params.get("create_if_missing", True))
             created = await self._gateway.ensure_session(
                 session_id, create_if_missing=create_if_missing
@@ -553,6 +1221,7 @@ class AutomationIPCServer:
             session_id = str(params.get("session_id") or active_session).strip()
             if not session_id:
                 raise ValueError("session_id 不能为空")
+            self._require_session_access(client_id, session_id)
             reason = str(params.get("reason") or "manual").strip() or "manual"
             await self._gateway.expire_session(reason=reason, session_id=session_id)
             return {
@@ -566,6 +1235,7 @@ class AutomationIPCServer:
             session_id = str(params.get("session_id") or "").strip()
             if not session_id:
                 raise ValueError("session_id 不能为空")
+            self._require_session_access(client_id, session_id)
             # 任一客户端仍将此会话作为 active 时，不允许删除，避免并发使用中的状态错乱。
             if session_id in set(self._client_active_session.values()):
                 return {
@@ -775,21 +1445,25 @@ class AutomationIPCServer:
             enabled = bool(params.get("enabled", False))
             return await self._gateway.set_dangerous_mode(
                 enabled=enabled,
-                session_id=active_session,
+                session_id=self._chat_kernel_session(client_id, active_session),
             )
 
         if method == "session_get_dangerous_mode":
-            return self._gateway.get_dangerous_mode_status(session_id=active_session)
+            return self._gateway.get_dangerous_mode_status(
+                session_id=self._chat_kernel_session(client_id, active_session)
+            )
 
         if method == "session_set_review_mode":
             mode = str(params.get("mode") or "").strip()
             return await self._gateway.set_review_mode(
                 mode=mode,
-                session_id=active_session,
+                session_id=self._chat_kernel_session(client_id, active_session),
             )
 
         if method == "session_get_review_mode":
-            return self._gateway.get_review_mode_status(session_id=active_session)
+            return self._gateway.get_review_mode_status(
+                session_id=self._chat_kernel_session(client_id, active_session)
+            )
 
         if method == "get_turn_count":
             turn_count = self._gateway.get_turn_count(session_id=active_session)
@@ -928,6 +1602,9 @@ class AutomationIPCServer:
 
         if method == "ack_push":
             session_id = str(params.get("session_id") or "").strip()
+            self._require_session_access(
+                client_id, session_id, allow_channel_push=True
+            )
             request_ids = params.get("request_ids")
             removed = 0
             if (
@@ -940,6 +1617,9 @@ class AutomationIPCServer:
 
         if method == "release_push":
             session_id = str(params.get("session_id") or "").strip()
+            self._require_session_access(
+                client_id, session_id, allow_channel_push=True
+            )
             request_ids = params.get("request_ids")
             count_attempt = params.get("count_attempt", True)
             kept = 0
@@ -959,6 +1639,9 @@ class AutomationIPCServer:
             # 非阻塞轮询：批量取出该 session 所有 [out] 队列结果（统一出口）
             # 显式 session_id 时不依赖当前客户端切到的会话。
             session_id = str(params.get("session_id") or "").strip() or active_session
+            self._require_session_access(
+                client_id, session_id, allow_channel_push=True
+            )
             results = []
             if hasattr(self._gateway, "poll_push_result"):
                 while True:
@@ -983,13 +1666,41 @@ class AutomationIPCServer:
 
             hooks = AgentHooks(on_trace_event=_on_trace_event)
             meta_dict: Dict[str, Any] = metadata if isinstance(metadata, dict) else {}
-            result = await self._gateway.inject_message(
-                InjectMessageCommand(
-                    session_id=active_session,
-                    input=AgentRunInput(text=text, metadata=meta_dict),
-                ),
-                hooks=hooks,
-            )
+            auth = self._auth_contexts.get(client_id)
+            if auth is not None:
+                from system.automation.endpoint import AgentRequest
+
+                handle = await self._endpoint().handle_input(
+                    auth,
+                    AgentRequest(
+                        text=text,
+                        thread_id=meta_dict.get("thread_id"),
+                        content_refs=(
+                            list(meta_dict.get("content_refs") or [])
+                            if isinstance(meta_dict.get("content_refs"), list)
+                            else []
+                        ),
+                        metadata=meta_dict,
+                        runtime_metadata={"_endpoint_hooks": hooks},
+                    ),
+                )
+                active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
+                result = AgentRunResult(
+                    output_text=handle.output_text,
+                    metadata={
+                        "thread_id": handle.thread_id,
+                        "head_seq": handle.head_seq,
+                    },
+                )
+            else:
+                self._require_session_access(client_id, active_session)
+                result = await self._gateway.inject_message(
+                    InjectMessageCommand(
+                        session_id=active_session,
+                        input=AgentRunInput(text=text, metadata=meta_dict),
+                    ),
+                    hooks=hooks,
+                )
             usage = self._gateway.get_token_usage(session_id=active_session)
             turn_count = self._gateway.get_turn_count(session_id=active_session)
             return {
@@ -1047,22 +1758,31 @@ class AutomationIPCServer:
                 )
 
             if method == "terminal_inspect":
-                session_id = str(params.get("session_id") or "").strip()
+                session_id = self._kernel_session_id(
+                    client_id, str(params.get("session_id") or "")
+                )
                 if not session_id:
                     raise ValueError("session_id 不能为空")
+                self._require_session_access(client_id, session_id)
                 return asdict(t.inspect(session_id))
 
             if method == "terminal_kill":
-                session_id = str(params.get("session_id") or "").strip()
+                session_id = self._kernel_session_id(
+                    client_id, str(params.get("session_id") or "")
+                )
                 if not session_id:
                     raise ValueError("session_id 不能为空")
+                self._require_session_access(client_id, session_id)
                 await t.kill(session_id)
                 return {"ok": True}
 
             if method == "terminal_cancel":
-                session_id = str(params.get("session_id") or "").strip()
+                session_id = self._kernel_session_id(
+                    client_id, str(params.get("session_id") or "")
+                )
                 if not session_id:
                     raise ValueError("session_id 不能为空")
+                self._require_session_access(client_id, session_id)
                 cancelled = await t.cancel(session_id)
                 return {"cancelled": cancelled}
 
@@ -1070,16 +1790,20 @@ class AutomationIPCServer:
                 session_id = str(params.get("session_id") or "").strip()
                 if not session_id:
                     raise ValueError("session_id 不能为空")
+                self._require_session_access(client_id, session_id)
                 source = str(params.get("source") or "system").strip() or "system"
                 user_id = str(params.get("user_id") or "root").strip() or "root"
                 core_info = await t.spawn(session_id, source=source, user_id=user_id)
                 return asdict(core_info)
 
             if method == "terminal_attach":
-                session_id = str(params.get("session_id") or "").strip()
+                session_id = self._kernel_session_id(
+                    client_id, str(params.get("session_id") or "")
+                )
                 text = str(params.get("text") or "")
                 if not session_id:
                     raise ValueError("session_id 不能为空")
+                self._require_session_access(client_id, session_id)
                 result = await t.attach(session_id, text)
                 return {
                     "output_text": result.output_text,
@@ -1136,6 +1860,7 @@ class AutomationIPCClient:
         }
         self._turn_count_cache = 0
         self._client_id = client_id or f"{os.getpid()}-{id(self)}"
+        self._thread_endpoint_ready = False
 
     @property
     def config(self) -> Any:
@@ -1148,9 +1873,175 @@ class AutomationIPCClient:
         self.active_session_id = str(
             data.get("active_session_id") or self.active_session_id
         )
+        # Binding lives in AuthStore; hydrate the in-memory Endpoint session now so
+        # /thread list 等命令不必先手敲 /login。
+        if self.source == "cli":
+            await self._ensure_thread_endpoint({})
 
     async def close(self) -> None:
         return
+
+    async def thread_login(self) -> Dict[str, Any]:
+        if not self._thread_endpoint_ready and self.source == "cli":
+            await self._request(
+                "hello",
+                {
+                    "channel_id": "cli",
+                    "host_id": os.environ.get("MACCHIATO_HOST_ID", "local"),
+                    "endpoint_id": self._client_id,
+                },
+            )
+        result = await self._request("thread_login", {})
+        self._thread_endpoint_ready = True
+        return result
+
+    async def thread_list(self) -> Dict[str, Any]:
+        await self._require_thread_endpoint()
+        return await self._thread_request("thread_list", {})
+
+    async def thread_switch(self, thread_id: str) -> Dict[str, Any]:
+        await self._require_thread_endpoint()
+        return await self._thread_request(
+            "thread_switch", {"thread_id": thread_id}
+        )
+
+    async def thread_new(self, title: Optional[str] = None) -> Dict[str, Any]:
+        await self._require_thread_endpoint()
+        return await self._thread_request("thread_new", {"title": title})
+
+    async def thread_follow(self) -> Dict[str, Any]:
+        await self._require_thread_endpoint()
+        return await self._thread_request("thread_follow", {})
+
+    async def thread_delete(self, thread_id: str) -> Dict[str, Any]:
+        await self._require_thread_endpoint()
+        return await self._thread_request(
+            "thread_delete", {"thread_id": thread_id}
+        )
+
+    async def thread_bind_feishu(self) -> Dict[str, Any]:
+        await self._require_thread_endpoint()
+        return await self._thread_request("thread_bind_feishu", {})
+
+    async def thread_redeem_feishu(
+        self, code: str, *, external_id: str | None = None
+    ) -> Dict[str, Any]:
+        token = os.environ.get("FEISHU_VERIFICATION_TOKEN")
+        if not token:
+            try:
+                from agent_core.config import get_config
+
+                token = getattr(get_config().feishu, "verification_token", None)
+            except Exception:
+                token = None
+        await self._request(
+            "hello",
+            {
+                "channel_id": "feishu",
+                "channel_token": token,
+                "host_id": os.environ.get("MACCHIATO_HOST_ID", "local"),
+                "endpoint_id": self._client_id,
+            },
+        )
+        result = await self._request(
+            "thread_bind_redeem",
+            {
+                "code": str(code or "").strip(),
+                "external_id": str(
+                    external_id or getattr(self, "feishu_open_id", "") or ""
+                ).strip(),
+            },
+        )
+        return result
+
+    async def _require_thread_endpoint(
+        self, metadata: Dict[str, Any] | None = None
+    ) -> None:
+        """Ensure Endpoint auth is hydrated; raise a clear error when it cannot."""
+        ok = await self._ensure_thread_endpoint(metadata or {})
+        if ok:
+            return
+        raise RuntimeError(
+            "未登录 Endpoint。本机 UID 需要先绑定到 Principal（历史 /login 或迁移会写入）；"
+            "绑定已存在时应在 connect 时自动恢复。可先执行 /login 排查。"
+        )
+
+    async def _thread_request(
+        self, method: str, params: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Issue a thread_* IPC call; re-hydrate auth once if the daemon forgot us."""
+        try:
+            return await self._request(method, params)
+        except RuntimeError as exc:
+            if "未登录" not in str(exc):
+                raise
+            # Daemon restart / auth_contexts eviction: binding may still be valid.
+            self._thread_endpoint_ready = False
+            await self._require_thread_endpoint()
+            return await self._request(method, params)
+
+    async def _ensure_thread_endpoint(self, metadata: Dict[str, Any]) -> bool:
+        """Authenticate the channel when its binding is available.
+
+        AuthStore login_bindings are durable. The daemon only keeps
+        ``_auth_contexts[client_id]`` in memory, so each CLI process (or after a
+        daemon restart) must re-run hello + thread_login. peer_uid from the Unix
+        socket is the durable CLI identity key.
+        """
+        if self._thread_endpoint_ready:
+            return True
+        channel = self.source or "cli"
+        try:
+            channel_token = (
+                metadata.get("channel_token")
+                or metadata.get("feishu_channel_token")
+                or os.environ.get("FEISHU_VERIFICATION_TOKEN")
+            )
+            if channel == "feishu" and not channel_token:
+                try:
+                    from agent_core.config import get_config
+
+                    channel_token = getattr(
+                        get_config().feishu, "verification_token", None
+                    )
+                except Exception:
+                    channel_token = None
+            await self._request(
+                "hello",
+                {
+                    "channel_id": channel,
+                    "channel_token": channel_token,
+                    "host_id": os.environ.get("MACCHIATO_HOST_ID", "local"),
+                    "endpoint_id": self._client_id,
+                },
+            )
+            if channel == "cli":
+                login_params: Dict[str, Any] = {}
+            else:
+                chat_type = str(metadata.get("feishu_chat_type") or "p2p")
+                chat_id = str(metadata.get("feishu_chat_id") or "")
+                external_id = str(
+                    metadata.get("feishu_open_id")
+                    or metadata.get("feishu_user_id")
+                    or (chat_id if chat_type != "p2p" else "")
+                )
+                login_params = {
+                    "external_id": external_id,
+                    "chat_id": chat_id or None,
+                    "chat_type": chat_type,
+                }
+            await self._request("thread_login", login_params)
+            self._thread_endpoint_ready = True
+            return True
+        except Exception as exc:
+            if channel == "feishu":
+                if "未登录" in str(exc):
+                    raise RuntimeError(
+                        "飞书尚未绑定。请先在 CLI 执行 /bind feishu 获取绑定码，"
+                        "再在飞书发送 /bind <6位绑定码>。"
+                    ) from exc
+                raise
+            return False
 
     async def ping(self) -> bool:
         try:
@@ -1187,6 +2078,12 @@ class AutomationIPCClient:
         return result if isinstance(result, dict) else {}
 
     async def list_sessions(self) -> list[str]:
+        if self._thread_endpoint_ready:
+            data = await self._request("thread_list", {})
+            threads = data.get("threads")
+            if not isinstance(threads, list):
+                return []
+            return [str(item.get("thread_id")) for item in threads if isinstance(item, dict)]
         data = await self._request("session_list", {})
         self.active_session_id = str(
             data.get("active_session_id") or self.active_session_id
@@ -1199,6 +2096,13 @@ class AutomationIPCClient:
     async def switch_session(
         self, session_id: str, *, create_if_missing: bool = True
     ) -> bool:
+        if self._thread_endpoint_ready:
+            sid = str(session_id or "").strip()
+            if not sid:
+                raise ValueError("session_id 不能为空")
+            await self._request("thread_switch", {"thread_id": sid})
+            self.active_session_id = sid
+            return False
         data = await self._request(
             "session_switch",
             {"session_id": session_id, "create_if_missing": create_if_missing},
@@ -1209,6 +2113,12 @@ class AutomationIPCClient:
     async def expire_session(
         self, session_id: Optional[str] = None, *, reason: str = "manual"
     ) -> bool:
+        if self._thread_endpoint_ready:
+            sid = str(session_id or "").strip()
+            if sid:
+                deleted = await self.thread_delete(sid)
+                return bool(deleted.get("deleted", False))
+            return False
         payload: Dict[str, Any] = {"reason": reason}
         if session_id:
             payload["session_id"] = session_id
@@ -1219,6 +2129,9 @@ class AutomationIPCClient:
         return bool(data.get("expired", False))
 
     async def delete_session(self, session_id: str) -> bool:
+        if self._thread_endpoint_ready:
+            data = await self.thread_delete(session_id)
+            return bool(data.get("deleted", False))
         data = await self._request(
             "session_delete",
             {"session_id": session_id},
@@ -1587,6 +2500,8 @@ class AutomationIPCClient:
     async def run_turn(
         self, agent_input: AgentRunInput, hooks: AgentHooks | None = None
     ) -> AgentRunResult:
+        metadata = dict(agent_input.metadata)
+        use_thread_endpoint = await self._ensure_thread_endpoint(metadata)
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(self._socket_path, limit=_STREAM_LIMIT),
             timeout=self._timeout_seconds,
@@ -1597,7 +2512,9 @@ class AutomationIPCClient:
             "params": {
                 "client_id": self._client_id,
                 "text": agent_input.text,
-                "metadata": agent_input.metadata,
+                "metadata": metadata,
+                "thread_endpoint": use_thread_endpoint,
+                "thread_id": metadata.get("thread_id"),
             },
         }
         writer.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))

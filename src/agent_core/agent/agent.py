@@ -54,6 +54,7 @@ from system.tools.web_extractor_tool import WebExtractorTool
 from system.tools.web_search_tool import WebSearchTool
 
 from agent_core.goals import GoalStore
+from agent_core.thread import ThreadCheckpoint, ThreadStore, TurnBuffer
 
 from .checkpoint import CoreCheckpoint, CoreCheckpointManager
 from .media_helpers import (
@@ -167,6 +168,11 @@ class AgentCore:
         *,
         memory_enabled: Optional[bool] = None,
         core_profile: Optional[Any] = None,
+        thread_store: Optional[ThreadStore] = None,
+        thread_id: Optional[str] = None,
+        owner_ref: Optional[str] = None,
+        memory_owner_dir: Optional[str] = None,
+        os_user: Optional[str] = None,
     ):
         """
         初始化 Agent。
@@ -183,10 +189,22 @@ class AgentCore:
             defer_mcp_connect: 为 True 时 __aenter__ 不连接 MCP，需稍后调用 ensure_mcp_connected()（用于 daemon 先完成启动再连 MCP）
             memory_enabled: 覆盖配置级 memory.enabled，用于按 Core 粒度关闭记忆（例如 cron/heartbeat）
             core_profile: Kernel 侧 CoreProfile（需在 __aenter__ 前传入，以便 bash 工作区与权限与 Core 一致）
+            thread_store: 可选的 ThreadStore。传入后可由 Coordinator 将当前 turn 的事件原子提交。
+            thread_id: thread_store 中的 Thread ID。
+            owner_ref: Thread 的身份边界，未传入时沿用 user_id。
+            memory_owner_dir: Principal/Space 的权威记忆根目录。
+            os_user: Principal/Space 的 Linux 用户名；设置后 bash home 以此为准。
         """
         self._config = config or get_config()
         self._user_id = user_id.strip() or "root"
         self._source = source.strip() or "cli"
+        self._thread_store = thread_store
+        self._thread_id = (thread_id or "").strip() or None
+        self._owner_ref = (owner_ref or self._user_id).strip() or self._user_id
+        self._memory_owner_dir = (memory_owner_dir or "").strip() or None
+        self._os_user = (os_user or "").strip() or None
+        self._turn_buffer: Optional[TurnBuffer] = None
+        self._thread_kind: Optional[str] = None
         frontend_override = self._config.llm.frontend_providers.get(self._source)
         self._llm_client = LLMClient(self._config, model_override=frontend_override)
         summary_model = getattr(self._config.llm, "summary_model", None)
@@ -273,7 +291,12 @@ class AgentCore:
         self._checkpoint_manager: Optional[CoreCheckpointManager] = None
         if self._memory_enabled:
             source_paths = resolve_memory_owner_paths(
-                mem_cfg, self._user_id, config=self._config, source=self._source
+                mem_cfg,
+                self._user_id,
+                config=self._config,
+                source=self._source,
+                os_user=self._os_user,
+                owner_dir_override=self._memory_owner_dir,
             )
             self._long_term_memory = LongTermMemory(
                 storage_dir=source_paths["long_term_dir"],
@@ -287,13 +310,21 @@ class AgentCore:
                 qmd_enabled=mem_cfg.qmd_enabled,
                 qmd_command=mem_cfg.qmd_command,
             )
-            self._chat_history_db = ChatHistoryDB(
-                source_paths["chat_history_db_path"],
-                default_source=None,
+            # Thread 会话以 threads.db 为权威，不再打开无用的 ChatHistoryDB / checkpoint.json。
+            is_thread_core = bool(
+                self._thread_store is not None or self._thread_id
             )
-            self._checkpoint_manager = CoreCheckpointManager(
-                source_paths["checkpoint_path"]
-            )
+            if not is_thread_core:
+                self._chat_history_db = ChatHistoryDB(
+                    source_paths["chat_history_db_path"],
+                    default_source=None,
+                )
+                self._checkpoint_manager = CoreCheckpointManager(
+                    source_paths["checkpoint_path"]
+                )
+            else:
+                self._chat_history_db = None
+                self._checkpoint_manager = None
         else:
             self._long_term_memory = None
             self._memory_corpus = None
@@ -387,6 +418,92 @@ class AgentCore:
                 )
             )
         self._refresh_recognize_image_visibility()
+
+    def begin_thread_turn(
+        self,
+        *,
+        turn_id: int,
+        base_seq: int,
+        author_ref: Optional[str] = None,
+        channel_id: Optional[str] = None,
+        endpoint_id: Optional[str] = None,
+    ) -> TurnBuffer:
+        """Attach a durable event buffer for the next Coordinator-managed turn."""
+        if self._thread_store is None or not self._thread_id:
+            raise RuntimeError("AgentCore 未配置 ThreadStore 和 thread_id")
+        self._thread_tool_seq = 0
+        self._turn_buffer = TurnBuffer(
+            self._thread_id,
+            turn_id,
+            base_seq,
+            author_ref=author_ref or self._owner_ref,
+            channel_id=channel_id,
+            endpoint_id=endpoint_id,
+        )
+        return self._turn_buffer
+
+    def drain_thread_events(self):
+        """Return buffered events for ThreadStore.commit_turn and clear the buffer."""
+        if self._turn_buffer is None:
+            return []
+        return self._turn_buffer.drain()
+
+    def build_thread_checkpoint(self, *, upto_seq: int = 0) -> ThreadCheckpoint:
+        """Build the durable Thread checkpoint from the current AgentCore state."""
+        from agent_core.thread.snapshot import checkpoint_from_mapping
+
+        return checkpoint_from_mapping(
+            self._thread_id or "",
+            messages=list(self._context.get_messages()),
+            turn_count=self._current_turn_id,
+            compression_round=self._working_memory.compression_round,
+            running_summary=self._working_memory.running_summary,
+            active_goals=self._goal_store.to_checkpoint_data(),
+            decisions=list(getattr(self, "_thread_decisions", [])),
+            open_questions=list(getattr(self, "_thread_open_questions", [])),
+            preferred_llm_provider=self._checkpoint_preferred_llm_provider(),
+            token_usage=dict(self._token_usage),
+            upto_seq=upto_seq,
+        )
+
+    @property
+    def thread_store(self) -> Optional[ThreadStore]:
+        return self._thread_store
+
+    @property
+    def thread_id(self) -> Optional[str]:
+        return self._thread_id
+
+    def restore_from_thread_checkpoint(self, checkpoint: ThreadCheckpoint) -> None:
+        """Restore the context fields shared by ThreadStore checkpoints."""
+        self._thread_id = checkpoint.thread_id
+        self._current_turn_id = checkpoint.turn_count
+        self._token_usage = {
+            **_default_token_usage_dict(),
+            **dict(checkpoint.token_usage),
+        }
+        self._context.clear()
+        self._context.messages.extend(
+            dict(message) for message in checkpoint.recent_messages
+        )
+        self._working_memory = WorkingMemory(
+            context=self._context,
+            max_tokens=self._config.memory.max_working_tokens,
+        )
+        self._working_memory.running_summary = checkpoint.running_summary
+        self._working_memory.compression_round = checkpoint.compression_round
+        self._goal_store.load_from_checkpoint(checkpoint.active_goals)
+        self._thread_decisions = list(checkpoint.decisions)
+        self._thread_open_questions = list(checkpoint.open_questions)
+        if checkpoint.preferred_llm_provider:
+            self._user_selected_llm_provider = checkpoint.preferred_llm_provider
+            try:
+                self.switch_model(checkpoint.preferred_llm_provider)
+            except Exception:
+                logger.debug(
+                    "restore_from_thread_checkpoint: preferred model %r unavailable",
+                    checkpoint.preferred_llm_provider,
+                )
 
     @property
     def config(self) -> Config:
@@ -824,7 +941,7 @@ class AgentCore:
         默认使用当前 Agent 的 session_id。
         """
         sid = (session_id or self._session_id or "").strip()
-        if not sid or not self._memory_enabled:
+        if not sid or not self._memory_enabled or self._chat_history_db is None:
             return 0
         return await asyncio.to_thread(
             self._require_chat_history_db().delete_session_messages,
@@ -1208,6 +1325,34 @@ class AgentCore:
                 )
             effective_media_items = kept_items or None
 
+        # Thread inbox：把待处理后台事件拼进本轮用户消息，并记下将要消费的 inbox_id。
+        self._consumed_inbox_ids = []
+        if self._thread_store is not None and self._thread_id:
+            try:
+                from system.automation.thread_session import format_inbox_preface
+
+                pending = list(
+                    self._thread_store.load_state(self._thread_id).pending_inbox or []
+                )
+                preface = format_inbox_preface(pending)
+                if preface:
+                    effective_text = (
+                        f"{preface}\n\n{effective_text}"
+                        if effective_text.strip()
+                        else preface
+                    )
+                    self._consumed_inbox_ids = [
+                        int(getattr(item, "inbox_id"))
+                        for item in pending
+                        if getattr(item, "inbox_id", None) is not None
+                    ]
+            except Exception:
+                logger.debug(
+                    "AgentCore: drain thread inbox failed thread=%s",
+                    self._thread_id,
+                    exc_info=True,
+                )
+
         if _should_attach_user_time_stamp(effective_text, effective_media_items):
             effective_text = apply_user_message_time_prefix(
                 effective_text, self._timezone
@@ -1560,6 +1705,8 @@ class AgentCore:
                                 role="tool",
                                 content=skipped.to_json(),
                                 tool_name=tool_call.name,
+                                tool_call_id=tool_call.id,
+                                tool_result=skipped,
                             )
                             continue
                         call_purpose = purpose_from_arguments(tool_call.arguments)
@@ -1669,6 +1816,8 @@ class AgentCore:
                             role="tool",
                             content=store_result.to_json(),
                             tool_name=tool_call.name,
+                            tool_call_id=tool_call.id,
+                            tool_result=store_result,
                         )
                         if halt_message_this:
                             pending_halt = halt_message_this
@@ -1862,8 +2011,8 @@ class AgentCore:
             and self._goal_store.has_active_goals()
         ):
             self._maybe_schedule_goal_continuation_wake()
-        # 每轮结束后写入检查点（last_active_at = now）；过期判断在 kernel 启动时用关闭时间戳计算
-        if self._checkpoint_manager is not None:
+        # Thread 的对话权威是 threads.db checkpoint；旧 checkpoint.json 只留给非 Thread 会话。
+        if self._checkpoint_manager is not None and not getattr(self, "_thread_id", None):
             try:
                 profile = getattr(self, "_core_profile", None)
                 ttl = float(
@@ -1925,7 +2074,7 @@ class AgentCore:
         在 ``evict(..., shutdown=True)`` 路径调用本方法，使暂停语义成立：停机前后不把
         空闲等待算进恢复时的 TTL 折算。
         """
-        if self._checkpoint_manager is None:
+        if self._checkpoint_manager is None or getattr(self, "_thread_id", None):
             return
         try:
             profile = getattr(self, "_core_profile", None)
@@ -2010,6 +2159,10 @@ class AgentCore:
                 response, "responses_reasoning_items", None
             ),
         )
+        if self._turn_buffer is not None:
+            self._turn_buffer.add_assistant(
+                response.content or "", tool_calls=tool_calls
+            )
 
     async def _execute_tool_call(self, tool_call: ToolCall) -> ToolResult:
         """
@@ -2083,6 +2236,7 @@ class AgentCore:
             "bash_workspace_admin": bash_workspace_admin,
             "source": self._source,
             "user_id": self._user_id,
+            "os_user": self._os_user,
             "session_id": self._session_id,
             "require_tool_purpose": True,
             "tool_purpose": str(kwargs.get("purpose") or "").strip(),
@@ -2125,6 +2279,7 @@ class AgentCore:
         media_ctx = {
             "source": self._source,
             "user_id": self._user_id,
+            "os_user": self._os_user,
             "session_id": self._session_id,
             "bash_workspace_admin": is_bash_workspace_admin(
                 self._config.command_tools,
@@ -2548,7 +2703,11 @@ class AgentCore:
             max_tokens=self._config.memory.max_working_tokens,
         )
 
-        if not self._memory_enabled:
+        if (
+            not self._memory_enabled
+            or self._chat_history_db is None
+            or sid.startswith("thread:")
+        ):
             return
 
         history = await asyncio.to_thread(
@@ -2614,7 +2773,12 @@ class AgentCore:
 
     async def _sync_external_session_updates(self) -> None:
         """同步其他终端在同一 session 里新增的 user/assistant 消息。"""
-        if not self._memory_enabled:
+        if (
+            not self._memory_enabled
+            or self._chat_history_db is None
+            or getattr(self, "_thread_id", None)
+            or str(getattr(self, "_session_id", "") or "").startswith("thread:")
+        ):
             return
         new_rows = await asyncio.to_thread(
             self._require_chat_history_db().get_session_messages_after,
@@ -2693,9 +2857,43 @@ class AgentCore:
         role: str,
         content: str,
         tool_name: Optional[str] = None,
+        tool_call_id: Optional[str] = None,
+        tool_result: Optional[ToolResult] = None,
     ) -> None:
-        """写入 ChatHistoryDB。sqlite 在工作线程执行，避免堵住 daemon 事件循环。"""
-        if not self._memory_enabled:
+        """写入对话事件。Thread 会话写入 TurnBuffer，旧会话写入 ChatHistoryDB。"""
+        if self._turn_buffer is not None:
+            if role == "user":
+                self._turn_buffer.add_user_input(
+                    content,
+                    content_refs=list(
+                        getattr(self, "_thread_content_refs", []) or []
+                    ),
+                )
+            elif role == "assistant":
+                self._turn_buffer.add_assistant(content)
+            elif role == "tool":
+                resolved_result = (
+                    tool_result
+                    if isinstance(tool_result, ToolResult)
+                    else ToolResult(success=True, message=content)
+                )
+                self._turn_buffer.add_tool_result(
+                    tool_call_id=str(tool_call_id or ""),
+                    tool_name=tool_name or "",
+                    result=resolved_result,
+                )
+            else:
+                self._turn_buffer.add_state(
+                    "message",
+                    {"role": role, "text": content, "tool_name": tool_name},
+                )
+            # Thread 路径以 threads.db 为对话权威，不再双写 ChatHistoryDB。
+            return
+        if not self._memory_enabled or self._chat_history_db is None:
+            return
+        from system.automation.thread_session import is_thread_session
+
+        if is_thread_session(self._session_id) or getattr(self, "_thread_id", None):
             return
         db = self._require_chat_history_db()
         msg_id = await asyncio.to_thread(
@@ -2761,6 +2959,7 @@ class AgentCore:
                 source=self._source,
                 user_id=self._user_id,
                 profile=profile,
+                os_user=self._os_user,
             )
             ensure_workspace_owner_layout(
                 cmd_cfg,
@@ -2768,6 +2967,7 @@ class AgentCore:
                 source=self._source,
                 app_config=self._config,
                 profile=profile,
+                os_user=self._os_user,
             )
             bash_cwd = str(caps.initial_cwd)
             ws_restricted = caps.workspace_isolated and not caps.is_admin
@@ -2800,6 +3000,8 @@ class AgentCore:
                             self._user_id,
                             config=self._config,
                             source=self._source,
+                            os_user=self._os_user,
+                            owner_dir_override=self._memory_owner_dir,
                         )
                         ch_paths.append(
                             Path(mp0["chat_history_db_path"]).parent.resolve()
@@ -2815,6 +3017,8 @@ class AgentCore:
                     self._user_id,
                     config=self._config,
                     source=self._source,
+                    os_user=self._os_user,
+                    owner_dir_override=self._memory_owner_dir,
                 )
                 mem_lt = mp["long_term_dir"]
                 mem_owner_dir = str(Path(mp["chat_history_db_path"]).parent)

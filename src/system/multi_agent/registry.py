@@ -31,6 +31,11 @@ def memory_namespace_key(
             break
         sid = parent
         ent = nxt
+    if sid.startswith("thread:"):
+        parts = sid.split(":", 2)
+        owner = parts[1].strip() if len(parts) >= 2 else ""
+        if owner:
+            return "principal", owner
     prof = ent.profile if ent is not None else entry.profile
     fe = (getattr(prof, "frontend_id", None) or "").strip()
     dw = (getattr(prof, "dialog_window_id", None) or "").strip()

@@ -1345,7 +1345,8 @@ async def test_kernel_run_no_metadata_when_no_tools_executed() -> None:
 
     result = await kernel.run(agent, turn_id=1)
     assert result.output_text == "仅文本"
-    assert result.metadata == {}
+    assert result.metadata == {"status": "completed"}
+    assert "_tool_names_called" not in result.metadata
 
 
 @pytest.mark.asyncio

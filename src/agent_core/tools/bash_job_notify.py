@@ -345,7 +345,16 @@ def build_feishu_inject_metadata(
     markdown_header_title: str = "后台任务通知",
 ) -> Optional[Dict[str, Any]]:
     """为飞书会话构建 inject_turn 所需的 hooks 元数据；非飞书返回 None。"""
-    if not session_id.startswith("feishu:"):
+    sid = (session_id or "").strip()
+    channel = ""
+    if sid.startswith("thread:"):
+        try:
+            from system.automation.thread_session import channel_of_thread_session
+
+            channel = channel_of_thread_session(sid) or ""
+        except Exception:
+            channel = ""
+    elif not sid.startswith("feishu:"):
         return None
     try:
         from frontend.feishu.feishu_turn_hooks import (
@@ -359,6 +368,8 @@ def build_feishu_inject_metadata(
             chat_id_hint=chat_id_hint,
         )
         if not chat_id:
+            return None
+        if sid.startswith("thread:") and channel not in {"", "feishu"} and not chat_id_hint:
             return None
         ctrl = FeishuTurnHooksController(
             chat_id=chat_id,
@@ -387,10 +398,12 @@ def deliver_via_inject(
     note: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
-    将后台任务完成通知通过 KernelScheduler.inject_turn 主动投递。
+    将后台任务完成通知投递到父会话。
 
-    - session 当前有 inflight kernel 请求时：暂存，稍后 flush。
-    - 否则直接 inject_turn，触发完整一轮 Agent 回复。
+    - ``thread:`` 会话：只写入 Thread inbox。空闲时用短唤醒轮触发，
+      正文由 prepare_turn 消费 inbox 渲染一次；忙时只持久化，
+      由 KernelScheduler 在本轮结束时唤醒。
+    - 旧会话：session 有 inflight 时暂存，否则直接 inject_turn。
     """
     sid = str(session_id or "").strip()
     if not sid or not text:
@@ -402,11 +415,89 @@ def deliver_via_inject(
     if core_pool is None:
         core_pool = get_notify_dependencies().get("core_pool")
 
+    from system.automation.thread_session import (
+        deliver_thread_inbox,
+        is_thread_session,
+        wake_thread_inbox_if_pending,
+    )
+
+    note_payload: Dict[str, Any] = dict(note or {})
+    jid = str(note_payload.get("job_id") or "").strip()
+    inbox_ok = False
+    if is_thread_session(sid):
+        inbox_ok = deliver_thread_inbox(
+            sid,
+            kind="bash_job",
+            payload={
+                "job_id": jid,
+                "status": note_payload.get("status"),
+                "remote": bool(note_payload.get("remote", False)),
+                "command": note_payload.get("command"),
+                "source": note_payload.get("source") or "cli",
+                "user_id": note_payload.get("user_id") or "root",
+                "text": text,
+            },
+            wake=True,
+            dedupe_key=f"bash_job:{jid}:{note_payload.get('status')}" if jid else None,
+            text=text,
+        )
+        if inbox_ok:
+            chat_hint = None
+            if isinstance(note_payload.get("metadata"), dict):
+                chat_hint = (
+                    str(note_payload["metadata"].get("feishu_chat_id") or "").strip()
+                    or None
+                )
+            # 事件已经持久化写入 Thread inbox；立即标为已通知，避免 dedupe 或忙时
+            # 返回 False 导致 watcher 每 3 秒无限重扫刷屏。
+            if note is not None and jid:
+                _mark_notified(
+                    sid, jid, remote=bool(note_payload.get("remote", False))
+                )
+            if scheduler is None:
+                return True
+            cnt_fn = getattr(scheduler, "session_inflight_request_count", None)
+            inflight = 0
+            if callable(cnt_fn):
+                try:
+                    inflight = int(cnt_fn(sid))
+                except (TypeError, ValueError):
+                    inflight = 0
+            if inflight > 0:
+                logger.info(
+                    "bash_job_notify: thread inbox only session=%s job=%s status=%s inflight=%d",
+                    sid,
+                    jid or "?",
+                    note_payload.get("status"),
+                    inflight,
+                )
+                return True
+            woke = wake_thread_inbox_if_pending(
+                sid,
+                scheduler=scheduler,
+                core_pool=core_pool,
+                chat_id_hint=chat_hint,
+            )
+            if woke:
+                logger.info(
+                    "bash_job_notify: thread inbox wake session=%s job=%s status=%s",
+                    sid,
+                    jid or "?",
+                    note_payload.get("status"),
+                )
+            else:
+                logger.debug(
+                    "bash_job_notify: thread inbox persisted without immediate wake session=%s job=%s",
+                    sid,
+                    jid or "?",
+                )
+            return True
+
     if scheduler is None:
         logger.warning(
             "bash_job_notify: scheduler not set, cannot inject session=%s job=%s",
             sid,
-            note.get("job_id") if note else "?",
+            jid or "?",
         )
         return False
 
@@ -419,13 +510,12 @@ def deliver_via_inject(
             inflight = 0
 
     if inflight > 0:
-        jid = str(note.get("job_id") or "").strip() if note else ""
-        if jid and _is_staged(sid, jid, remote=bool(note.get("remote", False))):
+        if jid and _is_staged(sid, jid, remote=bool(note_payload.get("remote", False))):
             logger.info(
                 "bash_job_notify: already-staged session=%s job=%s status=%s inflight=%d",
                 sid,
                 jid,
-                note.get("status") if note else "?",
+                note_payload.get("status"),
                 inflight,
             )
             return True
@@ -433,8 +523,8 @@ def deliver_via_inject(
         logger.info(
             "bash_job_notify: staged session=%s job=%s status=%s inflight=%d",
             sid,
-            note.get("job_id") if note else "?",
-            note.get("status") if note else "?",
+            jid or "?",
+            note_payload.get("status"),
             inflight,
         )
         return True
@@ -442,12 +532,12 @@ def deliver_via_inject(
     from agent_core.kernel_interface.action import KernelRequest
 
     inject_md: Dict[str, Any] = {
-        "source": note.get("source") if note else "cli",
-        "user_id": note.get("user_id") if note else "root",
+        "source": note_payload.get("source") or "cli",
+        "user_id": note_payload.get("user_id") or "root",
     }
     chat_hint = None
-    if note and isinstance(note.get("metadata"), dict):
-        chat_hint = str(note["metadata"].get("feishu_chat_id") or "").strip() or None
+    if isinstance(note_payload.get("metadata"), dict):
+        chat_hint = str(note_payload["metadata"].get("feishu_chat_id") or "").strip() or None
     feishu_md = build_feishu_inject_metadata(
         sid, core_pool, chat_id_hint=chat_hint
     )
@@ -462,23 +552,24 @@ def deliver_via_inject(
         metadata=inject_md,
     )
     logger.info(
-        "bash_job_notify: delivered session=%s job=%s status=%s staged=false",
+        "bash_job_notify: delivered session=%s job=%s status=%s inbox=%s staged=false",
         sid,
-        note.get("job_id") if note else "?",
-        note.get("status") if note else "?",
+        jid or "?",
+        note_payload.get("status"),
+        inbox_ok,
     )
     try:
         scheduler.inject_turn(request)
     except Exception as exc:
         logger.warning("bash_job_notify: inject_turn failed session=%s: %s", sid, exc)
-        return False
+        return inbox_ok
 
     # 标记该 job 已通知并从注册表移除
     if note is not None:
         _mark_notified(
             sid,
-            str(note.get("job_id") or ""),
-            remote=bool(note.get("remote", False)),
+            jid,
+            remote=bool(note_payload.get("remote", False)),
         )
     return True
 
@@ -521,6 +612,12 @@ def suppress_job_notification(
             else:
                 _PENDING_BY_SESSION.pop(sid, None)
     if removed:
+        try:
+            from system.automation.cron_thread_notify import flush_deferred_cron_archive
+
+            flush_deferred_cron_archive(sid)
+        except Exception:
+            logger.debug("cron child archive flush skipped", exc_info=True)
         logger.info(
             "bash_job_notify: suppressed agent-stopped job session=%s job=%s remote=%s",
             sid,
@@ -528,6 +625,15 @@ def suppress_job_notification(
             remote,
         )
     return removed
+
+
+def session_has_open_jobs(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _LOCK:
+        jobs = _TRACKED_BY_SESSION.get(sid) or {}
+        return any(not job.notified for job in jobs.values())
 
 
 def _mark_notified(session_id: str, job_id: str, *, remote: bool) -> None:
@@ -541,6 +647,12 @@ def _mark_notified(session_id: str, job_id: str, *, remote: bool) -> None:
         jobs.pop(key, None)
         if not jobs:
             _TRACKED_BY_SESSION.pop(session_id, None)
+    try:
+        from system.automation.cron_thread_notify import flush_deferred_cron_archive
+
+        flush_deferred_cron_archive(session_id)
+    except Exception:
+        logger.debug("cron child archive flush skipped", exc_info=True)
 
 
 def _reset_staged(session_id: str, job_id: str, *, remote: bool) -> None:

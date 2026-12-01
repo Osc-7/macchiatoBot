@@ -1,0 +1,424 @@
+"""Authenticated front door in front of AgentCore."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+
+from agent_core.thread.models import TurnInput
+from agent_core.thread.store import ThreadStore
+
+from .auth.models import (
+    AuthContext,
+    AuthError,
+    AuthRequired,
+    ChannelHello,
+    ChannelSession,
+    ExternalIdentity,
+)
+from .auth.store import AuthStore
+from .thread_coordinator import CommitPayload, Runner, ThreadCoordinator
+from .turn_profile import TurnProfile, build_turn_profile
+
+logger = logging.getLogger(__name__)
+
+StoreFactory = Callable[[str], ThreadStore]
+TurnRunner = Callable[
+    [AuthContext, str, "AgentRequest", Any, int, TurnProfile],
+    Awaitable[CommitPayload],
+]
+
+_CHANNEL_HOME_TITLE = {
+    "cli": "CLI",
+    "feishu": "飞书",
+    "dsh": "DSH",
+}
+
+
+@dataclass
+class AgentRequest:
+    text: str
+    thread_id: str | None = None
+    content_refs: list[dict[str, Any]] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    runtime_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AgentRunHandle:
+    thread_id: str
+    head_seq: int
+    profile: TurnProfile
+    output_text: str = ""
+
+
+class AgentEndpoint:
+    """Stateless entry. Connection state stays on the IPC session."""
+
+    def __init__(
+        self,
+        auth_store: AuthStore,
+        coordinator: ThreadCoordinator,
+        store_for: StoreFactory,
+        runner: TurnRunner,
+    ) -> None:
+        self._auth = auth_store
+        self._coordinator = coordinator
+        self._store_for = store_for
+        self._runner = runner
+        self.core_acquires = 0
+
+    def _ensure_group_space(self, channel_id: str, chat_id: str):
+        space = self._auth.get_space_by_external(channel_id, chat_id)
+        if space is not None:
+            return space
+        safe = chat_id.replace("/", "_").replace("\\", "_")
+        if not safe or ".." in safe:
+            raise AuthRequired("群会话缺少 chat_id")
+        import os
+        from pathlib import Path
+
+        test_dir = os.environ.get("SCHEDULE_AGENT_TEST_DATA_DIR", "").strip()
+        if test_dir:
+            base_dir = str(Path(test_dir) / "memory")
+        else:
+            try:
+                from agent_core.config import get_config
+
+                base_dir = get_config().memory.memory_base_dir or "data/memory"
+            except Exception:
+                base_dir = "data/memory"
+
+        memory_dir = Path(base_dir) / channel_id / safe
+        memory_dir.mkdir(parents=True, exist_ok=True)
+        return self._auth.ensure_space(
+            channel_id=channel_id,
+            external_id=chat_id,
+            memory_dir=str(memory_dir),
+        )
+
+    def hello(self, hello: ChannelHello) -> ChannelSession:
+        import os
+
+        channel = (hello.channel_id or "").strip()
+        if channel in {"feishu", "dsh"}:
+            trusted_peer = hello.peer_uid is None or hello.peer_uid in {
+                0,
+                os.getuid(),
+            }
+            if not self._auth.verify_channel_token(
+                channel,
+                hello.channel_token,
+                allow_unconfigured=trusted_peer,
+            ):
+                raise AuthError("channel token 无效")
+        elif channel != "cli":
+            raise AuthError("未知 channel")
+        return ChannelSession(
+            channel_id=channel,
+            peer_uid=hello.peer_uid,
+            host_id=hello.host_id or "local",
+            endpoint_id=(hello.endpoint_id or "").strip(),
+        )
+
+    def authenticate(
+        self,
+        session: ChannelSession,
+        identity: ExternalIdentity | None = None,
+    ) -> AuthContext:
+        if session.channel_id == "cli":
+            if session.peer_uid is None:
+                raise AuthRequired("未登录")
+            external_id = f"{session.host_id}:{session.peer_uid}"
+            live_endpoint = (session.endpoint_id or "").strip() or external_id
+            binding = self._auth.find_binding("cli", external_id)
+            if binding is None:
+                raise AuthRequired("未登录")
+            principal = self._require_principal(binding.principal_id)
+            return AuthContext(
+                principal_id=principal.principal_id,
+                owner_ref=principal.principal_id,
+                channel_id="cli",
+                endpoint_id=live_endpoint,
+                binding_id=binding.binding_id,
+                role=principal.role,
+                author_ref=principal.principal_id,
+                os_user=self._auth.resolve_principal_os_user(principal),
+                memory_dir=principal.memory_dir,
+                thread_scope_id=external_id,
+            )
+        if identity is None:
+            raise AuthRequired("未登录")
+        if identity.chat_type != "p2p":
+            chat_id = (identity.chat_id or "").strip()
+            if not chat_id:
+                raise AuthRequired("群会话缺少 chat_id")
+            space = self._ensure_group_space(identity.channel_id, chat_id)
+            binding = self._auth.find_binding(identity.channel_id, identity.external_id)
+            author = (
+                binding.principal_id
+                if binding is not None
+                else f"ext:{identity.channel_id}:{identity.external_id}"
+            )
+            scope = (identity.chat_id or "").strip()
+            return AuthContext(
+                principal_id=author,
+                owner_ref=space.space_id,
+                channel_id=identity.channel_id,
+                endpoint_id=scope,
+                binding_id=binding.binding_id if binding is not None else "",
+                role="user",
+                author_ref=author,
+                os_user=space.os_user,
+                memory_dir=space.memory_dir,
+                thread_scope_id=scope,
+            )
+        binding = self._auth.find_binding(identity.channel_id, identity.external_id)
+        if binding is None:
+            raise AuthRequired("未登录")
+        principal = self._require_principal(binding.principal_id)
+        scope = (identity.external_id or "").strip()
+        live_endpoint = (identity.endpoint_id or "").strip() or scope
+        return AuthContext(
+            principal_id=principal.principal_id,
+            owner_ref=principal.principal_id,
+            channel_id=identity.channel_id,
+            endpoint_id=live_endpoint,
+            binding_id=binding.binding_id,
+            role=principal.role,
+            author_ref=principal.principal_id,
+            os_user=self._auth.resolve_principal_os_user(principal),
+            memory_dir=principal.memory_dir,
+            thread_scope_id=scope,
+        )
+
+    async def handle_input(self, auth: AuthContext | None, request: AgentRequest) -> AgentRunHandle:
+        if auth is None:
+            raise AuthRequired("未登录")
+        store = self._store_for(auth.owner_ref)
+        thread_id = self._resolve_thread(auth, request.thread_id, store)
+        profile = build_turn_profile(auth)
+        self.core_acquires += 1
+        result_holder: dict[str, CommitPayload] = {}
+
+        async def runner(record: Any, base_seq: int) -> CommitPayload:
+            self._coordinator.note_ask_user(thread_id, auth.endpoint_id)
+            # ThreadStore、turn fencing 信息和 profile 只在 daemon 内部传递给
+            # runner，不写入 TurnInput.metadata，避免把运行时对象持久化进 SQLite。
+            runner_request = AgentRequest(
+                text=request.text,
+                thread_id=thread_id,
+                content_refs=list(request.content_refs),
+                metadata={
+                    **request.metadata,
+                    **request.runtime_metadata,
+                    "_thread_store": store,
+                    "_thread_id": thread_id,
+                    "_thread_owner_ref": auth.owner_ref,
+                    "_thread_turn_id": record.turn_id,
+                    "_thread_base_seq": base_seq,
+                    "_thread_profile": profile,
+                    "_thread_author_ref": auth.author_ref,
+                    "_thread_channel_id": auth.channel_id,
+                    "_thread_endpoint_id": auth.endpoint_id,
+                },
+            )
+            payload = await self._runner(
+                auth, thread_id, runner_request, record, base_seq, profile
+            )
+            result_holder["payload"] = payload
+            return payload
+
+        head = await self._coordinator.submit(
+            store,
+            thread_id,
+            TurnInput(text=request.text, content_refs=request.content_refs, metadata=request.metadata),
+            runner,
+            channel_id=auth.channel_id,
+            endpoint_id=auth.endpoint_id,
+            author_ref=auth.author_ref,
+        )
+        # Principal-level pointer = last used anywhere (cron/inbox hint), not entry default.
+        self._auth.set_active_thread(auth.owner_ref, thread_id)
+        self.note_online(auth, thread_id)
+        payload = result_holder.get("payload")
+        return AgentRunHandle(
+            thread_id=thread_id,
+            head_seq=head,
+            profile=profile,
+            output_text=payload.output_text if payload is not None else "",
+        )
+
+    def switch_thread(self, auth: AuthContext, thread_id: str) -> str:
+        store = self._store_for(auth.owner_ref)
+        self._require_owned_thread(store, thread_id)
+        self._set_override(auth, thread_id)
+        self.note_online(auth, thread_id)
+        return thread_id
+
+    def follow_default(self, auth: AuthContext) -> str | None:
+        """Explicitly share the Principal's last-used Thread on this entry.
+
+        Default behavior is per-entry home Threads (concurrent). ``/thread follow``
+        opts into the shared last-used pointer.
+        """
+        active = self._auth.get_active_thread(auth.owner_ref)
+        if not active:
+            return None
+        store = self._store_for(auth.owner_ref)
+        meta = store.get_thread(active)
+        if meta is None or meta.status != "open":
+            return None
+        self._set_override(auth, active)
+        self.note_online(auth, active)
+        return active
+
+    def new_thread(self, auth: AuthContext, title: str | None = None) -> str:
+        store = self._store_for(auth.owner_ref)
+        thread = store.create_thread(title=title, kind="chat")
+        self._set_override(auth, thread.thread_id)
+        self.note_online(auth, thread.thread_id)
+        return thread.thread_id
+
+    def list_threads(self, auth: AuthContext, limit: int = 20) -> list[dict[str, Any]]:
+        store = self._store_for(auth.owner_ref)
+        current = self.active_thread(auth)
+        return [
+            {
+                "thread_id": item.thread_id,
+                "title": item.title,
+                "head_seq": item.head_seq,
+                "updated_at": item.updated_at,
+                "current": item.thread_id == current,
+            }
+            for item in store.list_threads(limit=limit)
+        ]
+
+    def active_thread(self, auth: AuthContext) -> str | None:
+        """Thread currently selected on this entry (override or entry home)."""
+        store = self._store_for(auth.owner_ref)
+        override = self._get_override(auth)
+        if override:
+            meta = store.get_thread(override)
+            if meta is not None and meta.status == "open":
+                return override
+        return None
+
+    def kernel_session_for_chat(self, auth: AuthContext) -> str:
+        """内核会话 id：和普通消息同一个 Thread，不看这条 IPC 连接自己记的旧会话。"""
+        store = self._store_for(auth.owner_ref)
+        thread_id = self._resolve_thread(auth, None, store)
+        return f"thread:{auth.owner_ref}:{thread_id}"
+
+    def delete_thread(self, auth: AuthContext, thread_id: str) -> bool:
+        """Archive a thread and clear endpoint override / active pointer if needed."""
+        store = self._store_for(auth.owner_ref)
+        current = self.active_thread(auth)
+        if current and current == thread_id:
+            return False
+        ok = store.archive_thread(thread_id)
+        if ok:
+            override = self._get_override(auth)
+            if override == thread_id:
+                self._clear_override(auth)
+            if self._auth.get_active_thread(auth.owner_ref) == thread_id:
+                remaining = store.list_threads(limit=1, kinds=["chat"])
+                if remaining:
+                    self._auth.set_active_thread(auth.owner_ref, remaining[0].thread_id)
+                else:
+                    with self._auth._write() as cur:
+                        cur.execute(
+                            "DELETE FROM active_threads WHERE owner_ref=?",
+                            (auth.owner_ref,),
+                        )
+        return ok
+
+    def _resolve_thread(
+        self, auth: AuthContext, requested: str | None, store: ThreadStore
+    ) -> str:
+        if requested:
+            self._require_owned_thread(store, requested)
+            return requested
+        override = self._get_override(auth)
+        if override:
+            current = store.get_thread(override)
+            if current is not None and current.status == "open":
+                return override
+            if current is not None:
+                self._clear_override(auth)
+        # Override 丢失时先回到已有对话，避免静默新建空 home。
+        adopted = self._adopt_open_chat(auth, store)
+        if adopted:
+            return adopted
+        return self._ensure_home_thread(auth, store)
+
+    def _adopt_open_chat(self, auth: AuthContext, store: ThreadStore) -> str | None:
+        active = self._auth.get_active_thread(auth.owner_ref)
+        if active:
+            meta = store.get_thread(active)
+            if meta is not None and meta.status == "open" and meta.kind == "chat":
+                self._set_override(auth, active)
+                return active
+        chats = store.list_threads(limit=1, kinds=["chat"])
+        if chats:
+            self._set_override(auth, chats[0].thread_id)
+            return chats[0].thread_id
+        return None
+
+    def _ensure_home_thread(self, auth: AuthContext, store: ThreadStore) -> str:
+        title = _CHANNEL_HOME_TITLE.get(auth.channel_id, auth.channel_id or "chat")
+        created = store.create_thread(title=title, kind="chat")
+        self._set_override(auth, created.thread_id)
+        return created.thread_id
+
+    def note_online(self, auth: AuthContext, thread_id: str | None = None) -> None:
+        """Remember which Thread this entry is on, and that it was just seen.
+
+        Presence is bookkeeping. A failure here must not discard a finished turn.
+        """
+        tid = (thread_id or "").strip() or (self._get_override(auth) or "")
+        try:
+            self._auth.touch_presence(
+                auth.owner_ref,
+                auth.channel_id,
+                self._scope(auth),
+                thread_id=tid or None,
+            )
+        except Exception:
+            logger.exception(
+                "note_online failed owner=%s channel=%s thread=%s",
+                auth.owner_ref,
+                auth.channel_id,
+                tid,
+            )
+
+    def _scope(self, auth: AuthContext) -> str:
+        return (auth.thread_scope_id or auth.endpoint_id or "").strip() or auth.endpoint_id
+
+    def _get_override(self, auth: AuthContext) -> str | None:
+        return self._auth.get_endpoint_override(
+            auth.owner_ref, auth.channel_id, self._scope(auth)
+        )
+
+    def _set_override(self, auth: AuthContext, thread_id: str) -> None:
+        self._auth.set_endpoint_override(
+            auth.owner_ref, auth.channel_id, self._scope(auth), thread_id
+        )
+
+    def _clear_override(self, auth: AuthContext) -> None:
+        self._auth.clear_endpoint_override(
+            auth.owner_ref, auth.channel_id, self._scope(auth)
+        )
+
+    def _require_principal(self, principal_id: str):
+        principal = self._auth.get_principal(principal_id)
+        if principal is None or principal.status != "active":
+            raise AuthRequired("未登录")
+        return principal
+
+    @staticmethod
+    def _require_owned_thread(store: ThreadStore, thread_id: str) -> None:
+        meta = store.get_thread(thread_id)
+        if meta is None or meta.status != "open":
+            raise AuthError("THREAD_FORBIDDEN")

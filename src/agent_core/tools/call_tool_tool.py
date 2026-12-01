@@ -106,6 +106,32 @@ class CallToolTool(BaseTool):
         # 透传 __execution_context__，否则内层工具（如 create_subagent）无法获取
         # 调用方的 session_id，导致 parent_session_id 为空。
         exec_ctx = kwargs.get("__execution_context__")
+        turn_profile = (
+            exec_ctx.get("_turn_profile") if isinstance(exec_ctx, dict) else None
+        )
+        if turn_profile is not None:
+            if name in getattr(turn_profile, "deny_tools_extra", frozenset()):
+                return ToolResult(
+                    success=False,
+                    error="TURN_PROFILE_DENIED",
+                    message=f"权限拒绝：当前入口不允许工具 '{name}'",
+                )
+            if getattr(turn_profile, "block_side_effects", False):
+                from agent_core.thread.journal import tool_has_side_effect
+
+                inner_tool = self._registry.get(name)
+                inner_def = (
+                    inner_tool.get_definition()
+                    if inner_tool is not None
+                    and callable(getattr(inner_tool, "get_definition", None))
+                    else getattr(inner_tool, "definition", None)
+                )
+                if tool_has_side_effect(name, inner_def):
+                    return ToolResult(
+                        success=False,
+                        error="SIDE_EFFECTS_BLOCKED",
+                        message="权限拒绝：未绑定的外部身份不能执行副作用工具",
+                    )
         require_inner = isinstance(exec_ctx, dict) and bool(
             exec_ctx.get("require_tool_purpose")
         )

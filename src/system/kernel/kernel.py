@@ -176,9 +176,57 @@ class AgentKernel:
                     )
                     continue
 
+                turn_profile = getattr(agent, "_turn_profile", None)
+                if turn_profile is not None and action.tool_name in getattr(
+                    turn_profile, "deny_tools_extra", frozenset()
+                ):
+                    from agent_core.tools.base import ToolResult as _ToolResult
+
+                    denied_result = _ToolResult(
+                        success=False,
+                        data=None,
+                        message=f"权限拒绝：当前入口不允许工具 '{action.tool_name}'",
+                        error="TURN_PROFILE_DENIED",
+                    )
+                    action = await gen.asend(
+                        ToolResultEvent(
+                            tool_call_id=action.tool_call_id,
+                            result=denied_result,
+                        )
+                    )
+                    continue
+
                 # 优先使用 agent 自身的 per-session registry（已过 CoreProfile 过滤），
                 # 避免 call_tool 通过全局 registry 绕过权限限制。
                 agent_registry = getattr(agent, "_tool_registry", None) or self._tools
+                tool_impl = agent_registry.get(action.tool_name)
+                tool_definition = (
+                    tool_impl.get_definition()
+                    if tool_impl is not None
+                    and callable(getattr(tool_impl, "get_definition", None))
+                    else getattr(tool_impl, "definition", None)
+                )
+                from agent_core.thread.journal import tool_has_side_effect
+
+                is_side_effect = tool_has_side_effect(action.tool_name, tool_definition)
+                if turn_profile is not None and getattr(
+                    turn_profile, "block_side_effects", False
+                ) and is_side_effect:
+                    from agent_core.tools.base import ToolResult as _ToolResult
+
+                    denied_result = _ToolResult(
+                        success=False,
+                        data=None,
+                        message="权限拒绝：未绑定的外部身份不能执行副作用工具",
+                        error="SIDE_EFFECTS_BLOCKED",
+                    )
+                    action = await gen.asend(
+                        ToolResultEvent(
+                            tool_call_id=action.tool_call_id,
+                            result=denied_result,
+                        )
+                    )
+                    continue
                 parsed_args, parse_err = self._parse_arguments(action.arguments)
                 if parse_err is not None:
                     from agent_core.tools.base import ToolResult as _ToolResult
@@ -250,8 +298,10 @@ class AgentKernel:
                             "bash_workspace_admin": bash_workspace_admin,
                             "source": source,
                             "user_id": user_id,
+                            "os_user": str(getattr(agent, "_os_user", "") or "").strip(),
                             "session_id": getattr(agent, "_session_id", ""),
                             "parent_session_id": getattr(agent, "_parent_session_id", ""),
+                            "_turn_profile": turn_profile,
                         }
                         _jmo = getattr(agent, "_job_memory_owner", None)
                         if _jmo:
@@ -328,9 +378,36 @@ class AgentKernel:
                             else None
                         )
                         try:
-                            result = await agent_registry.execute(
-                                action.tool_name, **parsed_args
+                            from agent_core.thread.journal import (
+                                finish_tool_journal,
+                                replay_finished_tool,
                             )
+
+                            replayed = None
+                            try:
+                                replayed = replay_finished_tool(
+                                    agent, action.tool_name, parsed_args
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "AgentKernel: tool journal begin skipped tool=%s",
+                                    action.tool_name,
+                                    exc_info=True,
+                                )
+                            if replayed is not None:
+                                result = replayed
+                            else:
+                                result = await agent_registry.execute(
+                                    action.tool_name, **parsed_args
+                                )
+                                try:
+                                    finish_tool_journal(agent, result)
+                                except Exception:
+                                    logger.debug(
+                                        "AgentKernel: tool journal finish skipped tool=%s",
+                                        action.tool_name,
+                                        exc_info=True,
+                                    )
                         finally:
                             reset_review_chat(chat_token)
                         if not isinstance(getattr(result, "metadata", None), dict):
@@ -511,6 +588,7 @@ class AgentKernel:
                 wm.running_summary = cumulative
                 wm.compression_round = fold_before + 1
             cls._write_chapter_entry(agent, delta, round_no=fold_before + 1)
+            cls._record_thread_fold(agent, summary_msg["content"], fold_before + 1)
         else:
             ctx.messages = list(new_messages)
 
@@ -568,6 +646,25 @@ class AgentKernel:
         return (cumulative or full), (delta or cumulative or full)
 
     @classmethod
+    def _record_thread_fold(cls, agent: "AgentCore", summary: str, round_no: int) -> None:
+        """Write the fold into the open turn and a checkpoint before the turn commits."""
+        buffer = getattr(agent, "_turn_buffer", None)
+        if buffer is not None and hasattr(buffer, "add_fold"):
+            try:
+                buffer.add_fold(summary, round_no)
+            except Exception as exc:
+                logger.warning("AgentKernel: summary_fold buffer failed: %s", exc)
+        store = getattr(agent, "thread_store", None)
+        thread_id = getattr(agent, "thread_id", None)
+        build = getattr(agent, "build_thread_checkpoint", None)
+        if store is None or not thread_id or not callable(build):
+            return
+        try:
+            store.save_checkpoint(thread_id, build())
+        except Exception as exc:
+            logger.warning("AgentKernel: early checkpoint failed: %s", exc)
+
+    @classmethod
     def _write_chapter_entry(
         cls, agent: "AgentCore", delta: str, *, round_no: int
     ) -> None:
@@ -583,7 +680,10 @@ class AgentKernel:
             if (getattr(profile, "mode", None) or "full") != "full":
                 return
             session_id = getattr(agent, "_session_id", "") or ""
-            if session_id.startswith("cron:"):
+            if (
+                session_id.startswith("cron:")
+                or getattr(agent, "_thread_kind", None) == "cron"
+            ):
                 return
             mem_cfg = getattr(getattr(agent, "_config", None), "memory", None)
             if not getattr(mem_cfg, "recent_topic_write_on_compress", True):

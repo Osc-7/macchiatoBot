@@ -337,7 +337,7 @@ def list_feishu_push_watch_targets() -> List[Dict[str, Any]]:
             continue
         cid = str(w.metadata.get("feishu_chat_id") or "").strip()
         sid = str(w.session_id or "").strip()
-        if not cid or not sid.startswith("feishu:"):
+        if not cid or not sid.startswith(("feishu:", "thread:")):
             continue
         key = (sid, cid)
         if key in seen:
@@ -651,7 +651,45 @@ def deliver_wake_via_inject(
     if core_pool is None:
         core_pool = get_notify_dependencies().get("core_pool")
 
+    from system.automation.thread_session import (
+        deliver_thread_inbox,
+        is_thread_session,
+        wake_thread_inbox_if_pending,
+    )
+
+    if not _wake_still_actionable(wake, core_pool):
+        if wid:
+            _mark_fired(wid)
+        logger.info(
+            "agent_wake: skip stale wake session=%s wake=%s label=%r",
+            sid,
+            wid or "?",
+            wake.get("label"),
+        )
+        return False
+
+    inbox_ok = False
+    if is_thread_session(sid):
+        inbox_ok = deliver_thread_inbox(
+            sid,
+            kind="agent_wake",
+            payload={
+                "wake_id": wid,
+                "label": wake.get("label"),
+                "source": wake.get("source") or "cli",
+                "user_id": wake.get("user_id") or "root",
+                "text": body,
+            },
+            wake=True,
+            dedupe_key=f"agent_wake:{wid}" if wid else None,
+            text=body,
+        )
+
     if scheduler is None:
+        if inbox_ok:
+            if wid:
+                _mark_fired(wid)
+            return True
         logger.warning(
             "agent_wake: scheduler not set, cannot inject session=%s wake=%s",
             sid,
@@ -667,16 +705,42 @@ def deliver_wake_via_inject(
         except (TypeError, ValueError):
             inflight = 0
 
-    if not _wake_still_actionable(wake, core_pool):
+    if is_thread_session(sid) and inbox_ok:
+        wake_meta = (
+            wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
+        )
+        chat_hint = str(wake_meta.get("feishu_chat_id") or "").strip() or None
+        # 事件已经持久化写入 Thread inbox；无论当前是否空闲或是否被去重，
+        # 都必须立即标为 fired，避免每 3 秒无限重扫同一 wake_id 刷屏告警。
         if wid:
             _mark_fired(wid)
-        logger.info(
-            "agent_wake: skip stale wake session=%s wake=%s label=%r",
+        if inflight > 0:
+            logger.info(
+                "agent_wake: thread inbox only session=%s wake=%s inflight=%d",
+                sid,
+                wid or "?",
+                inflight,
+            )
+            return True
+        woke = wake_thread_inbox_if_pending(
+            sid,
+            scheduler=scheduler,
+            core_pool=core_pool,
+            chat_id_hint=chat_hint,
+        )
+        if woke:
+            logger.info(
+                "agent_wake: thread inbox wake session=%s wake=%s",
+                sid,
+                wid or "?",
+            )
+            return True
+        logger.debug(
+            "agent_wake: thread inbox persisted without immediate wake session=%s wake=%s",
             sid,
             wid or "?",
-            wake.get("label"),
         )
-        return False
+        return True
 
     if inflight > 0:
         if wid:
@@ -718,9 +782,10 @@ def deliver_wake_via_inject(
         metadata=inject_md,
     )
     logger.info(
-        "agent_wake: delivered session=%s wake=%s staged=false",
+        "agent_wake: delivered session=%s wake=%s inbox=%s staged=false",
         sid,
         wid or "?",
+        inbox_ok,
     )
     try:
         scheduler.inject_turn(request)
@@ -728,7 +793,7 @@ def deliver_wake_via_inject(
         logger.warning("agent_wake: inject_turn failed session=%s: %s", sid, exc)
         if wid:
             _reset_staged(wid)
-        return False
+        return inbox_ok
 
     if wid:
         _mark_staged(wid)

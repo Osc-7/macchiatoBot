@@ -237,6 +237,12 @@ def _infer_memory_owner_from_session_id(session_id: str) -> tuple[str, str]:
     记忆 user_id 取 open_id/chat_id，不含 ``user:`` 前缀与时间戳后缀。
     """
     sid = (session_id or "").strip()
+    if sid.startswith("thread:"):
+        from system.automation.thread_session import parse_thread_session_id
+
+        parsed = parse_thread_session_id(sid)
+        if parsed is not None:
+            return "principal", parsed[0]
     if sid.startswith("sub:"):
         return "subagent", sid[4:]
     if sid.startswith("feishu:"):
@@ -974,15 +980,115 @@ class KernelScheduler:
                     # frontend_id=P2P 标签仅为投递语义，不得作为 mem_source（见 memory_owner_for_kernel_acquire）。
                     md = request.metadata if isinstance(request.metadata, dict) else {}
                     mo_raw = str(md.get("memory_owner") or "").strip()
+                    thread_memory_owner_dir = str(
+                        md.get("_memory_owner_dir") or ""
+                    ).strip()
+                    principal_os_user = str(md.get("_principal_os_user") or "").strip()
                     profile = request.profile
                     mem_source, mem_user_id = memory_owner_for_kernel_acquire(request)
 
+                    acquire_kwargs = {
+                        "source": mem_source,
+                        "user_id": mem_user_id,
+                        "profile": profile,
+                    }
+                    if thread_memory_owner_dir:
+                        acquire_kwargs["memory_owner_dir"] = thread_memory_owner_dir
+                    if principal_os_user:
+                        acquire_kwargs["os_user"] = principal_os_user
                     agent = await self._core_pool.acquire(
                         request.session_id,
-                        source=mem_source,
-                        user_id=mem_user_id,
-                        profile=profile,
+                        **acquire_kwargs,
                     )
+                    # Endpoint-managed turns carry a ThreadStore and a durable
+                    # turn fence through daemon-local metadata. Attach that
+                    # state before prepare_turn so the user message and every
+                    # tool result enter the same TurnBuffer.
+                    thread_store = md.pop("_thread_store", None)
+                    thread_commit_sink = md.pop("_thread_commit_sink", None)
+                    md.pop("_memory_owner_dir", None)
+                    md.pop("_principal_os_user", None)
+                    thread_id = str(md.pop("_thread_id", "") or "").strip()
+                    thread_owner_ref = str(
+                        md.pop("_thread_owner_ref", "") or mem_user_id or ""
+                    ).strip()
+                    thread_turn_id = md.pop("_thread_turn_id", None)
+                    thread_base_seq = md.pop("_thread_base_seq", None)
+                    thread_profile = md.pop("_thread_profile", None)
+                    auto_thread_fence = False
+                    if thread_store is None or not thread_id:
+                        from system.automation.thread_session import (
+                            begin_injected_thread_turn,
+                            parse_thread_session_id,
+                            resolve_thread_store,
+                        )
+
+                        parsed_thread = parse_thread_session_id(session_id)
+                        if parsed_thread is not None:
+                            auto_owner, auto_thread_id = parsed_thread
+                            auto_store = resolve_thread_store(auto_owner)
+                            if auto_store is not None:
+                                thread_store = auto_store
+                                thread_id = auto_thread_id
+                                thread_owner_ref = thread_owner_ref or auto_owner
+                                turn_record, thread_base_seq = begin_injected_thread_turn(
+                                    thread_store,
+                                    thread_id,
+                                    request.text,
+                                    source=str(md.get("source") or "system"),
+                                    frontend_id=str(request.frontend_id or ""),
+                                )
+                                thread_turn_id = turn_record.turn_id
+                                auto_thread_fence = True
+                                setattr(agent, "_auto_thread_fence", True)
+                    if thread_store is not None and thread_id:
+                        from dataclasses import replace
+
+                        from agent_core.thread.context_builder import ContextBuilder
+                        from agent_core.thread.runtime import _swap_chat_tools
+
+                        current_thread_id = str(
+                            getattr(agent, "thread_id", None)
+                            or getattr(agent, "_thread_id", "")
+                            or ""
+                        )
+                        if (
+                            getattr(agent, "thread_store", None) is not thread_store
+                            or current_thread_id != thread_id
+                        ):
+                            state = thread_store.load_state(thread_id)
+                            checkpoint = state.checkpoint
+                            messages = ContextBuilder().build(state)
+                            agent.restore_from_thread_checkpoint(
+                                replace(
+                                    checkpoint,
+                                    thread_id=thread_id,
+                                    recent_messages=messages,
+                                )
+                            )
+                            agent._thread_store = thread_store
+                            agent._thread_id = thread_id
+                            agent._thread_kind = state.thread.kind
+                            agent._owner_ref = thread_owner_ref or mem_user_id
+                            _swap_chat_tools(agent, thread_store)
+                        elif not getattr(agent, "_thread_kind", None):
+                            meta = thread_store.get_thread(thread_id)
+                            if meta is not None:
+                                agent._thread_kind = meta.kind
+                        agent._turn_profile = thread_profile
+                        agent._thread_content_refs = list(
+                            md.get("content_refs") or []
+                        )
+                        agent.begin_thread_turn(
+                            turn_id=int(thread_turn_id),
+                            base_seq=int(thread_base_seq),
+                            author_ref=str(md.pop("_thread_author_ref", "") or "")
+                            or None,
+                            channel_id=str(md.pop("_thread_channel_id", "") or "")
+                            or None,
+                            endpoint_id=str(md.pop("_thread_endpoint_id", "") or "")
+                            or None,
+                        )
                     # 供工具层解析 MEMORY.md / 与任务 owner 对齐（即使 agent._source 曾为 cron:job）
                     setattr(agent, "_job_memory_owner", mo_raw or None)
                     # cron evict 摘要 opt-in 标志（core_pool.evict 读取；默认 cron 不写 recent_topic）
@@ -1121,6 +1227,76 @@ class KernelScheduler:
 
                     # 后处理
                     await agent._finalize_turn(run_result)
+
+                    if thread_store is not None and thread_id:
+                        from agent_core.thread.models import ThreadConflict
+                        from system.automation.thread_coordinator import CommitPayload
+
+                        checkpoint = agent.build_thread_checkpoint()
+                        events = agent.drain_thread_events()
+                        consumed_inbox_ids = list(
+                            getattr(agent, "_consumed_inbox_ids", []) or []
+                        )
+                        setattr(agent, "_consumed_inbox_ids", [])
+                        payload = CommitPayload(
+                            events=events,
+                            checkpoint=checkpoint,
+                            consumed_inbox_ids=consumed_inbox_ids,
+                            output_text=run_result.output_text,
+                        )
+                        # NEVER put CommitPayload into run_result.metadata:
+                        # OutputBus fans out run_result.metadata to JSON push
+                        # queues (poll_frontend_push), where non-JSON objects
+                        # crash serialization and drop the frontend connection.
+                        if callable(thread_commit_sink):
+                            thread_commit_sink(payload)
+                        elif isinstance(thread_commit_sink, list):
+                            thread_commit_sink.append(payload)
+                        if auto_thread_fence:
+                            try:
+                                try:
+                                    thread_store.commit_turn(
+                                        thread_id,
+                                        int(thread_turn_id),
+                                        base_seq=int(thread_base_seq),
+                                        events=payload.events,
+                                        checkpoint=payload.checkpoint,
+                                        consumed_inbox_ids=payload.consumed_inbox_ids,
+                                    )
+                                except ThreadConflict as conflict_exc:
+                                    if "head 已变化" not in str(conflict_exc):
+                                        raise
+                                    refreshed = thread_store.refresh_running_base_seq(
+                                        thread_id, int(thread_turn_id)
+                                    )
+                                    thread_store.commit_turn(
+                                        thread_id,
+                                        int(thread_turn_id),
+                                        base_seq=refreshed,
+                                        events=payload.events,
+                                        checkpoint=payload.checkpoint,
+                                        consumed_inbox_ids=payload.consumed_inbox_ids,
+                                    )
+                            except Exception:
+                                logger.exception(
+                                    "KernelScheduler: auto thread commit failed "
+                                    "session=%s thread=%s turn=%s",
+                                    session_id,
+                                    thread_id,
+                                    thread_turn_id,
+                                )
+                                try:
+                                    thread_store.mark_turn(
+                                        thread_id,
+                                        int(thread_turn_id),
+                                        "failed",
+                                        error="auto commit failed",
+                                    )
+                                except Exception:
+                                    logger.debug(
+                                        "KernelScheduler: mark auto turn failed",
+                                        exc_info=True,
+                                    )
 
                     # Core 级生命周期日志：记录本轮输出（正常路径）
                     if core_logger is not None:
@@ -1290,6 +1466,11 @@ class KernelScheduler:
                         session_id,
                         exc,
                     )
+                # Note: Thread inbox wakes are intentionally NOT triggered here.
+                # For Coordinator-managed turns, KernelScheduler.finally runs
+                # BEFORE ThreadCoordinator._worker calls store.commit_turn(), so
+                # waking here would race with stale base_seq. Post-commit wake
+                # lives strictly inside ThreadCoordinator._worker's finally.
                 # 仅当无在途且无排队时清除 cancel（避免仍在队列中的请求被误放行）
                 self._maybe_clear_cancelled(session_id)
 

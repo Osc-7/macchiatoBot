@@ -263,6 +263,14 @@ async def test_feishu_push_watch_file(tmp_path, monkeypatch):
     assert len(loaded) == 1
     assert loaded[0]["session_id"] == "feishu:user:ou_x:99"
     assert (_automation_base_dir() / "feishu_wake_push_watch.json").is_file()
+    register_wake(
+        session_id="thread:p_1:t_1",
+        fire_at=time.time() + 3600,
+        message="thread later",
+        metadata={"feishu_chat_id": "oc_thread"},
+    )
+    thread_targets = list_feishu_push_watch_targets()
+    assert any(item.get("session_id") == "thread:p_1:t_1" for item in thread_targets)
 
 
 async def test_session_has_deferred_agent_wake_ignores_goal_check() -> None:

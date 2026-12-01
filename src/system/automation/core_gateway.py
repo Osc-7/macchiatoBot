@@ -26,6 +26,109 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def _thread_store_for_session(session_id: str):
+    from pathlib import Path
+
+    from agent_core.thread.store import ThreadStore
+    from system.automation.auth.store import AuthStore, default_auth_db_path
+    from system.automation.thread_session import parse_thread_session_id
+
+    parsed = parse_thread_session_id(session_id)
+    if parsed is None:
+        return None, None
+    owner, thread_id = parsed
+    auth = AuthStore(default_auth_db_path())
+    try:
+        owner_obj = auth.get_owner(owner)
+        memory_dir = owner_obj.memory_dir if owner_obj is not None else ""
+    finally:
+        auth.close()
+    if not memory_dir:
+        return None, thread_id
+    return ThreadStore(str(Path(memory_dir) / "threads.db"), owner), thread_id
+
+
+def _sanitize_json_value(value: Any, *, _depth: int = 0) -> Any:
+    """Recursively ensure push metadata is strictly JSON-serializable."""
+    if _depth > 8:
+        return str(value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key = str(k)
+            if key.startswith("_"):
+                continue
+            out[key] = _sanitize_json_value(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item, _depth=_depth + 1) for item in value]
+    return str(value)
+
+
+def sanitize_push_metadata(raw: Any) -> Dict[str, Any]:
+    """Strip internal ``_``-prefixed keys and non-JSON objects before push queue."""
+    if not isinstance(raw, dict):
+        return {}
+    return _sanitize_json_value(raw, _depth=0)
+
+
+def _persist_thread_remote_workspace(
+    session_id: str, snapshot: Optional[Dict[str, Any]]
+) -> None:
+    from system.automation.auth.store import AuthStore, default_auth_db_path
+    from system.automation.thread_session import parse_thread_session_id
+
+    parsed = parse_thread_session_id(session_id)
+    if parsed is None:
+        return
+    owner, _tid = parsed
+    auth = AuthStore(default_auth_db_path())
+    try:
+        if snapshot:
+            auth.set_remote_workspace(owner, snapshot)
+        else:
+            auth.clear_remote_workspace(owner)
+    except Exception:
+        logger.debug("persist thread remote workspace skipped owner=%s", owner, exc_info=True)
+    finally:
+        auth.close()
+
+
+def _persist_thread_runtime_pref(
+    session_id: str,
+    *,
+    approvals_reviewer: str | None = None,
+    approval_bypass: bool | None = None,
+) -> None:
+    store, thread_id = _thread_store_for_session(session_id)
+    if store is None or not thread_id:
+        return
+    try:
+        store.set_runtime_prefs(
+            thread_id,
+            approvals_reviewer=approvals_reviewer,
+            approval_bypass=approval_bypass,
+            update_reviewer=approvals_reviewer is not None,
+            update_bypass=approval_bypass is not None,
+        )
+    finally:
+        store.close()
+
+
+def _saved_thread_runtime_pref(session_id: str) -> tuple[str | None, bool | None]:
+    store, thread_id = _thread_store_for_session(session_id)
+    if store is None or not thread_id:
+        return None, None
+    try:
+        return store.get_runtime_prefs(thread_id)
+    except Exception:
+        return None, None
+    finally:
+        store.close()
+
 _PUSH_BUFFER_MAXLEN = 50
 # 前端确认送达前，结果留在队列里。连续放弃或发送失败超过这么多次后丢弃，避免一条坏消息堵住后面的。
 _PUSH_SEND_ATTEMPT_LIMIT = 30
@@ -288,10 +391,25 @@ class AutomationCoreGateway:
         """OutputBus listener 回调：跳过 submit 路径结果，缓冲其余结果供 poll_push_result 消费。"""
         if request_id in self._pending_submits:
             return
+        self.enqueue_push_result(session_id, request_id, result)
+
+    def enqueue_push_result(
+        self, session_id: str, request_id: str, result: AgentRunResult
+    ) -> None:
+        """将已清理的推送结果放入前端输出队列（保证 metadata 严格可 JSON 序列化）。"""
+        sanitized = AgentRunResult(
+            output_text=getattr(result, "output_text", "") or "",
+            metadata=sanitize_push_metadata(getattr(result, "metadata", None)),
+            attachments=(
+                list(getattr(result, "attachments", []) or [])
+                if isinstance(getattr(result, "attachments", None), list)
+                else []
+            ),
+        )
         if session_id not in self._push_buffers:
             self._push_buffers[session_id] = deque(maxlen=_PUSH_BUFFER_MAXLEN)
         self._push_buffers[session_id].append(
-            _QueuedPush(request_id=request_id, result=result)
+            _QueuedPush(request_id=request_id, result=sanitized)
         )
         logger.debug(
             "gateway: buffered output session_id=%s request_id=%s buf_size=%d",
@@ -328,8 +446,15 @@ class AutomationCoreGateway:
 
     @staticmethod
     def frontend_of_session(session_id: str) -> str:
-        """会话属于哪个前端：session_id 的第一段，如 feishu、shuiyuan、cli。"""
+        """会话属于哪个前端：session_id 的第一段，如 feishu、shuiyuan、cli。
+
+        ``thread:`` 会话按注册的 channel 路由推送；未注册时默认 cli。
+        """
         sid = (session_id or "").strip()
+        if sid.startswith("thread:"):
+            from system.automation.thread_session import channel_of_thread_session
+
+            return channel_of_thread_session(sid) or "cli"
         head, sep, _rest = sid.partition(":")
         return head if sep else ""
 
@@ -468,6 +593,58 @@ class AutomationCoreGateway:
         metadata = dict(agent_input.metadata)
         metadata.setdefault("source", self._source)
         metadata.setdefault("user_id", self._owner_id)
+        # thread: 会话优先用 Principal/Space owner_ref 作为记忆与 user_id。
+        if str(session_id or "").startswith("thread:"):
+            from system.automation.thread_session import parse_thread_session_id
+
+            parsed = parse_thread_session_id(session_id)
+            if parsed is not None:
+                owner_ref, _thread_id = parsed
+                metadata.setdefault("memory_owner", owner_ref)
+                metadata["user_id"] = owner_ref
+                if not str(metadata.get("source") or "").strip():
+                    metadata["source"] = "cli"
+                # 若上游未带 Principal Linux 身份，尽量从 AuthStore 补齐。
+                if not str(metadata.get("_principal_os_user") or "").strip():
+                    try:
+                        from system.automation.auth.store import AuthStore
+                        import os
+                        from pathlib import Path
+
+                        auth_db = os.environ.get("MACCHIATO_AUTH_DB", "").strip()
+                        if not auth_db:
+                            test_dir = os.environ.get(
+                                "SCHEDULE_AGENT_TEST_DATA_DIR", ""
+                            ).strip()
+                            if test_dir:
+                                auth_db = str(Path(test_dir) / "auth" / "principals.db")
+                        if not auth_db:
+                            auth_db = "data/auth/principals.db"
+                        store = AuthStore(auth_db)
+                        try:
+                            principal = store.get_principal(owner_ref)
+                            if principal is not None:
+                                metadata["_principal_os_user"] = (
+                                    store.resolve_principal_os_user(principal)
+                                )
+                                metadata.setdefault(
+                                    "_memory_owner_dir", principal.memory_dir
+                                )
+                            else:
+                                space = store.get_space(owner_ref)
+                                if space is not None:
+                                    metadata["_principal_os_user"] = space.os_user
+                                    metadata.setdefault(
+                                        "_memory_owner_dir", space.memory_dir
+                                    )
+                        finally:
+                            store.close()
+                    except Exception:
+                        logger.debug(
+                            "gateway: principal os_user lookup failed session=%s",
+                            session_id,
+                            exc_info=True,
+                        )
         if hooks is not None:
             metadata["_hooks"] = hooks
 
@@ -1147,6 +1324,30 @@ class AutomationCoreGateway:
                 return 0
         return 0
 
+    async def _acquire_keeping_owner(
+        self, sid: str, *, profile: Any = None, create_if_missing: bool = True
+    ) -> Any:
+        """沿用已加载 Core 或 session_id 推断的 source/user，避免用 daemon 的 cli/root 覆盖 Thread。"""
+        from system.kernel.scheduler import _infer_memory_owner_from_session_id
+
+        pool = self._kernel_scheduler.core_pool
+        entry = pool.get_entry(sid)
+        agent = getattr(entry, "agent", None) if entry is not None else None
+        if agent is not None:
+            source = str(getattr(agent, "_source", "") or "").strip() or self._source
+            user_id = str(getattr(agent, "_user_id", "") or "").strip() or self._owner_id
+        else:
+            inferred_s, inferred_u = _infer_memory_owner_from_session_id(sid)
+            source = inferred_s or self._source
+            user_id = inferred_u or self._owner_id
+        return await pool.acquire(
+            sid,
+            source=source,
+            user_id=user_id,
+            create_if_missing=create_if_missing,
+            profile=profile,
+        )
+
     async def set_dangerous_mode(
         self,
         *,
@@ -1160,26 +1361,15 @@ class AutomationCoreGateway:
 
         pool = self._kernel_scheduler.core_pool
         # 先确保该 session 已按原有策略加载（含 checkpoint 恢复），避免覆盖既有 profile。
-        await pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=None,
-        )
+        await self._acquire_keeping_owner(sid, profile=None)
         entry = pool.get_entry(sid)
         if entry is None or getattr(entry, "profile", None) is None:
             raise RuntimeError(f"session profile not found: {sid}")
         profile = replace(entry.profile, approval_bypass_enabled=bool(enabled))
+        _persist_thread_runtime_pref(sid, approval_bypass=bool(enabled))
 
         # 热更新该 session 的 profile，仅变更危险放行位。
-        await pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=profile,
-        )
+        await self._acquire_keeping_owner(sid, profile=profile)
         await self.mark_activity(sid)
         return {
             "session_id": sid,
@@ -1198,6 +1388,10 @@ class AutomationCoreGateway:
         enabled = False
         if entry is not None and getattr(entry, "profile", None) is not None:
             enabled = bool(getattr(entry.profile, "approval_bypass_enabled", False))
+        else:
+            _saved_reviewer, saved_bypass = _saved_thread_runtime_pref(sid)
+            if saved_bypass is not None:
+                enabled = bool(saved_bypass)
         return {"session_id": sid, "dangerous_mode_enabled": enabled}
 
     async def set_review_mode(
@@ -1213,25 +1407,13 @@ class AutomationCoreGateway:
         sid = (session_id or self._active_session_id or "").strip()
         if not sid:
             raise ValueError("session_id 不能为空")
-        pool = self._kernel_scheduler.core_pool
-        await pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=None,
-        )
-        entry = pool.get_entry(sid)
+        await self._acquire_keeping_owner(sid, profile=None)
+        entry = self._kernel_scheduler.core_pool.get_entry(sid)
         if entry is None or getattr(entry, "profile", None) is None:
             raise RuntimeError(f"session profile not found: {sid}")
         profile = replace(entry.profile, approvals_reviewer=reviewer)
-        await pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=profile,
-        )
+        _persist_thread_runtime_pref(sid, approvals_reviewer=reviewer)
+        await self._acquire_keeping_owner(sid, profile=profile)
         await self.mark_activity(sid)
         return self.get_review_mode_status(session_id=sid)
 
@@ -1245,7 +1427,10 @@ class AutomationCoreGateway:
             raise ValueError("session_id 不能为空")
         entry = self._kernel_scheduler.core_pool.get_entry(sid)
         profile = getattr(entry, "profile", None) if entry is not None else None
+        saved_reviewer, saved_bypass = _saved_thread_runtime_pref(sid)
         reviewer = getattr(profile, "approvals_reviewer", None) if profile else None
+        if saved_reviewer in ("user", "auto_review"):
+            reviewer = saved_reviewer
         if reviewer not in ("user", "auto_review"):
             from agent_core.config import get_config
 
@@ -1256,6 +1441,8 @@ class AutomationCoreGateway:
             if profile
             else False
         )
+        if saved_bypass is not None:
+            yolo = saved_bypass
         effective = "yolo" if yolo else ("auto" if reviewer == "auto_review" else "ask")
         return {
             "session_id": sid,
@@ -1350,12 +1537,8 @@ class AutomationCoreGateway:
         agent = None
         mcp_line = None
         try:
-            agent = await self._kernel_scheduler.core_pool.acquire(
-                sid,
-                source=self._source,
-                user_id=self._owner_id,
-                create_if_missing=True,
-                profile=None,
+            agent = await self._acquire_keeping_owner(
+                sid, profile=None, create_if_missing=True
             )
             from agent_core.remote.mcp_lifecycle import (
                 after_remote_workspace_activated,
@@ -1379,12 +1562,8 @@ class AutomationCoreGateway:
         )
         try:
             if agent is None:
-                agent = await self._kernel_scheduler.core_pool.acquire(
-                    sid,
-                    source=self._source,
-                    user_id=self._owner_id,
-                    create_if_missing=True,
-                    profile=None,
+                agent = await self._acquire_keeping_owner(
+                    sid, profile=None, create_if_missing=True
                 )
             await append_workspace_switch_notice_async(agent, notice, persist=True)
         except Exception:
@@ -1393,6 +1572,9 @@ class AutomationCoreGateway:
                 sid,
                 exc_info=True,
             )
+        from agent_core.remote.workspace_state import snapshot_remote_workspace
+
+        _persist_thread_remote_workspace(sid, snapshot_remote_workspace(sid))
         from agent_core.remote.workspace_notice import (
             format_frontend_remote_switch_message,
             notify_workspace_switch_frontend,
@@ -1441,12 +1623,8 @@ class AutomationCoreGateway:
         self._reject_workspace_switch(sid)
         agent = None
         try:
-            agent = await self._kernel_scheduler.core_pool.acquire(
-                sid,
-                source=self._source,
-                user_id=self._owner_id,
-                create_if_missing=False,
-                profile=None,
+            agent = await self._acquire_keeping_owner(
+                sid, profile=None, create_if_missing=False
             )
         except Exception:
             agent = None
@@ -1455,6 +1633,7 @@ class AutomationCoreGateway:
         await before_remote_workspace_released(agent, session_id=sid)
 
         old = release_remote_workspace(sid)
+        _persist_thread_remote_workspace(sid, None)
         if old is not None:
             try:
                 await get_remote_worker_registry().close_workspace(
@@ -1471,12 +1650,8 @@ class AutomationCoreGateway:
             notice = format_local_workspace_switch_notice(previous=old)
             try:
                 if agent is None:
-                    agent = await self._kernel_scheduler.core_pool.acquire(
-                        sid,
-                        source=self._source,
-                        user_id=self._owner_id,
-                        create_if_missing=True,
-                        profile=None,
+                    agent = await self._acquire_keeping_owner(
+                        sid, profile=None, create_if_missing=True
                     )
                 await append_workspace_switch_notice_async(agent, notice, persist=True)
             except Exception:
@@ -1513,12 +1688,8 @@ class AutomationCoreGateway:
         from agent_core.mcp.session_overlay import get_mcp_session_overlay
 
         sid = session_id or self._active_session_id
-        agent = await self._kernel_scheduler.core_pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=None,
+        agent = await self._acquire_keeping_owner(
+            sid, profile=None, create_if_missing=True
         )
         rows = get_mcp_session_overlay().list_declared(agent)
         return {
@@ -1545,12 +1716,8 @@ class AutomationCoreGateway:
         name = (server_name or "").strip()
         if not name:
             raise ValueError("server_name 不能为空")
-        agent = await self._kernel_scheduler.core_pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=None,
+        agent = await self._acquire_keeping_owner(
+            sid, profile=None, create_if_missing=True
         )
         row = await get_mcp_session_overlay().attach(agent, name, session_id=sid)
         return {
@@ -1569,12 +1736,8 @@ class AutomationCoreGateway:
         name = (server_name or "").strip()
         if not name:
             raise ValueError("server_name 不能为空")
-        agent = await self._kernel_scheduler.core_pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=None,
+        agent = await self._acquire_keeping_owner(
+            sid, profile=None, create_if_missing=True
         )
         row = await get_mcp_session_overlay().detach(agent, name, session_id=sid)
         return {
@@ -1593,12 +1756,8 @@ class AutomationCoreGateway:
         name = (server_name or "").strip()
         if not name:
             raise ValueError("server_name 不能为空")
-        agent = await self._kernel_scheduler.core_pool.acquire(
-            sid,
-            source=self._source,
-            user_id=self._owner_id,
-            create_if_missing=True,
-            profile=None,
+        agent = await self._acquire_keeping_owner(
+            sid, profile=None, create_if_missing=True
         )
         row = await get_mcp_session_overlay().reload(agent, name, session_id=sid)
         return {
@@ -1740,14 +1899,15 @@ class AutomationCoreGateway:
             profile = getattr(agent, "_core_profile", None)
             roots = resolve_skills_roots(
                 agent.config,
-                source=mem_source,
-                user_id=mem_user_id,
+                source=str(getattr(agent, "_source", "") or mem_source),
+                user_id=str(getattr(agent, "_user_id", "") or mem_user_id),
                 profile=profile,
                 bash_workspace_admin=(
                     bool(getattr(profile, "bash_workspace_admin", False))
                     if profile is not None
                     else None
                 ),
+                os_user=getattr(agent, "_os_user", None),
             )
             enabled = list(getattr(agent.config.skills, "enabled", None) or [])
             index = _format_skills_index(enabled, skill_roots=roots).strip()

@@ -345,7 +345,14 @@ async def _run_subagent_task(
     )
     try:
         # 让子 Agent 的权限审批可直接回到父会话的人类前端（如飞书卡片）。
-        if parent_session_id.startswith("feishu:"):
+        is_feishu_parent = parent_session_id.startswith("feishu:")
+        if not is_feishu_parent and parent_session_id.startswith("thread:"):
+            from system.automation.thread_session import channel_of_thread_session
+
+            is_feishu_parent = (
+                channel_of_thread_session(parent_session_id) == "feishu"
+            )
+        if is_feishu_parent:
             from frontend.feishu.feishu_turn_hooks import (
                 resolve_feishu_chat_id_for_session,
             )
@@ -395,8 +402,8 @@ async def _run_subagent_task(
 
                 sub_agent = await core_pool.acquire(
                     sub_session_id,
-                    source=parent_source or "subagent",
-                    user_id=parent_user_id or "default",
+                    source="subagent",
+                    user_id=subagent_id,
                     create_if_missing=True,
                     profile=profile,
                 )
@@ -581,6 +588,40 @@ async def _run_subagent_task(
 # ---------------------------------------------------------------------------
 
 
+def _open_subagent_thread(
+    parent_session_id: str, subagent_id: str, task: str
+) -> str | None:
+    """Record a job Thread under a parent chat Thread. Core id stays ``sub:``."""
+    try:
+        from system.automation.thread_session import (
+            parse_thread_session_id,
+            resolve_thread_store,
+        )
+
+        parsed = parse_thread_session_id(parent_session_id)
+        if parsed is None:
+            return None
+        owner_ref, parent_thread_id = parsed
+        store = resolve_thread_store(owner_ref)
+        if store is None:
+            return None
+        title = (task or subagent_id).strip().replace("\n", " ")[:80]
+        child = store.open_child_thread(
+            parent_thread_id=parent_thread_id,
+            kind="job",
+            title=title or subagent_id,
+            legacy_session_id=f"sub:{subagent_id}",
+        )
+        return child.thread_id
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "create_subagent: child thread skipped parent=%s: %s",
+            parent_session_id,
+            exc,
+        )
+        return None
+
+
 class CreateSubagentTool(BaseTool):
     """创建单个子 Agent 异步执行任务，立即返回 subagent_id。"""
 
@@ -712,12 +753,16 @@ class CreateSubagentTool(BaseTool):
 
         subagent_id = str(uuid.uuid4())[:12]
         sub_session_id = f"sub:{subagent_id}"
+        child_thread_id = _open_subagent_thread(
+            parent_session_id, subagent_id, task
+        )
 
         info = self._core_pool.register_sub(
             sub_session_id=sub_session_id,
             parent_session_id=parent_session_id,
             task_description=task,
         )
+        info.child_thread_id = child_thread_id
 
         bg = asyncio.create_task(
             _run_subagent_task(
@@ -886,6 +931,9 @@ class CreateParallelSubagentsTool(BaseTool):
 
             subagent_id = str(uuid.uuid4())[:12]
             sub_session_id = f"sub:{subagent_id}"
+            child_thread_id = _open_subagent_thread(
+                parent_session_id, subagent_id, task_desc
+            )
             allowed_tools = item.get("allowed_tools")
             context = item.get("context")
 
@@ -901,6 +949,7 @@ class CreateParallelSubagentsTool(BaseTool):
                 parent_session_id=parent_session_id,
                 task_description=task_desc,
             )
+            info.child_thread_id = child_thread_id
 
             bg = asyncio.create_task(
                 _run_subagent_task(
@@ -1128,7 +1177,40 @@ class SendMessageToAgentTool(BaseTool):
             reply_waiter = self._scheduler.register_p2p_reply_waiter(message_id)
 
         try:
-            self._scheduler.inject_turn(request)
+            from system.automation.thread_session import (
+                deliver_thread_inbox,
+                is_thread_session,
+                wake_thread_inbox_if_pending,
+            )
+
+            if is_thread_session(target_session_id):
+                inbox_ok = deliver_thread_inbox(
+                    target_session_id,
+                    kind="p2p",
+                    payload={
+                        "message_id": message_id,
+                        "sender_session": sender_session_id,
+                        "message_type": msg_type,
+                        "require_reply": require_reply,
+                        "text": inject_text,
+                    },
+                    wake=True,
+                    dedupe_key=f"p2p:{message_id}",
+                    text=inject_text,
+                )
+                if not inbox_ok:
+                    self._scheduler.inject_turn(request)
+                else:
+                    from agent_core.tools.bash_job_notify import get_notify_dependencies
+
+                    deps = get_notify_dependencies()
+                    wake_thread_inbox_if_pending(
+                        target_session_id,
+                        scheduler=deps.get("scheduler") or self._scheduler,
+                        core_pool=deps.get("core_pool"),
+                    )
+            else:
+                self._scheduler.inject_turn(request)
         except Exception as exc:
             if reply_waiter is not None:
                 self._scheduler.cancel_p2p_reply_waiter(message_id)
@@ -1340,7 +1422,40 @@ class ReplyToMessageTool(BaseTool):
             )
 
         try:
-            self._scheduler.inject_turn(request)
+            from system.automation.thread_session import (
+                deliver_thread_inbox,
+                is_thread_session,
+                wake_thread_inbox_if_pending,
+            )
+
+            if is_thread_session(sender_session_id):
+                inbox_ok = deliver_thread_inbox(
+                    sender_session_id,
+                    kind="p2p",
+                    payload={
+                        "message_id": reply_message_id,
+                        "sender_session": my_session_id,
+                        "message_type": "reply",
+                        "correlation_id": correlation_id,
+                        "text": inject_text,
+                    },
+                    wake=True,
+                    dedupe_key=f"p2p:{reply_message_id}",
+                    text=inject_text,
+                )
+                if not inbox_ok:
+                    self._scheduler.inject_turn(request)
+                else:
+                    from agent_core.tools.bash_job_notify import get_notify_dependencies
+
+                    deps = get_notify_dependencies()
+                    wake_thread_inbox_if_pending(
+                        sender_session_id,
+                        scheduler=deps.get("scheduler") or self._scheduler,
+                        core_pool=deps.get("core_pool"),
+                    )
+            else:
+                self._scheduler.inject_turn(request)
         except Exception as exc:
             logger.exception(
                 "reply_to_message: inject_turn failed target=%s: %s",

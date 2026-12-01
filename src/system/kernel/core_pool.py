@@ -55,6 +55,10 @@ def _infer_owner_from_session_id(session_id: str) -> tuple[str, str]:
                 return "feishu", key
         safe = rest.replace(":", "_").strip()
         return "feishu", safe or "unknown"
+    if sid.startswith("thread:"):
+        parts = sid.split(":", 2)
+        owner = parts[1].strip() if len(parts) >= 2 else ""
+        return "principal", owner or "unknown"
     if sid.startswith("shuiyuan:"):
         rest = sid[9:].strip()
         return "shuiyuan", rest or "unknown"
@@ -81,6 +85,16 @@ def _resolve_core_owner(
     sid = (session_id or "").strip()
     src = (source or "").strip() or "cli"
     uid = (user_id or "").strip() or "root"
+    if sid.startswith("thread:"):
+        parts = sid.split(":", 2)
+        owner = parts[1].strip() if len(parts) >= 2 else ""
+        # 飞书/CLI 只是登录入口。Principal 的 Thread 工作区必须跟这个 Principal
+        # 走，不能因为本轮从飞书进来就改成 feishu:{principal_id}。
+        if owner.startswith("p_"):
+            return "principal", owner
+        if owner and src == "cli" and uid == "root":
+            return "principal", owner
+        return src, uid
     if not sid.startswith(("feishu:", "sub:", "cron:", "shuiyuan:")):
         return src, uid
     inferred_s, inferred_u = _infer_owner_from_session_id(sid)
@@ -110,6 +124,7 @@ class CoreEntry:
     sub_completed_at: Optional[float] = None
     # 飞书私聊：首轮用户消息写入，供 inject_turn 解析 chat_id（群聊可从 session_id 解析）
     feishu_chat_id: Optional[str] = None
+    child_thread_id: Optional[str] = None
 
     def is_expired(self) -> bool:
         """根据 profile.session_expired_seconds 判断是否超时。"""
@@ -293,6 +308,8 @@ class CorePool:
         user_id: str = "root",
         create_if_missing: bool = True,
         profile: Optional["CoreProfile"] = None,
+        memory_owner_dir: Optional[str] = None,
+        os_user: Optional[str] = None,
     ) -> "AgentCore":
         """
         获取或创建指定 session 的 AgentCore。
@@ -321,6 +338,7 @@ class CorePool:
                         source=source,
                         user_id=user_id,
                         profile=profile,
+                        os_user=os_user,
                     )
                 else:
                     cur_source = str(getattr(entry.agent, "_source", "") or "").strip()
@@ -333,6 +351,7 @@ class CorePool:
                             source=source,
                             user_id=user_id,
                             profile=entry.profile,
+                            os_user=os_user,
                         )
                 return entry.agent
 
@@ -356,8 +375,20 @@ class CorePool:
                 if holder is not None and getattr(holder, "profile", None) is not None:
                     load_profile = holder.profile
 
+            os_user, load_profile = self._fill_principal_bash_identity(
+                session_id,
+                source,
+                user_id,
+                os_user,
+                load_profile,
+            )
             agent, entry_profile, core_logger = await self._load(
-                session_id, source=source, user_id=user_id, profile=load_profile
+                session_id,
+                source=source,
+                user_id=user_id,
+                profile=load_profile,
+                memory_owner_dir=memory_owner_dir,
+                os_user=os_user,
             )
             # 若从检查点恢复，用 TTL 偏移量将 last_active_ts 往回拨，
             # 使 CoreEntry.is_expired() 以"剩余 TTL"而非"满 TTL"触发。
@@ -381,6 +412,7 @@ class CorePool:
                 entry.sub_error = existing.sub_error
                 entry.sub_completed_at = existing.sub_completed_at
                 entry.feishu_chat_id = existing.feishu_chat_id
+                entry.child_thread_id = existing.child_thread_id
                 if zombie_prev is not None:
                     # 不应与 register_sub 占位并存；丢弃陈旧 zombie，避免重复 PCB
                     self._zombies.pop(session_id, None)
@@ -399,6 +431,7 @@ class CorePool:
                 entry.sub_error = zombie_prev.sub_error
                 entry.sub_completed_at = zombie_prev.sub_completed_at
                 entry.feishu_chat_id = zombie_prev.feishu_chat_id
+                entry.child_thread_id = zombie_prev.child_thread_id
             if ttl_offset > 0:
                 entry.last_active_ts = time.monotonic() - ttl_offset
             self._pool[session_id] = entry
@@ -758,7 +791,10 @@ class CorePool:
         # cron 会话默认不写 recent_topic（一次性推送任务的产出是发给用户的消息，
         # 不是"聊过的话题"；其每天 3 条的 evict 摘要曾把 15 格最近话题窗口刷满）。
         # job payload 可设 write_recent_topic: true 显式 opt-in（如 moltbook 类 full 任务）。
-        _skip_cron_summary = (session_id or "").startswith("cron:") and not bool(
+        _is_cron = (session_id or "").startswith("cron:") or (
+            getattr(agent, "_thread_kind", None) == "cron"
+        )
+        _skip_cron_summary = _is_cron and not bool(
             getattr(agent, "_job_write_recent_topic", False)
         )
         if (
@@ -1000,6 +1036,7 @@ class CorePool:
             return
         entry.sub_status = "completed"
         entry.sub_result = result
+        self._archive_child_thread(entry)
         entry.sub_error = None
         entry.sub_completed_at = time.time()
         duration_sec = (
@@ -1062,6 +1099,7 @@ class CorePool:
             return
         entry.sub_status = "failed"
         entry.sub_error = error
+        self._archive_child_thread(entry)
         entry.sub_completed_at = time.time()
         duration_sec = (
             entry.sub_completed_at - entry.created_at if entry.created_at else None
@@ -1254,12 +1292,21 @@ class CorePool:
             )
             return 0
 
+        restored = await self._restore_recent_threads(shutdown_at)
+        owners_with_threads = self._owners_with_threads_db(base_dir)
+
         checkpoint_files = list(base_dir.glob("*/*/checkpoint.json"))
-        if not checkpoint_files:
+        if not checkpoint_files and restored == 0:
             return 0
 
-        restored = 0
         for ckpt_file in checkpoint_files:
+            if ckpt_file.parent.resolve() in owners_with_threads:
+                logger.debug(
+                    "CorePool.restore_from_checkpoints: skip legacy checkpoint %s "
+                    "(threads.db is authoritative)",
+                    ckpt_file,
+                )
+                continue
             mgr = CoreCheckpointManager(str(ckpt_file))
             ckpt = mgr.read()
             if ckpt is None:
@@ -1364,6 +1411,202 @@ class CorePool:
             )
         return restored
 
+    def _fill_principal_bash_identity(
+        self,
+        session_id: str,
+        source: str,
+        user_id: str,
+        os_user: Optional[str],
+        profile: Optional["CoreProfile"],
+    ) -> tuple[Optional[str], Optional["CoreProfile"]]:
+        """Thread Core 使用 Principal id 对应的 Linux 账号。
+
+        启动恢复以 ``source=principal`` 调用 acquire。这里补上该 Principal 的
+        账号和管理员标记，避免再落到旧的频道用户。
+        """
+        owner_ref = ""
+        if (source or "").strip() == "principal":
+            owner_ref = (user_id or "").strip()
+        elif str(session_id or "").startswith("thread:"):
+            from system.automation.thread_session import parse_thread_session_id
+
+            parsed = parse_thread_session_id(session_id)
+            if parsed is not None:
+                owner_ref = parsed[0]
+        if not owner_ref:
+            return os_user, profile
+        try:
+            from system.automation.auth.store import (
+                AuthStore,
+                default_auth_db_path,
+                principal_bash_identity,
+            )
+
+            owners = (
+                getattr(
+                    getattr(self._config, "command_tools", None),
+                    "workspace_admin_memory_owners",
+                    None,
+                )
+                or []
+            )
+            prefix = str(
+                getattr(
+                    getattr(self._config, "command_tools", None),
+                    "bash_os_tenant_user_prefix",
+                    "m_",
+                )
+                or "m_"
+            )
+            store = AuthStore(default_auth_db_path())
+            try:
+                name, is_admin = principal_bash_identity(
+                    store, owner_ref, owners, prefix=prefix
+                )
+            finally:
+                store.close()
+        except Exception:
+            logger.debug(
+                "CorePool: principal bash identity lookup failed owner=%s",
+                owner_ref,
+                exc_info=True,
+            )
+            return os_user, profile
+        if not (os_user or "").strip() and name:
+            os_user = name
+        if is_admin and profile is not None and not getattr(
+            profile, "bash_workspace_admin", False
+        ):
+            profile.bash_workspace_admin = True
+        elif is_admin and profile is None:
+            from agent_core.kernel_interface import CoreProfile
+
+            frontend = (source or "").strip()
+            if frontend in ("", "principal"):
+                frontend = "cli"
+            profile = CoreProfile.full_from_config(
+                self._config,
+                frontend_id=frontend,
+                dialog_window_id=user_id,
+            )
+            profile.bash_workspace_admin = True
+        return os_user, profile
+
+    def _principal_memory_dir(self, owner_ref: str) -> Optional[Path]:
+        try:
+            from system.automation.auth.store import AuthStore, default_auth_db_path
+
+            store = AuthStore(default_auth_db_path())
+            try:
+                owner = store.get_owner(owner_ref)
+                if owner is not None and (owner.memory_dir or "").strip():
+                    return Path(owner.memory_dir)
+            finally:
+                store.close()
+        except Exception:
+            logger.debug("CorePool: principal memory_dir lookup failed", exc_info=True)
+        return None
+
+    def _principal_remote_workspace(self, owner_ref: str) -> Optional[Dict[str, Any]]:
+        try:
+            from system.automation.auth.store import AuthStore, default_auth_db_path
+
+            store = AuthStore(default_auth_db_path())
+            try:
+                return store.get_remote_workspace(owner_ref)
+            finally:
+                store.close()
+        except Exception:
+            logger.debug("CorePool: principal remote workspace lookup failed", exc_info=True)
+        return None
+
+    def _owners_with_threads_db(self, base_dir: Path) -> set[Path]:
+        found: set[Path] = set()
+        if base_dir.is_dir():
+            for path in base_dir.glob("*/*/threads.db"):
+                found.add(path.parent.resolve())
+        try:
+            from system.automation.auth.store import AuthStore, default_auth_db_path
+
+            store = AuthStore(default_auth_db_path())
+            try:
+                for _owner_ref, mem_str, _os_user in store.list_active_owners():
+                    mem = Path(str(mem_str or ""))
+                    if (mem / "threads.db").exists():
+                        found.add(mem.resolve())
+            finally:
+                store.close()
+        except Exception:
+            logger.debug("CorePool: threads.db owner scan skipped", exc_info=True)
+        return found
+
+    async def _restore_recent_threads(self, shutdown_at: float) -> int:
+        """Bring recently active chat Threads back into the pool from threads.db."""
+        ttl = float(getattr(self._config.agent, "session_expired_seconds", 1800))
+        restored = 0
+        seen: set[str] = set()
+        for owner_dir in self._owners_with_threads_db(
+            Path((self._config.memory.memory_base_dir or "./data/memory").strip())
+        ):
+            db_path = owner_dir / "threads.db"
+            # owner_ref is stored on each row; open with a placeholder then read.
+            try:
+                import sqlite3
+
+                conn = sqlite3.connect(str(db_path))
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """
+                    SELECT owner_ref, thread_id, updated_at FROM threads
+                    WHERE kind='chat' AND status<>'archived'
+                    ORDER BY updated_at DESC
+                    """
+                ).fetchall()
+                conn.close()
+            except Exception:
+                continue
+            per_owner = 0
+            for row in rows:
+                if per_owner >= 4:
+                    break
+                owner_ref = str(row["owner_ref"])
+                thread_id = str(row["thread_id"])
+                session_id = f"thread:{owner_ref}:{thread_id}"
+                if session_id in seen or session_id in self._pool:
+                    continue
+                updated = str(row["updated_at"] or "")
+                try:
+                    from datetime import datetime
+
+                    updated_ts = datetime.fromisoformat(updated).timestamp()
+                except Exception:
+                    updated_ts = shutdown_at
+                if max(0.0, shutdown_at - updated_ts) >= ttl:
+                    continue
+                try:
+                    await self.acquire(
+                        session_id,
+                        source="principal",
+                        user_id=owner_ref,
+                        memory_owner_dir=str(owner_dir),
+                    )
+                    restored += 1
+                    per_owner += 1
+                    seen.add(session_id)
+                except Exception as exc:
+                    logger.warning(
+                        "CorePool.restore_from_checkpoints: thread restore failed "
+                        "session=%s: %s",
+                        session_id,
+                        exc,
+                    )
+        if restored:
+            logger.info(
+                "CorePool.restore_from_checkpoints: restored %d thread session(s)",
+                restored,
+            )
+        return restored
+
     async def _load(
         self,
         session_id: str,
@@ -1371,6 +1614,8 @@ class CorePool:
         source: str = "cli",
         user_id: str = "root",
         profile: Optional["CoreProfile"] = None,
+        memory_owner_dir: Optional[str] = None,
+        os_user: Optional[str] = None,
     ) -> tuple["AgentCore", "CoreProfile", Optional["CoreLifecycleLogger"]]:
         """
         Loader 职责：从 DB 加载记忆、创建并初始化 AgentCore。
@@ -1481,6 +1726,15 @@ class CorePool:
             and getattr(profile, "max_iterations_override", None) is not None
         ):
             max_iter = profile.max_iterations_override
+        parsed_thread_id: Optional[str] = None
+        parsed_owner_ref: Optional[str] = None
+        if (session_id or "").startswith("thread:"):
+            from system.automation.thread_session import parse_thread_session_id
+
+            _parsed_sid = parse_thread_session_id(session_id)
+            if _parsed_sid is not None:
+                parsed_owner_ref, parsed_thread_id = _parsed_sid
+
         agent = AgentCore(
             config=self._config,
             tools=tools,
@@ -1492,6 +1746,10 @@ class CorePool:
             session_logger=None,  # 关闭旧版会话日志，改用 Kernel 级 CoreLifecycleLogger
             memory_enabled=memory_enabled,
             core_profile=profile,
+            thread_id=parsed_thread_id,
+            owner_ref=parsed_owner_ref,
+            memory_owner_dir=memory_owner_dir,
+            os_user=os_user,
         )
 
         await agent.__aenter__()
@@ -1546,6 +1804,69 @@ class CorePool:
             )
 
             restored_from_checkpoint = False
+            thread_restored = False
+            thread_owner_for_remote: Optional[str] = None
+            if memory_enabled and not (session_id or "").startswith("cron:"):
+                try:
+                    from agent_core.thread.runtime import restore_agent_from_thread_db
+                    from system.automation.thread_session import parse_thread_session_id
+
+                    parsed = parse_thread_session_id(session_id)
+                    if parsed is not None:
+                        owner_ref, thread_key = parsed
+                        thread_owner_for_remote = owner_ref
+                        owner_dir = (
+                            Path(memory_owner_dir)
+                            if memory_owner_dir
+                            else self._principal_memory_dir(owner_ref)
+                        )
+                        if owner_dir is None:
+                            from agent_core.agent.memory_paths import (
+                                resolve_memory_owner_paths,
+                            )
+
+                            thread_paths = resolve_memory_owner_paths(
+                                self._config.memory,
+                                user_id,
+                                config=self._config,
+                                source=source,
+                                os_user=os_user,
+                            )
+                            owner_dir = Path(thread_paths["checkpoint_path"]).parent
+                    else:
+                        owner_ref = f"{source}:{user_id}"
+                        thread_key = session_id
+                        from agent_core.agent.memory_paths import (
+                            resolve_memory_owner_paths,
+                        )
+
+                        thread_paths = resolve_memory_owner_paths(
+                            self._config.memory,
+                            user_id,
+                            config=self._config,
+                            source=source,
+                            os_user=os_user,
+                        )
+                        owner_dir = Path(thread_paths["checkpoint_path"]).parent
+                    if owner_dir is not None and (owner_dir / "threads.db").exists():
+                        thread_restored = restore_agent_from_thread_db(
+                            agent,
+                            owner_dir=owner_dir,
+                            owner_ref=owner_ref,
+                            session_id=thread_key,
+                        )
+                        if thread_restored:
+                            # threads.db 是对话权威；旧 checkpoint.json 不再覆盖，
+                            # 且绝不能再走 activate_session() 把刚恢复的上下文清空！
+                            use_checkpoint = False
+                            restored_from_checkpoint = True
+                            agent._session_id = session_id
+                except Exception as exc:
+                    logger.debug(
+                        "CorePool._load: thread restore skipped session=%s: %s",
+                        session_id,
+                        exc,
+                    )
             initial_ttl_offset: float = (
                 0.0  # 恢复时 entry.last_active_ts = monotonic() - elapsed
             )
@@ -1729,10 +2050,15 @@ class CorePool:
                             exc,
                         )
 
+            if not checkpoint_remote and thread_owner_for_remote:
+                checkpoint_remote = self._principal_remote_workspace(
+                    thread_owner_for_remote
+                )
             if checkpoint_remote:
                 await self._restore_remote_workspace_from_checkpoint(
                     agent, session_id=session_id, raw=checkpoint_remote
                 )
+            _ = thread_restored
 
             # 将 TTL 偏移量附到返回值，供 CorePool.acquire() 修正 CoreEntry 时间戳
             agent._checkpoint_ttl_offset = initial_ttl_offset  # type: ignore[attr-defined]
@@ -1751,6 +2077,31 @@ class CorePool:
                 )
             raise
 
+    @staticmethod
+    def _profile_requires_tool_rebuild(
+        current: Optional["CoreProfile"], new_profile: "CoreProfile"
+    ) -> bool:
+        """只有影响工具可见性/权限的字段变化才需要重建工具注册表。
+
+        纯渠道切换（CLI <-> 飞书的 ``frontend_id``）或审批模式切换（``/auto``、``/yolo``）
+        不重建工具集，避免高频重装且防止覆盖 ThreadChat*Tool。
+        """
+        if current is None:
+            return True
+        fields = (
+            "mode",
+            "allowed_tools",
+            "deny_tools",
+            "allow_dangerous_commands",
+            "tool_template",
+            "bash_workspace_admin",
+            "memory_scopes",
+        )
+        for name in fields:
+            if getattr(current, name, None) != getattr(new_profile, name, None):
+                return True
+        return False
+
     async def _hot_update_profile(
         self,
         *,
@@ -1758,14 +2109,27 @@ class CorePool:
         source: str,
         user_id: str,
         profile: "CoreProfile",
+        os_user: Optional[str] = None,
     ) -> None:
-        """在复用 session 时热更新 profile，并按新权限重装工具集。"""
+        """在复用 session 时热更新 profile，并按需重装工具集。"""
         current = entry.profile
         cur_source = str(getattr(entry.agent, "_source", "") or "").strip()
         cur_user_id = str(getattr(entry.agent, "_user_id", "") or "").strip()
         req_source = str(source or "").strip()
         req_user_id = str(user_id or "").strip()
+        # 频道热更新不能把 bash 正在使用的 Linux 账号丢掉。
+        kept_os_user = str(os_user or "").strip()
+        if kept_os_user:
+            entry.agent._os_user = kept_os_user
         if current == profile and cur_source == req_source and cur_user_id == req_user_id:
+            return
+        if cur_user_id == req_user_id and not self._profile_requires_tool_rebuild(
+            current, profile
+        ):
+            entry.agent._source = source
+            entry.agent._core_profile = profile
+            entry.profile = profile
+            entry.touch()
             return
         from system.tools import build_tool_registry
 
@@ -1852,6 +2216,18 @@ class CorePool:
         entry.agent._user_id = user_id
         entry.agent._core_profile = profile
         entry.profile = profile
+        # 若该 Agent 绑定了 ThreadStore，保留 ThreadChatSearchTool/ThreadChatHistoryTool，
+        # 不让静态 build_tool_registry 把它们覆盖回旧版 ChatHistoryDB 工具。
+        bound_thread_store = getattr(entry.agent, "_thread_store", None)
+        if bound_thread_store is not None:
+            try:
+                from agent_core.thread.runtime import _swap_chat_tools
+
+                _swap_chat_tools(entry.agent, bound_thread_store)
+            except Exception:
+                logger.debug(
+                    "CorePool: thread chat tool preserve skipped", exc_info=True
+                )
         # Preserve / re-apply MCP overlay tools after registry rebuild.
         try:
             old_overlay = getattr(entry.agent, "_mcp_overlay_tools", None) or {}
@@ -1903,22 +2279,42 @@ class CorePool:
         zombie.last_active_ts = time.monotonic()
         return zombie
 
+    def _archive_child_thread(self, entry: CoreEntry) -> None:
+        child_id = (getattr(entry, "child_thread_id", None) or "").strip()
+        parent = (entry.parent_session_id or "").strip()
+        if not child_id or not parent:
+            return
+        try:
+            from system.automation.thread_session import (
+                parse_thread_session_id,
+                resolve_thread_store,
+            )
+
+            parsed = parse_thread_session_id(parent)
+            if parsed is None:
+                return
+            store = resolve_thread_store(parsed[0])
+            if store is None:
+                return
+            store.archive_thread(child_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "CorePool: archive child thread failed child=%s parent=%s: %s",
+                child_id,
+                parent,
+                exc,
+            )
+
     def _inject_to_parent(
         self, session_id: str, entry: CoreEntry, content: str
     ) -> None:
         from agent_core.kernel_interface.action import AgentMessage, KernelRequest
+        from system.automation.thread_session import (
+            deliver_thread_inbox,
+            is_thread_session,
+            wake_thread_inbox_if_pending,
+        )
 
-        if self._scheduler is None:
-            logger.warning(
-                "CorePool: scheduler not set, cannot inject_turn session_id=%s parent_session_id=%s",
-                session_id,
-                entry.parent_session_id,
-                extra={
-                    "session_id": session_id,
-                    "parent_session_id": entry.parent_session_id,
-                },
-            )
-            return
         parent_session_id = (entry.parent_session_id or "").strip()
         if not parent_session_id:
             logger.error(
@@ -1949,6 +2345,56 @@ class CorePool:
             message_type=msg_type,
             subagent_id=self._subagent_id(session_id),
         )
+        if is_thread_session(parent_session_id):
+            inbox_ok = deliver_thread_inbox(
+                parent_session_id,
+                kind="subagent",
+                payload={
+                    "message_id": message_id,
+                    "sender_session": session_id,
+                    "message_type": msg_type,
+                    "subagent_id": self._subagent_id(session_id),
+                    "status": entry.sub_status,
+                    "text": content,
+                },
+                wake=True,
+                dedupe_key=f"subagent:{message_id}",
+                text=content,
+            )
+            if inbox_ok:
+                # Inbox is the only copy of the body. A short wake turn lets
+                # prepare_turn render it once. Busy parents are woken at
+                # post-commit by ThreadCoordinator.
+                parent_entry = self.get_entry(parent_session_id)
+                chat_hint = (
+                    getattr(parent_entry, "feishu_chat_id", None)
+                    if parent_entry is not None
+                    else None
+                ) or getattr(entry, "feishu_chat_id", None)
+                wake_thread_inbox_if_pending(
+                    parent_session_id,
+                    scheduler=self._scheduler,
+                    core_pool=self,
+                    chat_id_hint=chat_hint,
+                )
+                logger.info(
+                    "CorePool: thread inbox for parent session_id=%s parent=%s",
+                    session_id,
+                    parent_session_id,
+                )
+                return
+
+        if self._scheduler is None:
+            logger.warning(
+                "CorePool: scheduler not set, cannot inject_turn session_id=%s parent_session_id=%s",
+                session_id,
+                entry.parent_session_id,
+                extra={
+                    "session_id": session_id,
+                    "parent_session_id": entry.parent_session_id,
+                },
+            )
+            return
         inject_md: Dict[str, Any] = {METADATA_KEY_AGENT_MESSAGE: agent_msg}
         # 飞书父会话：inject_turn 侧流式卡片 + 工具 trace（与 FeishuIPCBridge 主路径一致）
         if parent_session_id.startswith("feishu:"):

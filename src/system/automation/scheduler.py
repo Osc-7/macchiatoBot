@@ -638,6 +638,14 @@ class AutomationScheduler:
                 remote_ttl_seconds = None
         remote_required = bool(payload.get("remote_required", True))
 
+        notify_raw = payload.get("notify_thread")
+        notify_thread: bool | None
+        if notify_raw is None:
+            notify_thread = None
+        else:
+            notify_thread = bool(notify_raw)
+        notify_thread_id = str(payload.get("notify_thread_id") or "").strip() or None
+
         task = make_cron_task(
             job.job_name,
             instruction=instruction,
@@ -647,6 +655,8 @@ class AutomationScheduler:
             tool_template=tool_template,
             feishu_chat_id=feishu_chat_id,
             write_recent_topic=bool(payload.get("write_recent_topic", False)),
+            notify_thread=notify_thread,
+            notify_thread_id=notify_thread_id,
             remote_login=remote_login,
             remote_path=remote_path,
             remote_profile=remote_profile,

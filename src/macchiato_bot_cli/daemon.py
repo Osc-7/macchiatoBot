@@ -464,6 +464,23 @@ async def _consume_loop(
                 mo = str(task.metadata.get("memory_owner") or "").strip()
                 if mo:
                     req_meta["memory_owner"] = mo
+                    # Prefer Principal.memory_dir so cron writes the same tree as chat Threads.
+                    try:
+                        from system.automation.cron_thread_notify import (
+                            resolve_principal_for_memory_owner,
+                        )
+
+                        principal = resolve_principal_for_memory_owner(mo)
+                        if principal is not None and (principal.memory_dir or "").strip():
+                            req_meta["_memory_owner_dir"] = str(
+                                principal.memory_dir
+                            ).strip()
+                    except Exception:
+                        logger.debug(
+                            "consume: principal memory_dir resolve skipped task_id=%s",
+                            task.task_id,
+                            exc_info=True,
+                        )
                 cm = str(task.metadata.get("core_mode") or "").strip()
                 if cm:
                     req_meta["core_mode"] = cm
@@ -505,6 +522,16 @@ async def _consume_loop(
                 activity_record = task_logger.log_task_end(
                     status=TaskStatus.SUCCESS, result=result, error=None
                 )
+                try:
+                    await asyncio.to_thread(
+                        _maybe_notify_thread_of_cron, task, result or ""
+                    )
+                except Exception:
+                    logger.debug(
+                        "consume: cron thread notify failed task_id=%s",
+                        task.task_id,
+                        exc_info=True,
+                    )
             else:
                 outcome = "failed_validation"
                 error_msg = "; ".join(op_problems)
@@ -518,6 +545,19 @@ async def _consume_loop(
                 activity_record = task_logger.log_task_end(
                     status=TaskStatus.FAILED, result=result, error=error_msg
                 )
+                try:
+                    await asyncio.to_thread(
+                        _maybe_notify_thread_of_cron,
+                        task,
+                        error_msg or result or "",
+                        "failed",
+                    )
+                except Exception:
+                    logger.debug(
+                        "consume: cron thread fail notify failed task_id=%s",
+                        task.task_id,
+                        exc_info=True,
+                    )
         except Exception as exc:
             outcome = "exception"
             logger.exception("Task %s failed: %s", task.task_id, exc)
@@ -527,7 +567,42 @@ async def _consume_loop(
             await asyncio.to_thread(
                 queue.update_status, task.task_id, TaskStatus.FAILED, error=str(exc)
             )
+            try:
+                await asyncio.to_thread(
+                    _maybe_notify_thread_of_cron, task, str(exc), "failed"
+                )
+            except Exception:
+                logger.debug(
+                    "consume: cron thread exception notify failed task_id=%s",
+                    task.task_id,
+                    exc_info=True,
+                )
         finally:
+            if str(getattr(task, "source", "") or "").startswith("cron:"):
+                try:
+                    await scheduler.core_pool.evict(task.session_id)
+                except Exception:
+                    logger.debug(
+                        "consume: cron evict skipped task_id=%s",
+                        task.task_id,
+                        exc_info=True,
+                    )
+                try:
+                    from system.automation.cron_thread_notify import note_cron_child_finished
+
+                    md = task.metadata if isinstance(task.metadata, dict) else {}
+                    await asyncio.to_thread(
+                        note_cron_child_finished,
+                        str(task.session_id or ""),
+                        md,
+                        str(md.get("memory_owner") or ""),
+                    )
+                except Exception:
+                    logger.debug(
+                        "consume: cron child archive skipped task_id=%s",
+                        task.task_id,
+                        exc_info=True,
+                    )
             if remote_bound:
                 from agent_core.remote.mcp_lifecycle import (
                     before_remote_workspace_released,
@@ -590,6 +665,43 @@ async def _consume_loop(
                         "Failed to send Feishu automation activity notification: %s",
                         notify_exc,
                     )
+
+
+def _maybe_notify_thread_of_cron(
+    task: Any, result_text: str, status: str = "finished"
+) -> None:
+    """After a successful cron run, drop a summary on the owner's online Threads.
+
+    Cron session_ids stay ephemeral CorePool keys; they never become chat Threads.
+    """
+    from system.automation.agent_task import AgentTask
+    from system.automation.cron_thread_notify import (
+        notify_thread_of_cron_result,
+        should_notify_thread,
+    )
+
+    if not isinstance(task, AgentTask):
+        return
+    source = str(task.source or "")
+    if not source.startswith("cron:"):
+        return
+    md = task.metadata if isinstance(task.metadata, dict) else {}
+    if not should_notify_thread(md):
+        return
+    memory_owner = str(md.get("memory_owner") or "").strip()
+    if not memory_owner:
+        return
+    job_name = source[5:] if source.startswith("cron:") else source
+    notify_thread_of_cron_result(
+        memory_owner=memory_owner,
+        job_name=job_name,
+        result_text=result_text or "",
+        task_id=str(task.task_id or ""),
+        wake=True,
+        notify_thread_id=str(md.get("notify_thread_id") or "").strip() or None,
+        status=status or "finished",
+        fanout=bool(md.get("notify_fanout")),
+    )
 
 
 async def _maybe_notify_feishu_activity(record: dict[str, Any]) -> None:
@@ -764,6 +876,30 @@ async def _model_catalog_watch_loop(
         raise
 
 
+def _primary_linux_user(source: str, owner_id: str) -> str | None:
+    """daemon 主 Core 沿用 cli:root 对应 Principal 的 Linux 用户，不再另开 m_cli_root。"""
+    try:
+        from system.automation.auth.store import AuthStore, default_auth_db_path
+    except Exception:
+        return None
+    path = default_auth_db_path()
+    if not Path(path).is_file():
+        return None
+    try:
+        store = AuthStore(path)
+    except Exception:
+        logger.debug("primary linux user lookup failed", exc_info=True)
+        return None
+    try:
+        principal = store.get_principal_by_legacy(f"{source}:{owner_id}")
+        if principal is None:
+            return None
+        name = str(store.resolve_principal_os_user(principal) or "").strip()
+        return name or None
+    finally:
+        store.close()
+
+
 async def _main() -> None:
     cfg = get_config()
     logger.info("automation daemon: reconciling linux admin users (if enabled)")
@@ -773,6 +909,7 @@ async def _main() -> None:
     install_feishu_operator_error_sender()
     owner_id = (sys.argv[1].strip() if len(sys.argv) > 1 else "root") or "root"
     source = (sys.argv[2].strip() if len(sys.argv) > 2 else "cli") or "cli"
+    primary_os_user = _primary_linux_user(source, owner_id)
     # 工具在 daemon 进程内加载；修改工具实现/定义（如 file_tools.read_file）后需重启本 daemon 才能生效
     # 传入 owner_id 和 source 确保记忆工具指向正确的用户目录
     tools = get_default_tools(config=cfg, user_id=owner_id, source=source)
@@ -834,6 +971,7 @@ async def _main() -> None:
         timezone=cfg.time.timezone,
         user_id=owner_id,
         source=source,
+        os_user=primary_os_user,
         session_logger=None,
         defer_mcp_connect=True,
     ) as core_agent:
@@ -847,6 +985,7 @@ async def _main() -> None:
                 timezone=cfg.time.timezone,
                 user_id=owner_id,
                 source=source,
+                os_user=primary_os_user,
                 session_logger=None,
                 defer_mcp_connect=True,
             )
@@ -934,6 +1073,18 @@ async def _main() -> None:
                 name="model-catalog-watcher",
             )
 
+        try:
+            from system.automation.thread_recovery import recover_all_thread_stores
+
+            recover_all_thread_stores()
+        except Exception:
+            logger.exception("thread recovery failed")
+        try:
+            # 启动阶段主动装配 ThreadCoordinator / store_for / wake_runner 与 pending replay，
+            # 避免冷启动首条后台唤醒/定时任务进来时尚未注册运行时。
+            ipc.init_thread_runtime()
+        except Exception:
+            logger.exception("thread runtime init failed")
         await scheduler.start()
         await ipc.start()
         logger.info("Automation daemon started. socket=%s", ipc.socket_path)
@@ -1028,8 +1179,23 @@ def main() -> None:
     loop.add_signal_handler(signal.SIGINT, _signal_handler)
     loop.add_signal_handler(signal.SIGTERM, _signal_handler)
 
+    main_failed = False
+
     async def _runner() -> None:
+        nonlocal main_failed
         task = asyncio.create_task(_main())
+
+        def _main_done(done: asyncio.Task[Any]) -> None:
+            nonlocal main_failed
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None:
+                logger.exception("automation main task failed", exc_info=exc)
+                main_failed = True
+                stop_event.set()
+
+        task.add_done_callback(_main_done)
         while not stop_event.is_set():
             await asyncio.sleep(0.2)
         task.cancel()
@@ -1061,6 +1227,8 @@ def main() -> None:
         finally:
             asyncio.set_event_loop(None)
             loop.close()
+    if main_failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

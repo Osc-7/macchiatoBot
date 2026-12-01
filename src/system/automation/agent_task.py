@@ -36,9 +36,12 @@ class AgentTask(BaseModel):
     session_id: str
     """
     上下文隔离 key，格式约定：
-      - 定时任务:  cron:{job_name}:{date}   (每次唯一，ephemeral)
+      - 定时任务:  cron:{job_name}:{date}   (每次唯一，ephemeral CorePool session)
       - CLI 用户:  cli:{user_id}            (固定复用，persistent)
       - 社交平台:  social:{platform}:{uid}  (固定复用，persistent)
+
+    注意：cron 的 session_id 只是 CorePool 生命周期键，不是 chat Thread。
+    持久副作用走 memory_owner（Principal 记忆）与可选的主 Thread inbox。
     """
     instruction: str
     metadata: dict[str, Any] | None = None
@@ -65,13 +68,15 @@ def make_cron_task(
     tool_template: str | None = None,
     feishu_chat_id: str | None = None,
     write_recent_topic: bool = False,
+    notify_thread: bool | None = None,
+    notify_thread_id: str | None = None,
     remote_login: str | None = None,
     remote_path: str | None = None,
     remote_profile: str | None = None,
     remote_ttl_seconds: int | None = None,
     remote_required: bool | None = None,
 ) -> AgentTask:
-    """构造定时任务 AgentTask（ephemeral，session_id 含日期保证唯一性）。"""
+    """构造定时任务 AgentTask（ephemeral Core 会话，不是 chat Thread）。"""
     today = date.today().isoformat()
     source = f"cron:{job_name}"
     metadata: dict = {}
@@ -85,6 +90,10 @@ def make_cron_task(
         metadata["feishu_chat_id"] = feishu_chat_id
     if write_recent_topic:
         metadata["write_recent_topic"] = True
+    if notify_thread is not None:
+        metadata["notify_thread"] = bool(notify_thread)
+    if notify_thread_id:
+        metadata["notify_thread_id"] = str(notify_thread_id).strip()
     if remote_login:
         metadata["remote_login"] = remote_login
         metadata["remote_path"] = (remote_path or "~").strip() or "~"
@@ -95,10 +104,25 @@ def make_cron_task(
         if remote_ttl_seconds is not None:
             metadata["remote_ttl_seconds"] = int(remote_ttl_seconds)
 
+    session_id = f"{source}:{today}:{uuid4().hex[:8]}"
+    try:
+        from system.automation.cron_thread_notify import open_cron_child_session
+
+        opened = open_cron_child_session(
+            memory_owner=memory_owner or "",
+            job_name=job_name,
+            notify_thread_id=metadata.get("notify_thread_id"),
+        )
+    except Exception:
+        opened = None
+    if opened is not None:
+        session_id, parent_thread_id, child_thread_id = opened
+        metadata["parent_thread_id"] = parent_thread_id
+        metadata["child_thread_id"] = child_thread_id
     return AgentTask(
         source=source,
         user_id=user_id,
-        session_id=f"{source}:{today}",
+        session_id=session_id,
         instruction=instruction,
         context_policy=ContextPolicy.EPHEMERAL,
         metadata=metadata,

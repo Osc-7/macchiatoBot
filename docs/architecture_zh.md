@@ -84,6 +84,10 @@ Kernel 是以下事项的权威：
 
 这样 LLM 循环可以保持简单：它请求工具调用，Kernel 决定如何安全执行。
 
+## Thread 持久化边界
+
+`src/agent_core/thread/` 提供 Thread 的追加事件日志、turn 状态、派生 checkpoint、inbox 和工具 journal。ThreadStore 以 `owner_ref` 作为读取边界，并在 `commit_turn` 中用 `base_seq` 做 CAS 校验。TurnBuffer 保存 AgentCore 当前尚未提交的事件，ContextBuilder 从 checkpoint 和事件增量重建模型上下文。AgentEndpoint 与 ThreadCoordinator 属于 Automation 层，负责认证、active Thread 和单 Thread 写入调度。完整边界、登录和迁移见 [Thread 与 AgentEndpoint](thread_endpoint_zh.md)。
+
 ## 状态与生成文件
 
 运行状态不进入版本库：

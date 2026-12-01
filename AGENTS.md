@@ -351,3 +351,11 @@ async def execute(self, **kwargs) -> ToolResult:
 - 飞书附件、远程 workspace 的 inbox 同步、blob 走 WS binary frame；改 remote 协议时同步看 `src/macchiato_remote/` 与 `src/agent_core/remote/`
 - Dashboard 的 kernel_exec 等 API 有会话访问控制，改接口时不要绕过用户隔离
 )
+
+## Thread 与 AgentEndpoint
+
+- Thread 的事件、turn、checkpoint、inbox 和工具 journal 放在 `src/agent_core/thread/`。
+- `ThreadStore` 以 `owner_ref` 校验读取边界，并通过 `base_seq` CAS 保证 turn 提交不会覆盖其他写者。
+- `TurnBuffer` 只保存当前 turn 的未提交事件，`ContextBuilder` 负责从 checkpoint 和事件增量恢复模型消息。
+- AgentEndpoint 与 ThreadCoordinator 属于 `src/system/automation/`，负责认证、active Thread 和单 Thread 调度。AgentCore、CorePool、AgentKernel 的职责保持不变。
+- 设计说明见 [docs/thread_endpoint_zh.md](docs/thread_endpoint_zh.md)。身份边界是 Principal 或群 Space，不使用 frontend 名称作为 Principal。

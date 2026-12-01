@@ -91,6 +91,9 @@ class ToolDefinition:
     tags: List[str] = field(default_factory=list)
     """标签列表，用于工具搜索和分类"""
 
+    side_effect: bool = False
+    """是否具有外部副作用（用于未绑定群成员拦截与工具 journal 幂等保护）"""
+
     def to_openai_tool(self) -> Dict[str, Any]:
         """
         转换为 OpenAI Function Calling 格式。

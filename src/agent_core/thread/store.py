@@ -1,0 +1,1287 @@
+"""SQLite-backed append-only Thread storage.
+
+Each ``ThreadStore`` owns one database. Writes are serialized with a process
+lock and use ``BEGIN IMMEDIATE`` so turn commits have a clear compare-and-swap
+boundary even when readers are active.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+from .models import (
+    InboxItem,
+    JournalEntry,
+    JournalKey,
+    NewEvent,
+    RecoveryReport,
+    SearchHit,
+    ThreadCheckpoint,
+    ThreadConflict,
+    ThreadEvent,
+    ThreadMeta,
+    ThreadState,
+    ThreadSummary,
+    TurnInput,
+    TurnRecord,
+    TurnStatus,
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+class ThreadStore:
+    """Persist threads, turns, events, checkpoints, inbox items and journals."""
+
+    def __init__(self, db_path: str, owner_ref: str) -> None:
+        self._path = Path(db_path)
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self.owner_ref = str(owner_ref).strip()
+        if not self.owner_ref:
+            raise ValueError("owner_ref 不能为空")
+        self._conn: sqlite3.Connection | None = None
+        self._read_local = threading.local()
+        self._read_conns: list[sqlite3.Connection] = []
+        self._lock = threading.RLock()
+        self._ensure_schema()
+
+    def _get_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            self._conn = sqlite3.connect(
+                str(self._path), check_same_thread=False, timeout=30.0
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA busy_timeout=30000")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+        return self._conn
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Cursor]:
+        with self._lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.cursor()
+            try:
+                yield cur
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                cur.close()
+
+    def _get_read_conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(
+                str(self._path), check_same_thread=False, timeout=30.0
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=30000")
+            self._read_local.conn = conn
+            with self._lock:
+                self._read_conns.append(conn)
+        return conn
+
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Cursor]:
+        cur = self._get_read_conn().cursor()
+        try:
+            yield cur
+        finally:
+            cur.close()
+
+    @staticmethod
+    def _ensure_thread_columns(conn: sqlite3.Connection) -> None:
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(threads)")}
+        if "approvals_reviewer" not in cols:
+            conn.execute("ALTER TABLE threads ADD COLUMN approvals_reviewer TEXT")
+        if "approval_bypass" not in cols:
+            conn.execute("ALTER TABLE threads ADD COLUMN approval_bypass INTEGER")
+
+    def _ensure_fts_trigram(self, conn: sqlite3.Connection) -> None:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='events_fts'"
+        ).fetchone()
+        sql = str(row[0] or "") if row is not None else ""
+        if "trigram" in sql:
+            return
+        conn.execute("DROP TABLE IF EXISTS events_fts")
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE events_fts USING fts5(
+                text,
+                thread_id UNINDEXED,
+                event_seq UNINDEXED,
+                created_at UNINDEXED,
+                channel_id UNINDEXED,
+                role UNINDEXED,
+                kind UNINDEXED,
+                tokenize='trigram'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO events_fts(text, thread_id, event_seq, created_at, channel_id, role, kind)
+            SELECT text, thread_id, seq, created_at, channel_id, role, kind FROM events
+            """
+        )
+
+    def _ensure_schema(self) -> None:
+        with self._lock:
+            conn = self._get_conn()
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS threads (
+                    thread_id TEXT PRIMARY KEY,
+                    owner_ref TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'chat',
+                    parent_thread_id TEXT,
+                    title TEXT,
+                    head_seq INTEGER NOT NULL DEFAULT 0,
+                    last_turn_id INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    legacy_session_id TEXT UNIQUE,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_threads_owner_updated
+                    ON threads(owner_ref, updated_at DESC);
+            """)
+            self._ensure_thread_columns(conn)
+            conn.executescript("""
+                CREATE TABLE IF NOT EXISTS events (
+                    thread_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    turn_id INTEGER,
+                    kind TEXT NOT NULL,
+                    role TEXT,
+                    text TEXT NOT NULL DEFAULT '',
+                    payload TEXT NOT NULL,
+                    channel_id TEXT,
+                    endpoint_id TEXT,
+                    author_ref TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(thread_id, seq)
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_thread_turn
+                    ON events(thread_id, turn_id, seq);
+                CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+                    text,
+                    thread_id UNINDEXED,
+                    event_seq UNINDEXED,
+                    created_at UNINDEXED,
+                    channel_id UNINDEXED,
+                    role UNINDEXED,
+                    kind UNINDEXED,
+                    tokenize='trigram'
+                );
+                CREATE TABLE IF NOT EXISTS turns (
+                    thread_id TEXT NOT NULL,
+                    turn_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    base_seq INTEGER,
+                    input_ref TEXT NOT NULL,
+                    channel_id TEXT,
+                    endpoint_id TEXT,
+                    author_ref TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    finished_at TEXT,
+                    PRIMARY KEY(thread_id, turn_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_turns_status
+                    ON turns(status, created_at);
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    thread_id TEXT NOT NULL,
+                    upto_seq INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(thread_id, upto_seq)
+                );
+                CREATE TABLE IF NOT EXISTS tool_journal (
+                    thread_id TEXT NOT NULL,
+                    turn_id INTEGER NOT NULL,
+                    call_index INTEGER NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    args_hash TEXT NOT NULL,
+                    side_effect INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    result_summary TEXT,
+                    result_ref TEXT,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    PRIMARY KEY(thread_id, turn_id, call_index)
+                );
+                CREATE TABLE IF NOT EXISTS inbox (
+                    thread_id TEXT NOT NULL,
+                    inbox_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    wake INTEGER NOT NULL DEFAULT 0,
+                    dedupe_key TEXT UNIQUE,
+                    consumed_turn_id INTEGER,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_inbox_pending
+                    ON inbox(thread_id, consumed_turn_id, inbox_id);
+                """)
+            self._ensure_column(conn, "turns", "lease_owner", "TEXT")
+            self._ensure_column(conn, "turns", "lease_expires_at", "TEXT")
+            self._ensure_fts_trigram(conn)
+            conn.commit()
+
+    @staticmethod
+    def _ensure_column(
+        conn: sqlite3.Connection, table: str, column: str, declaration: str
+    ) -> None:
+        cur = conn.execute(f"PRAGMA table_info({table})")
+        cols = {str(row[1]) for row in cur.fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+    @staticmethod
+    def _new_thread_id() -> str:
+        return f"t_{uuid.uuid4().hex}"
+
+    def create_thread(
+        self,
+        *,
+        kind: str = "chat",
+        title: str | None = None,
+        parent_thread_id: str | None = None,
+        legacy_session_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> ThreadMeta:
+        thread_id = str(thread_id or self._new_thread_id())
+        now = _now()
+        with self._write() as cur:
+            cur.execute(
+                """
+                INSERT INTO threads
+                    (thread_id, owner_ref, kind, parent_thread_id, title, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (thread_id, self.owner_ref, kind, parent_thread_id, title, now, now),
+            )
+            if legacy_session_id is not None:
+                cur.execute(
+                    "UPDATE threads SET legacy_session_id=? WHERE thread_id=?",
+                    (legacy_session_id, thread_id),
+                )
+        return self.get_thread(thread_id)  # type: ignore[return-value]
+
+    def open_child_thread(
+        self,
+        *,
+        parent_thread_id: str,
+        kind: str = "job",
+        legacy_key: str,
+        title: str | None = None,
+    ) -> ThreadMeta:
+        """Idempotently open a child Thread (subagent/job/cron) under ``parent_thread_id``."""
+        existing = self.get_thread_by_legacy(legacy_key)
+        if existing is not None:
+            return existing
+        return self.create_thread(
+            kind=kind,
+            title=title or legacy_key,
+            parent_thread_id=parent_thread_id,
+            legacy_session_id=legacy_key,
+        )
+
+    def get_thread_by_legacy(self, legacy_session_id: str) -> ThreadMeta | None:
+        legacy = str(legacy_session_id or "").strip()
+        if not legacy:
+            return None
+        with self._read() as cur:
+            cur.execute(
+                "SELECT * FROM threads WHERE legacy_session_id=? AND owner_ref=?",
+                (legacy, self.owner_ref),
+            )
+            row = cur.fetchone()
+        return self._thread(row) if row else None
+
+    def get_thread(self, thread_id: str) -> ThreadMeta | None:
+        with self._read() as cur:
+            cur.execute(
+                "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+                (thread_id, self.owner_ref),
+            )
+            row = cur.fetchone()
+        return self._thread(row) if row else None
+
+    def list_threads(
+        self,
+        *,
+        limit: int = 20,
+        include_archived: bool = False,
+        kinds: list[str] | None = None,
+    ) -> list[ThreadSummary]:
+        """List threads for this owner.
+
+        By default only non-archived ``chat`` threads are returned, so cron/job
+        imports and system sessions stay out of the everyday conversation list.
+        """
+        where = "owner_ref=?"
+        params: list[Any] = [self.owner_ref]
+        if not include_archived:
+            where += " AND status <> 'archived'"
+        wanted = list(kinds) if kinds is not None else ["chat"]
+        wanted = [str(k).strip() for k in wanted if str(k).strip()]
+        if wanted:
+            marks = ",".join("?" for _ in wanted)
+            where += f" AND kind IN ({marks})"
+            params.extend(wanted)
+        with self._read() as cur:
+            cur.execute(
+                f"SELECT * FROM threads WHERE {where} ORDER BY updated_at DESC LIMIT ?",
+                (*params, max(0, int(limit))),
+            )
+            rows = cur.fetchall()
+        return [self._summary(row) for row in rows]
+
+    def archive_thread(self, thread_id: str) -> bool:
+        """Mark a thread as archived without deleting history."""
+        now = _now()
+        with self._write() as cur:
+            self._thread_for_cursor(cur, thread_id)
+            cur.execute(
+                "UPDATE threads SET status='archived', updated_at=? WHERE thread_id=?",
+                (now, thread_id),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def enqueue_turn(
+        self,
+        thread_id: str,
+        inp: TurnInput,
+        *,
+        kind: str = "user",
+        channel_id: str | None = None,
+        endpoint_id: str | None = None,
+        author_ref: str | None = None,
+    ) -> TurnRecord:
+        now = _now()
+        with self._write() as cur:
+            thread = self._require_open_thread(cur, thread_id)
+            turn_id = thread.last_turn_id + 1
+            cur.execute(
+                """
+                INSERT INTO turns
+                    (thread_id, turn_id, kind, status, input_ref, channel_id, endpoint_id,
+                     author_ref, created_at)
+                VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                """,
+                (
+                    thread_id,
+                    turn_id,
+                    kind,
+                    _json(inp.to_dict()),
+                    channel_id,
+                    endpoint_id,
+                    author_ref,
+                    now,
+                ),
+            )
+            cur.execute(
+                "UPDATE threads SET last_turn_id=?, updated_at=? WHERE thread_id=?",
+                (turn_id, now, thread_id),
+            )
+            row = cur.execute(
+                "SELECT * FROM turns WHERE thread_id=? AND turn_id=?",
+                (thread_id, turn_id),
+            ).fetchone()
+        return self._turn(row)  # type: ignore[arg-type]
+
+    def start_turn(self, thread_id: str, turn_id: int) -> int:
+        now = _now()
+        with self._write() as cur:
+            thread = self._thread_for_cursor(cur, thread_id)
+            row = cur.execute(
+                "SELECT status, base_seq FROM turns WHERE thread_id=? AND turn_id=?",
+                (thread_id, turn_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"turn 不存在: {thread_id}/{turn_id}")
+            if row["status"] == "running":
+                return int(row["base_seq"] or 0)
+            if row["status"] != "pending":
+                raise ThreadConflict(f"turn 状态不能启动: {row['status']}")
+            cur.execute(
+                "UPDATE turns SET status='running', base_seq=?, started_at=? WHERE thread_id=? AND turn_id=?",
+                (thread.head_seq, now, thread_id, turn_id),
+            )
+            return thread.head_seq
+
+    def refresh_running_base_seq(self, thread_id: str, turn_id: int) -> int:
+        """Point a running turn at the current head so a conflicted commit can retry."""
+        with self._write() as cur:
+            thread = self._thread_for_cursor(cur, thread_id)
+            row = cur.execute(
+                "SELECT status FROM turns WHERE thread_id=? AND turn_id=?",
+                (thread_id, turn_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"turn 不存在: {thread_id}/{turn_id}")
+            if row["status"] != "running":
+                raise ThreadConflict(f"turn 状态不能重试提交: {row['status']}")
+            cur.execute(
+                "UPDATE turns SET base_seq=? WHERE thread_id=? AND turn_id=?",
+                (thread.head_seq, thread_id, turn_id),
+            )
+            return int(thread.head_seq)
+
+    def pending_turns(self) -> list[TurnRecord]:
+        with self._read() as cur:
+            rows = cur.execute(
+                """
+                SELECT * FROM turns
+                WHERE status='pending'
+                  AND thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?)
+                ORDER BY created_at, turn_id
+                """,
+                (self.owner_ref,),
+            ).fetchall()
+        return [self._turn(row) for row in rows]
+
+    def get_runtime_prefs(self, thread_id: str) -> tuple[str | None, bool | None]:
+        """Return ``(approvals_reviewer, approval_bypass)``. None means unset."""
+        with self._read() as cur:
+            row = cur.execute(
+                """
+                SELECT approvals_reviewer, approval_bypass FROM threads
+                WHERE thread_id=? AND owner_ref=?
+                """,
+                (thread_id, self.owner_ref),
+            ).fetchone()
+        if row is None:
+            return None, None
+        reviewer = str(row["approvals_reviewer"] or "").strip()
+        if reviewer not in {"user", "auto_review"}:
+            reviewer = None
+        raw_bypass = row["approval_bypass"]
+        bypass = None if raw_bypass is None else bool(raw_bypass)
+        return reviewer, bypass
+
+    def set_runtime_prefs(
+        self,
+        thread_id: str,
+        *,
+        approvals_reviewer: str | None = None,
+        approval_bypass: bool | None = None,
+        update_reviewer: bool = False,
+        update_bypass: bool = False,
+    ) -> None:
+        with self._write() as cur:
+            self._thread_for_cursor(cur, thread_id)
+            if update_reviewer:
+                reviewer = (approvals_reviewer or "").strip()
+                if reviewer not in {"user", "auto_review"}:
+                    reviewer = ""
+                cur.execute(
+                    "UPDATE threads SET approvals_reviewer=? WHERE thread_id=?",
+                    (reviewer or None, thread_id),
+                )
+            if update_bypass:
+                cur.execute(
+                    "UPDATE threads SET approval_bypass=? WHERE thread_id=?",
+                    (None if approval_bypass is None else int(bool(approval_bypass)), thread_id),
+                )
+
+    def commit_turn(
+        self,
+        thread_id: str,
+        turn_id: int,
+        *,
+        base_seq: int,
+        events: list[NewEvent],
+        checkpoint: ThreadCheckpoint,
+        consumed_inbox_ids: list[int] | None = None,
+        lease_owner: str | None = None,
+    ) -> int:
+        now = _now()
+        consumed = list(consumed_inbox_ids or [])
+        with self._write() as cur:
+            thread = self._thread_for_cursor(cur, thread_id)
+            if thread.head_seq != int(base_seq):
+                raise ThreadConflict(
+                    f"thread head 已变化: expected={base_seq}, actual={thread.head_seq}"
+                )
+            turn = cur.execute(
+                "SELECT status, lease_owner, lease_expires_at FROM turns WHERE thread_id=? AND turn_id=?",
+                (thread_id, turn_id),
+            ).fetchone()
+            if turn is None:
+                raise KeyError(f"turn 不存在: {thread_id}/{turn_id}")
+            if turn["status"] != "running":
+                raise ThreadConflict(f"turn 状态不能提交: {turn['status']}")
+            db_lease_owner = turn["lease_owner"]
+            db_lease_expires = turn["lease_expires_at"]
+            if db_lease_owner is not None:
+                if lease_owner is not None and lease_owner != db_lease_owner:
+                    raise ThreadConflict("turn lease 已被其他 worker 持有")
+                if db_lease_expires and str(db_lease_expires) < now:
+                    raise ThreadConflict("turn lease 已过期，不能提交")
+            head = thread.head_seq
+            for event in events:
+                head += 1
+                self._insert_event(cur, thread_id, head, turn_id, event, now)
+            checkpoint = replace(checkpoint, thread_id=thread_id, upto_seq=head)
+            cur.execute(
+                "INSERT OR REPLACE INTO checkpoints(thread_id, upto_seq, payload, created_at) VALUES (?, ?, ?, ?)",
+                (thread_id, head, _json(asdict(checkpoint)), now),
+            )
+            cur.execute(
+                """
+                UPDATE turns SET status='committed', finished_at=?
+                WHERE thread_id=? AND turn_id=?
+                """,
+                (now, thread_id, turn_id),
+            )
+            if consumed:
+                marks = ",".join("?" for _ in consumed)
+                cur.execute(
+                    f"UPDATE inbox SET consumed_turn_id=? WHERE thread_id=? AND inbox_id IN ({marks}) AND consumed_turn_id IS NULL",
+                    (turn_id, thread_id, *consumed),
+                )
+            cur.execute(
+                "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=?",
+                (head, now, thread_id),
+            )
+            cur.execute(
+                """
+                DELETE FROM checkpoints
+                WHERE thread_id=? AND upto_seq NOT IN (
+                    SELECT upto_seq FROM checkpoints
+                    WHERE thread_id=?
+                    ORDER BY upto_seq DESC
+                    LIMIT 2
+                )
+                """,
+                (thread_id, thread_id),
+            )
+        return head
+
+    def save_checkpoint(self, thread_id: str, checkpoint: ThreadCheckpoint) -> int:
+        """Persist the current context without committing the open turn.
+
+        Used right after compress so a crash does not restore the pre-fold
+        messages while long-term memory already has the chapter.
+        """
+        now = _now()
+        with self._write() as cur:
+            thread = self._require_open_thread(cur, thread_id)
+            seq = int(thread.head_seq)
+            saved = replace(checkpoint, thread_id=thread_id, upto_seq=seq)
+            cur.execute(
+                "INSERT OR REPLACE INTO checkpoints(thread_id, upto_seq, payload, created_at) VALUES (?, ?, ?, ?)",
+                (thread_id, seq, _json(asdict(saved)), now),
+            )
+            cur.execute(
+                """
+                DELETE FROM checkpoints
+                WHERE thread_id=? AND upto_seq NOT IN (
+                    SELECT upto_seq FROM checkpoints
+                    WHERE thread_id=?
+                    ORDER BY upto_seq DESC
+                    LIMIT 2
+                )
+                """,
+                (thread_id, thread_id),
+            )
+        return seq
+
+    def mark_turn(
+        self,
+        thread_id: str,
+        turn_id: int,
+        status: TurnStatus,
+        *,
+        error: str | None = None,
+        events: tuple[NewEvent, ...] | list[NewEvent] = (),
+    ) -> None:
+        if status not in {"pending", "running", "committed", "interrupted", "failed"}:
+            raise ValueError(f"无效 turn 状态: {status}")
+        now = _now()
+        with self._write() as cur:
+            thread = self._thread_for_cursor(cur, thread_id)
+            for event in events:
+                thread = replace(thread, head_seq=thread.head_seq + 1)
+                self._insert_event(cur, thread_id, thread.head_seq, turn_id, event, now)
+            cur.execute(
+                "UPDATE turns SET status=?, error=?, finished_at=? WHERE thread_id=? AND turn_id=?",
+                (
+                    status,
+                    error,
+                    now if status in {"committed", "interrupted", "failed"} else None,
+                    thread_id,
+                    turn_id,
+                ),
+            )
+            cur.execute(
+                "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=?",
+                (thread.head_seq, now, thread_id),
+            )
+
+    def recover_on_startup(self) -> RecoveryReport:
+        requeued: list[TurnRecord] = []
+        interrupted: list[TurnRecord] = []
+        now = _now()
+        with self._write() as cur:
+            cur.execute(
+                "SELECT * FROM turns WHERE thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?) AND status IN ('pending','running') ORDER BY created_at, turn_id",
+                (self.owner_ref,),
+            )
+            rows = cur.fetchall()
+            for row in rows:
+                record = self._turn(row)
+                if record.status == "pending":
+                    requeued.append(record)
+                    continue
+                thread = self._thread_for_cursor(cur, record.thread_id)
+                payload = {
+                    "text": record.input.text,
+                    "content_refs": record.input.content_refs,
+                }
+                head = thread.head_seq + 1
+                user_event = NewEvent(
+                    kind="user_input",
+                    role="user",
+                    text=record.input.text,
+                    payload=payload,
+                    channel_id=record.channel_id,
+                    endpoint_id=record.endpoint_id,
+                    author_ref=record.author_ref,
+                )
+                self._insert_event(
+                    cur, record.thread_id, head, record.turn_id, user_event, now
+                )
+                head += 1
+                finished_tools, unknown_tools = self._journal_names(
+                    cur, record.thread_id, record.turn_id
+                )
+                interrupted_event = NewEvent(
+                    kind="turn_interrupted",
+                    role="system",
+                    text="上一轮执行中断",
+                    payload={
+                        "turn_id": record.turn_id,
+                        "finished_tools": finished_tools,
+                        "unknown_tools": unknown_tools,
+                    },
+                )
+                self._insert_event(
+                    cur, record.thread_id, head, record.turn_id, interrupted_event, now
+                )
+                cur.execute(
+                    "UPDATE turns SET status='interrupted', finished_at=?, error=? WHERE thread_id=? AND turn_id=?",
+                    (now, "进程重启时 turn 正在运行", record.thread_id, record.turn_id),
+                )
+                cur.execute(
+                    "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=?",
+                    (head, now, record.thread_id),
+                )
+                interrupted.append(
+                    replace(
+                        record,
+                        status="interrupted",
+                        error="进程重启时 turn 正在运行",
+                        finished_at=now,
+                    )
+                )
+        return RecoveryReport(requeued_turns=requeued, interrupted_turns=interrupted)
+
+    def load_state(self, thread_id: str) -> ThreadState:
+        thread = self.get_thread(thread_id)
+        if thread is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        checkpoint = self.latest_checkpoint(thread_id) or ThreadCheckpoint(
+            thread_id=thread_id, upto_seq=0
+        )
+        tail = self.events_after(thread_id, checkpoint.upto_seq)
+        with self._read() as cur:
+            cur.execute(
+                "SELECT * FROM inbox WHERE thread_id=? AND consumed_turn_id IS NULL ORDER BY inbox_id",
+                (thread_id,),
+            )
+            inbox = [self._inbox(row) for row in cur.fetchall()]
+        return ThreadState(
+            thread=thread, checkpoint=checkpoint, tail_events=tail, pending_inbox=inbox
+        )
+
+    def latest_checkpoint(self, thread_id: str) -> ThreadCheckpoint | None:
+        if self.get_thread(thread_id) is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        with self._read() as cur:
+            cur.execute(
+                "SELECT payload FROM checkpoints WHERE thread_id=? ORDER BY upto_seq DESC LIMIT 1",
+                (thread_id,),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return None
+        return self._checkpoint(json.loads(row["payload"]))
+
+    def events_after(self, thread_id: str, seq: int) -> list[ThreadEvent]:
+        if self.get_thread(thread_id) is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        with self._read() as cur:
+            cur.execute(
+                "SELECT * FROM events WHERE thread_id=? AND seq>? ORDER BY seq",
+                (thread_id, int(seq)),
+            )
+            return [self._event(row) for row in cur.fetchall()]
+
+    def journal_begin(
+        self,
+        key: JournalKey,
+        *,
+        tool_name: str,
+        args_hash: str,
+        side_effect: bool,
+    ) -> JournalEntry | None:
+        if self.get_thread(key.thread_id) is None:
+            raise KeyError(f"thread 不存在: {key.thread_id}")
+        now = _now()
+        with self._write() as cur:
+            row = cur.execute(
+                "SELECT * FROM tool_journal WHERE thread_id=? AND turn_id=? AND call_index=?",
+                (key.thread_id, key.turn_id, key.call_index),
+            ).fetchone()
+            if row is not None:
+                if row["args_hash"] != args_hash or row["tool_name"] != tool_name:
+                    raise ThreadConflict("tool journal key 已被不同参数占用")
+                return self._journal(row)
+            cur.execute(
+                """
+                INSERT INTO tool_journal
+                    (thread_id, turn_id, call_index, tool_name, args_hash, side_effect, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'started', ?)
+                """,
+                (
+                    key.thread_id,
+                    key.turn_id,
+                    key.call_index,
+                    tool_name,
+                    args_hash,
+                    int(side_effect),
+                    now,
+                ),
+            )
+        return None
+
+    def journal_finish(
+        self,
+        key: JournalKey,
+        *,
+        status: str,
+        summary: str,
+        result_ref: str | None = None,
+    ) -> None:
+        if self.get_thread(key.thread_id) is None:
+            raise KeyError(f"thread 不存在: {key.thread_id}")
+        with self._write() as cur:
+            cur.execute(
+                """
+                UPDATE tool_journal SET status=?, result_summary=?, result_ref=?, finished_at=?
+                WHERE thread_id=? AND turn_id=? AND call_index=?
+                """,
+                (
+                    status,
+                    summary,
+                    result_ref,
+                    _now(),
+                    key.thread_id,
+                    key.turn_id,
+                    key.call_index,
+                ),
+            )
+
+    def append_inbox(
+        self,
+        thread_id: str,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        wake: bool = False,
+        dedupe_key: str | None = None,
+    ) -> int | None:
+        """Append an inbox event without advancing ``threads.head_seq``.
+
+        ``wake=True`` is only a persistence hint; scheduling and consuming wake
+        turns is owned exclusively by ``ThreadCoordinator``.
+        """
+        with self._write() as cur:
+            self._require_open_thread(cur, thread_id)
+            if dedupe_key:
+                existing = cur.execute(
+                    "SELECT inbox_id FROM inbox WHERE dedupe_key=?", (dedupe_key,)
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["inbox_id"])
+            cur.execute(
+                "INSERT INTO inbox(thread_id, kind, payload, wake, dedupe_key, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (thread_id, kind, _json(payload), int(wake), dedupe_key, _now()),
+            )
+            return int(cur.lastrowid)
+
+    def search(
+        self, query: str, *, thread_ids: list[str] | None = None, top_k: int = 5
+    ) -> list[SearchHit]:
+        query = str(query or "").strip()
+        limit = max(0, int(top_k))
+        if not query or limit == 0:
+            return []
+        tokens = [token for token in query.split() if token]
+        # FTS5 trigram cannot index terms shorter than 3 characters (e.g. 1-2 char CJK words).
+        use_like = any(len(token) < 3 for token in tokens)
+        rows: list[sqlite3.Row] = []
+        if not use_like:
+            fts_query = " OR ".join(
+                '"' + token.replace('"', '""') + '"' for token in tokens
+            )
+            clauses = [
+                "f.text MATCH ?",
+                "f.thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?)",
+            ]
+            params: list[Any] = [fts_query, self.owner_ref]
+            if thread_ids:
+                marks = ",".join("?" for _ in thread_ids)
+                clauses.append(f"f.thread_id IN ({marks})")
+                params.extend(thread_ids)
+            params.append(limit)
+            with self._read() as cur:
+                cur.execute(
+                    f"SELECT f.* FROM events_fts f WHERE {' AND '.join(clauses)} ORDER BY rank LIMIT ?",
+                    params,
+                )
+                rows = cur.fetchall()
+        if use_like or not rows:
+            like_clauses = ["e.text LIKE ? ESCAPE '\\'" for _ in tokens]
+            clauses = [
+                "(" + " OR ".join(like_clauses) + ")",
+                "e.thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?)",
+            ]
+            params = [
+                "%"
+                + token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                + "%"
+                for token in tokens
+            ]
+            params.append(self.owner_ref)
+            if thread_ids:
+                marks = ",".join("?" for _ in thread_ids)
+                clauses.append(f"e.thread_id IN ({marks})")
+                params.extend(thread_ids)
+            params.append(limit)
+            with self._read() as cur:
+                cur.execute(
+                    f"""
+                    SELECT e.thread_id, e.seq AS event_seq, e.created_at,
+                           e.channel_id, e.role, e.kind, e.text
+                    FROM events e
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY e.created_at DESC, e.seq DESC
+                    LIMIT ?
+                    """,
+                    params,
+                )
+                rows = cur.fetchall()
+        return [
+            SearchHit(
+                thread_id=str(row["thread_id"]),
+                event_seq=int(row["event_seq"]),
+                created_at=str(row["created_at"]),
+                channel_id=row["channel_id"],
+                role=row["role"],
+                kind=str(row["kind"]),
+                snippet=str(row["text"]),
+            )
+            for row in rows
+        ]
+
+    def context(self, thread_id: str, seq: int, n: int = 5) -> list[ThreadEvent]:
+        if self.get_thread(thread_id) is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        with self._read() as cur:
+            cur.execute(
+                "SELECT * FROM events WHERE thread_id=? AND seq BETWEEN ? AND ? ORDER BY seq",
+                (thread_id, max(1, int(seq) - int(n)), int(seq) + int(n)),
+            )
+            return [self._event(row) for row in cur.fetchall()]
+
+    def scroll(
+        self, thread_id: str, seq: int, direction: str, n: int = 5
+    ) -> list[ThreadEvent]:
+        if self.get_thread(thread_id) is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        if direction not in {"before", "after"}:
+            raise ValueError("direction 必须是 before 或 after")
+        order = "DESC" if direction == "before" else "ASC"
+        op = "<" if direction == "before" else ">"
+        with self._read() as cur:
+            cur.execute(
+                f"SELECT * FROM events WHERE thread_id=? AND seq {op} ? ORDER BY seq {order} LIMIT ?",
+                (thread_id, int(seq), max(0, int(n))),
+            )
+            events = [self._event(row) for row in cur.fetchall()]
+        return list(reversed(events)) if direction == "before" else events
+
+    def list_journal(self, thread_id: str, turn_id: int) -> list[JournalEntry]:
+        if self.get_thread(thread_id) is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        with self._read() as cur:
+            cur.execute(
+                "SELECT * FROM tool_journal WHERE thread_id=? AND turn_id=? ORDER BY call_index",
+                (thread_id, int(turn_id)),
+            )
+            return [self._journal(row) for row in cur.fetchall()]
+
+    def claim_lease(
+        self, thread_id: str, turn_id: int, owner: str, ttl_seconds: float
+    ) -> str:
+        lease_owner = str(owner or "").strip()
+        if not lease_owner:
+            raise ValueError("lease owner 不能为空")
+        expires = (
+            datetime.now(timezone.utc) + timedelta(seconds=float(ttl_seconds))
+        ).isoformat()
+        with self._write() as cur:
+            thread = self._thread_for_cursor(cur, thread_id)
+            row = cur.execute(
+                "SELECT status, base_seq FROM turns WHERE thread_id=? AND turn_id=?",
+                (thread_id, int(turn_id)),
+            ).fetchone()
+            if row is None or row["status"] != "running":
+                raise ThreadConflict("只有 running turn 可以获取 lease")
+            cur.execute(
+                "UPDATE turns SET lease_owner=?, lease_expires_at=? WHERE thread_id=? AND turn_id=?",
+                (lease_owner, expires, thread_id, int(turn_id)),
+            )
+            base_seq = int(row["base_seq"] or thread.head_seq)
+        return f"{int(turn_id)}:{base_seq}"
+
+    def renew_lease(
+        self, thread_id: str, turn_id: int, owner: str, ttl_seconds: float
+    ) -> str:
+        expires = (
+            datetime.now(timezone.utc) + timedelta(seconds=float(ttl_seconds))
+        ).isoformat()
+        with self._write() as cur:
+            row = cur.execute(
+                "SELECT status, base_seq, lease_owner FROM turns WHERE thread_id=? AND turn_id=?",
+                (thread_id, int(turn_id)),
+            ).fetchone()
+            if row is None or row["lease_owner"] != owner or row["status"] != "running":
+                raise ThreadConflict("lease 不属于该 worker 或 turn 已结束")
+            cur.execute(
+                "UPDATE turns SET lease_expires_at=? WHERE thread_id=? AND turn_id=?",
+                (expires, thread_id, int(turn_id)),
+            )
+            return f"{int(turn_id)}:{int(row['base_seq'] or 0)}"
+
+    def expire_due_leases(self, *, now: str | None = None) -> list[TurnRecord]:
+        current = now or _now()
+        expired: list[TurnRecord] = []
+        with self._write() as cur:
+            cur.execute(
+                """
+                SELECT * FROM turns
+                WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                  AND thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?)
+                """,
+                (current, self.owner_ref),
+            )
+            rows = cur.fetchall()
+            for row in rows:
+                record = self._turn(row)
+                thread = self._thread_for_cursor(cur, record.thread_id)
+                head = thread.head_seq + 1
+                self._insert_event(
+                    cur,
+                    record.thread_id,
+                    head,
+                    record.turn_id,
+                    NewEvent(
+                        kind="user_input",
+                        role="user",
+                        text=record.input.text,
+                        payload={
+                            "text": record.input.text,
+                            "content_refs": record.input.content_refs,
+                        },
+                        channel_id=record.channel_id,
+                        endpoint_id=record.endpoint_id,
+                        author_ref=record.author_ref,
+                    ),
+                    current,
+                )
+                head += 1
+                finished_tools, unknown_tools = self._journal_names(
+                    cur, record.thread_id, record.turn_id
+                )
+                self._insert_event(
+                    cur,
+                    record.thread_id,
+                    head,
+                    record.turn_id,
+                    NewEvent(
+                        kind="turn_interrupted",
+                        role="system",
+                        text="worker lease 已过期",
+                        payload={
+                            "turn_id": record.turn_id,
+                            "reason": "lease_expired",
+                            "finished_tools": finished_tools,
+                            "unknown_tools": unknown_tools,
+                        },
+                    ),
+                    current,
+                )
+                cur.execute(
+                    "UPDATE turns SET status='interrupted', error=?, finished_at=? WHERE thread_id=? AND turn_id=?",
+                    ("lease expired", current, record.thread_id, record.turn_id),
+                )
+                cur.execute(
+                    "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=?",
+                    (head, current, record.thread_id),
+                )
+                expired.append(replace(record, status="interrupted", error="lease expired"))
+        return expired
+
+    @staticmethod
+    def _journal_names(
+        cur: sqlite3.Cursor, thread_id: str, turn_id: int
+    ) -> tuple[list[str], list[str]]:
+        cur.execute(
+            "SELECT tool_name, status FROM tool_journal WHERE thread_id=? AND turn_id=? ORDER BY call_index",
+            (thread_id, int(turn_id)),
+        )
+        finished: list[str] = []
+        unknown: list[str] = []
+        for row in cur.fetchall():
+            name = str(row["tool_name"])
+            if row["status"] == "finished":
+                finished.append(name)
+            elif row["status"] == "started":
+                unknown.append(name)
+        return finished, unknown
+
+    def close(self) -> None:
+        with self._lock:
+            for rconn in self._read_conns:
+                try:
+                    rconn.close()
+                except Exception:
+                    pass
+            self._read_conns.clear()
+            self._read_local = threading.local()
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    def _thread_for_cursor(self, cur: sqlite3.Cursor, thread_id: str) -> ThreadMeta:
+        row = cur.execute(
+            "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+            (thread_id, self.owner_ref),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"thread 不存在: {thread_id}")
+        return self._thread(row)
+
+    def _require_open_thread(self, cur: sqlite3.Cursor, thread_id: str) -> ThreadMeta:
+        thread = self._thread_for_cursor(cur, thread_id)
+        if thread.status != "open":
+            raise ThreadConflict(f"thread 已归档: {thread_id}")
+        return thread
+
+    @staticmethod
+    def _insert_event(
+        cur: sqlite3.Cursor,
+        thread_id: str,
+        seq: int,
+        turn_id: int | None,
+        event: NewEvent,
+        created_at: str,
+    ) -> None:
+        cur.execute(
+            """
+            INSERT INTO events(thread_id, seq, turn_id, kind, role, text, payload,
+                               channel_id, endpoint_id, author_ref, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                thread_id,
+                seq,
+                turn_id,
+                event.kind,
+                event.role,
+                event.text,
+                _json(event.payload),
+                event.channel_id,
+                event.endpoint_id,
+                event.author_ref,
+                created_at,
+            ),
+        )
+        cur.execute(
+            "INSERT INTO events_fts(text, thread_id, event_seq, created_at, channel_id, role, kind) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                event.text,
+                thread_id,
+                seq,
+                created_at,
+                event.channel_id,
+                event.role,
+                event.kind,
+            ),
+        )
+
+    @staticmethod
+    def _thread(row: sqlite3.Row) -> ThreadMeta:
+        return ThreadMeta(
+            thread_id=str(row["thread_id"]),
+            owner_ref=str(row["owner_ref"]),
+            kind=str(row["kind"]),
+            parent_thread_id=row["parent_thread_id"],
+            title=row["title"],
+            head_seq=int(row["head_seq"]),
+            last_turn_id=int(row["last_turn_id"]),
+            status=str(row["status"]),
+            legacy_session_id=row["legacy_session_id"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _summary(row: sqlite3.Row) -> ThreadSummary:
+        return ThreadSummary(
+            thread_id=str(row["thread_id"]),
+            owner_ref=str(row["owner_ref"]),
+            kind=str(row["kind"]),
+            title=row["title"],
+            head_seq=int(row["head_seq"]),
+            last_turn_id=int(row["last_turn_id"]),
+            status=str(row["status"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _turn(row: sqlite3.Row) -> TurnRecord:
+        return TurnRecord(
+            thread_id=str(row["thread_id"]),
+            turn_id=int(row["turn_id"]),
+            kind=str(row["kind"]),
+            status=str(row["status"]),
+            base_seq=int(row["base_seq"]) if row["base_seq"] is not None else None,
+            input=TurnInput.from_dict(json.loads(row["input_ref"])),
+            channel_id=row["channel_id"],
+            endpoint_id=row["endpoint_id"],
+            author_ref=row["author_ref"],
+            error=row["error"],
+            created_at=str(row["created_at"]),
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+    @staticmethod
+    def _event(row: sqlite3.Row) -> ThreadEvent:
+        raw = json.loads(row["payload"])
+        return ThreadEvent(
+            thread_id=str(row["thread_id"]),
+            seq=int(row["seq"]),
+            turn_id=int(row["turn_id"]) if row["turn_id"] is not None else None,
+            kind=str(row["kind"]),
+            role=row["role"],
+            text=str(row["text"]),
+            payload=raw if isinstance(raw, dict) else {},
+            channel_id=row["channel_id"],
+            endpoint_id=row["endpoint_id"],
+            author_ref=row["author_ref"],
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _checkpoint(raw: dict[str, Any]) -> ThreadCheckpoint:
+        values = dict(raw)
+        for key in (
+            "recent_messages",
+            "active_goals",
+            "decisions",
+            "open_questions",
+            "artifact_refs",
+        ):
+            if not isinstance(values.get(key), list):
+                values[key] = []
+        if not isinstance(values.get("jobs"), dict):
+            values["jobs"] = {}
+        if not isinstance(values.get("token_usage"), dict):
+            values["token_usage"] = {}
+        return ThreadCheckpoint(
+            thread_id=str(values.get("thread_id", "")),
+            upto_seq=int(values.get("upto_seq", 0)),
+            turn_count=int(values.get("turn_count", 0)),
+            compression_round=int(values.get("compression_round", 0)),
+            running_summary=values.get("running_summary"),
+            recent_messages=values["recent_messages"],
+            active_goals=values["active_goals"],
+            decisions=[str(item) for item in values["decisions"]],
+            open_questions=[str(item) for item in values["open_questions"]],
+            artifact_refs=values["artifact_refs"],
+            jobs=values["jobs"],
+            preferred_llm_provider=values.get("preferred_llm_provider"),
+            token_usage={
+                str(key): int(value) for key, value in values["token_usage"].items()
+            },
+        )
+
+    @staticmethod
+    def _inbox(row: sqlite3.Row) -> InboxItem:
+        return InboxItem(
+            thread_id=str(row["thread_id"]),
+            inbox_id=int(row["inbox_id"]),
+            kind=str(row["kind"]),
+            payload=json.loads(row["payload"]),
+            wake=bool(row["wake"]),
+            consumed_turn_id=(
+                int(row["consumed_turn_id"])
+                if row["consumed_turn_id"] is not None
+                else None
+            ),
+            created_at=str(row["created_at"]),
+        )
+
+    @staticmethod
+    def _journal(row: sqlite3.Row) -> JournalEntry:
+        return JournalEntry(
+            key=JournalKey(
+                str(row["thread_id"]), int(row["turn_id"]), int(row["call_index"])
+            ),
+            tool_name=str(row["tool_name"]),
+            args_hash=str(row["args_hash"]),
+            side_effect=bool(row["side_effect"]),
+            status=str(row["status"]),
+            result_summary=row["result_summary"],
+            result_ref=row["result_ref"],
+            created_at=str(row["created_at"]),
+            finished_at=row["finished_at"],
+        )

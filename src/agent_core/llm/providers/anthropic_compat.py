@@ -20,13 +20,78 @@ from typing import Any, Callable, Dict, List, Optional
 import httpx
 
 from agent_core.llm.capabilities import Capabilities
-from agent_core.llm.response import LLMResponse, ToolCall, TokenUsage
+from agent_core.llm.http_client import build_async_client, normalize_proxy
 from agent_core.llm.providers.openai_compat import _merge_inline_thinking
+from agent_core.llm.response import LLMResponse, TokenUsage, ToolCall
 
 from .base import BaseProvider
 
 logger = logging.getLogger(__name__)
+
+# 连接建立后、尚未吐出任何 SSE 字节时可以安全重试。
+# ReadError 是对端或中间链路直接断开（不是本地 ReadTimeout），kimi 长思考经常撞上。
+_RETRYABLE_TRANSPORT_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ReadTimeout,
+    httpx.ConnectTimeout,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.ProxyError,
+)
 _SSE_LINE_RE = re.compile(r"^(event|data):\s?(.*)")
+
+
+def assemble_stream_content_blocks(
+    blocks: Dict[int, Dict[str, Any]],
+) -> Optional[List[Dict[str, Any]]]:
+    """把流式 content block 收成下一轮可回放的 Anthropic content。
+
+    思考块必须带 signature。缺签名时返回 None，避免把无签名思考写进历史后被 400。
+    """
+    if not blocks:
+        return None
+    out: List[Dict[str, Any]] = []
+    for idx in sorted(blocks):
+        block = blocks[idx]
+        if not isinstance(block, dict):
+            continue
+        kind = str(block.get("type") or "")
+        if kind == "thinking":
+            signature = str(block.get("signature") or "")
+            if not signature:
+                return None
+            out.append(
+                {
+                    "type": "thinking",
+                    "thinking": str(block.get("thinking") or ""),
+                    "signature": signature,
+                }
+            )
+        elif kind == "text":
+            text = str(block.get("text") or "")
+            if text:
+                out.append({"type": "text", "text": text})
+        elif kind == "tool_use":
+            name = str(block.get("name") or "").strip()
+            tool_id = str(block.get("id") or "").strip()
+            raw_input = block.get("input")
+            if (
+                not name
+                or not tool_id
+                or block.get("input_invalid")
+                or not isinstance(raw_input, dict)
+            ):
+                continue
+            out.append(
+                {
+                    "type": "tool_use",
+                    "id": tool_id,
+                    "name": name,
+                    "input": raw_input,
+                }
+            )
+    return out or None
 
 
 def _content_delta_has_visible_text(existing_parts: List[str], delta: str) -> bool:
@@ -38,6 +103,25 @@ def _content_delta_has_visible_text(existing_parts: List[str], delta: str) -> bo
     if not isinstance(delta, str) or not delta:
         return False
     return bool(("".join(existing_parts) + delta).strip())
+
+
+class _AnthropicStreamError(RuntimeError):
+    """SSE 流内返回的 error 事件，供 error_info 归类为可重试的流式错误。"""
+
+
+def _anthropic_image_block(image_url: str) -> Dict[str, Any]:
+    raw = image_url.strip()
+    if raw.startswith("data:") and ";base64," in raw:
+        header, b64 = raw.split(";base64,", 1)
+        mime = header[5:].strip() or "image/png"
+        return {
+            "type": "image",
+            "source": {"type": "base64", "media_type": mime, "data": b64},
+        }
+    return {
+        "type": "image",
+        "source": {"type": "url", "url": raw},
+    }
 
 
 def _convert_openai_user_content_part_to_anthropic(part: Any) -> Any:
@@ -52,10 +136,7 @@ def _convert_openai_user_content_part_to_anthropic(part: Any) -> Any:
     if part_type == "image_url":
         image_url = (part.get("image_url") or {}).get("url")
         if isinstance(image_url, str) and image_url.strip():
-            return {
-                "type": "image",
-                "source": {"type": "url", "url": image_url.strip()},
-            }
+            return _anthropic_image_block(image_url)
 
     if part_type == "video_url":
         # Kimi Coding（Anthropic Messages 兼容）接受 url 源的 video block；
@@ -208,11 +289,19 @@ class AnthropicCompatProvider(BaseProvider):
         http_headers = dict(headers or {})
         # Anthropic 需要特定 header
         http_headers.setdefault("anthropic-version", "2023-06-01")
-        
-        self._http_client = httpx.AsyncClient(
+        trust_env = bool(self._vendor_params.pop("trust_env", True))
+        proxy_url = normalize_proxy(self._vendor_params.pop("proxy", None))
+        self._proxy_url = proxy_url
+        self._http_client = build_async_client(
             headers=http_headers,
             timeout=request_timeout_seconds,
+            trust_env=trust_env,
+            proxy=proxy_url,
         )
+        if proxy_url:
+            logger.info(
+                "AnthropicCompatProvider[%s] 出站代理 %s", self._name, proxy_url
+            )
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
 
@@ -263,26 +352,24 @@ class AnthropicCompatProvider(BaseProvider):
         headers = self._build_auth_headers()
         headers["Content-Type"] = "application/json"
 
-        # 合并 vendor_params 到 payload
+        # 合并 vendor_params 到 payload 副本，避免就地污染调用方 dict
+        request_payload = dict(payload)
         if self._vendor_params:
-            payload.update(self._vendor_params)
+            request_payload.update(self._vendor_params)
 
         last_exc: Optional[Exception] = None
         for attempt in range(3):
             try:
-                response = await self._http_client.post(url, headers=headers, json=payload)
+                response = await self._http_client.post(
+                    url, headers=headers, json=request_payload
+                )
                 response.raise_for_status()
                 return response.json()
-            except (
-                httpx.RemoteProtocolError,
-                httpx.ConnectError,
-                httpx.ReadTimeout,
-                httpx.ConnectTimeout,
-            ) as exc:
+            except _RETRYABLE_TRANSPORT_ERRORS as exc:
                 last_exc = exc
                 if attempt >= 2:
                     raise
-                delay = float(2 ** attempt)
+                delay = float(2**attempt)
                 logger.warning(
                     "Anthropic 请求瞬时网络错误 (%r)，%.0fs 后重试 (%d/2)",
                     exc,
@@ -318,6 +405,7 @@ class AnthropicCompatProvider(BaseProvider):
         usage_output_tokens = 0
 
         tool_calls_map: Dict[int, Dict[str, Any]] = {}
+        content_blocks: Dict[int, Dict[str, Any]] = {}
 
         async def _emit_delta(
             cb: Optional[Callable[[str], Any]],
@@ -349,10 +437,17 @@ class AnthropicCompatProvider(BaseProvider):
                 return
             try:
                 parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                entry["input_invalid"] = True
+                logger.warning(
+                    "Anthropic stream tool input JSON 解析失败，已跳过该工具调用，len=%d",
+                    len(raw),
+                )
+            else:
                 if isinstance(parsed, dict):
                     entry["input"] = parsed
-            except json.JSONDecodeError:
-                logger.warning("Anthropic stream tool_use input_json_delta 解析失败: %s", raw[:300])
+                else:
+                    entry["input_invalid"] = True
             finally:
                 entry["json_fragments"] = []
 
@@ -394,7 +489,9 @@ class AnthropicCompatProvider(BaseProvider):
                 if isinstance(msg, dict):
                     usage = msg.get("usage")
                     if isinstance(usage, dict):
-                        usage_input_tokens = int(usage.get("input_tokens") or usage_input_tokens)
+                        usage_input_tokens = int(
+                            usage.get("input_tokens") or usage_input_tokens
+                        )
                 return
 
             if evt_type == "content_block_start":
@@ -405,22 +502,38 @@ class AnthropicCompatProvider(BaseProvider):
                 btype = block_obj.get("type")
                 if btype == "thinking":
                     t = block_obj.get("thinking")
-                    if isinstance(t, str) and t:
-                        thinking_parts.append(t)
-                        await _emit_delta(on_reasoning_delta, t)
+                    thinking_text = t if isinstance(t, str) else ""
+                    content_blocks[idx] = {
+                        "type": "thinking",
+                        "thinking": thinking_text,
+                        "signature": str(block_obj.get("signature") or ""),
+                    }
+                    if thinking_text:
+                        thinking_parts.append(thinking_text)
+                        await _emit_delta(on_reasoning_delta, thinking_text)
                 elif btype == "text":
                     t = block_obj.get("text")
-                    if isinstance(t, str) and t:
-                        emit = _content_delta_has_visible_text(text_parts, t)
-                        text_parts.append(t)
+                    text = t if isinstance(t, str) else ""
+                    content_blocks[idx] = {"type": "text", "text": text}
+                    if text:
+                        emit = _content_delta_has_visible_text(text_parts, text)
+                        text_parts.append(text)
                         if emit:
-                            await _emit_delta(on_content_delta, t)
+                            await _emit_delta(on_content_delta, text)
                 elif btype == "tool_use":
                     entry = _tool_entry(idx)
                     entry["id"] = str(block_obj.get("id") or entry.get("id") or "")
-                    entry["name"] = str(block_obj.get("name") or entry.get("name") or "")
+                    entry["name"] = str(
+                        block_obj.get("name") or entry.get("name") or ""
+                    )
                     if isinstance(block_obj.get("input"), dict):
                         entry["input"] = block_obj.get("input")
+                    content_blocks[idx] = {
+                        "type": "tool_use",
+                        "id": entry["id"],
+                        "name": entry["name"],
+                        "input": entry.get("input") if isinstance(entry.get("input"), dict) else {},
+                    }
                 return
 
             if evt_type == "content_block_delta":
@@ -432,6 +545,9 @@ class AnthropicCompatProvider(BaseProvider):
                 if dtype == "text_delta":
                     txt = delta.get("text")
                     if isinstance(txt, str) and txt:
+                        block = content_blocks.setdefault(idx, {"type": "text", "text": ""})
+                        if block.get("type") == "text":
+                            block["text"] = str(block.get("text") or "") + txt
                         emit = _content_delta_has_visible_text(text_parts, txt)
                         text_parts.append(txt)
                         if emit:
@@ -439,8 +555,19 @@ class AnthropicCompatProvider(BaseProvider):
                 elif dtype == "thinking_delta":
                     thinking = delta.get("thinking")
                     if isinstance(thinking, str) and thinking:
+                        block = content_blocks.setdefault(
+                            idx, {"type": "thinking", "thinking": "", "signature": ""}
+                        )
+                        block["thinking"] = str(block.get("thinking") or "") + thinking
                         thinking_parts.append(thinking)
                         await _emit_delta(on_reasoning_delta, thinking)
+                elif dtype == "signature_delta":
+                    signature = delta.get("signature")
+                    if isinstance(signature, str) and signature:
+                        block = content_blocks.setdefault(
+                            idx, {"type": "thinking", "thinking": "", "signature": ""}
+                        )
+                        block["signature"] = str(block.get("signature") or "") + signature
                 elif dtype == "input_json_delta":
                     partial = delta.get("partial_json")
                     if isinstance(partial, str):
@@ -475,8 +602,10 @@ class AnthropicCompatProvider(BaseProvider):
             if evt_type == "error":
                 err = data.get("error")
                 if isinstance(err, dict):
-                    raise RuntimeError(str(err.get("message") or "Anthropic stream error"))
-                raise RuntimeError(f"Anthropic stream error: {data}")
+                    raise _AnthropicStreamError(
+                        str(err.get("message") or "Anthropic stream error")
+                    )
+                raise _AnthropicStreamError(f"Anthropic stream error: {data}")
 
         received_any_chunk = False
 
@@ -488,12 +617,14 @@ class AnthropicCompatProvider(BaseProvider):
                 headers=headers,
                 json=stream_payload,
             ) as response:
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    await response.aread()
+                    response.raise_for_status()
                 buffer = ""
                 async for chunk in response.aiter_bytes():
-                    received_any_chunk = True
                     if not chunk:
                         continue
+                    received_any_chunk = True
                     try:
                         buffer += chunk.decode("utf-8", errors="replace")
                     except Exception:
@@ -505,23 +636,15 @@ class AnthropicCompatProvider(BaseProvider):
                 if buffer.strip():
                     await _handle_sse_block(buffer)
 
-
-        last_exc = None
         for attempt in range(3):
             try:
                 await _stream_once()
                 break
-            except (
-                httpx.RemoteProtocolError,
-                httpx.ConnectError,
-                httpx.ReadTimeout,
-                httpx.ConnectTimeout,
-            ) as exc:
-                last_exc = exc
+            except _RETRYABLE_TRANSPORT_ERRORS as exc:
                 # 已收到任何流数据后不再重试，避免重复吐字；仅在连接/响应头阶段重试
                 if received_any_chunk or attempt >= 2:
                     raise
-                delay = float(2 ** attempt)
+                delay = float(2**attempt)
                 logger.warning(
                     "Anthropic 流式请求瞬时网络错误 (%r)，%.0fs 后重试 (%d/2)",
                     exc,
@@ -533,13 +656,22 @@ class AnthropicCompatProvider(BaseProvider):
         tool_calls: List[ToolCall] = []
         for idx in sorted(tool_calls_map.keys()):
             entry = tool_calls_map[idx]
+            _finalize_tool_input(entry)
+            block = content_blocks.get(idx)
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                block["id"] = entry.get("id")
+                block["name"] = entry.get("name")
+                block["input"] = entry.get("input")
+                block["input_invalid"] = bool(entry.get("input_invalid"))
+            if entry.get("input_invalid"):
+                continue
             tid = str(entry.get("id") or "").strip()
             tname = str(entry.get("name") or "").strip()
             if not tid or not tname:
                 continue
             args = entry.get("input")
             if not isinstance(args, dict):
-                args = {}
+                continue
             tool_calls.append(ToolCall(id=tid, name=tname, arguments=args))
 
         content = "".join(text_parts).strip() or None
@@ -559,6 +691,7 @@ class AnthropicCompatProvider(BaseProvider):
             raw_response=None,
             usage=usage,
             reasoning_content=reasoning,
+            anthropic_message_content=assemble_stream_content_blocks(content_blocks),
         )
 
     def _convert_messages(
@@ -568,18 +701,18 @@ class AnthropicCompatProvider(BaseProvider):
     ) -> tuple[Optional[str], List[Dict[str, Any]]]:
         """
         将 OpenAI 格式消息转换为 Anthropic 格式。
-        
+
         Anthropic 格式：
         - system 作为单独参数
         - messages 只包含 user/assistant 角色
         - 不支持 system role 在 messages 数组中
-        
+
         带 tool_calls 的 assistant 之后，必须在**一条** user 消息里包含与每个 tool_use_id
         对应的 tool_result。若 OpenAI 历史里在两条 role=tool 之间插入了普通 user（或顺序
         不连续），仅靠「相邻合并」会漏掉第二个 tool_result，导致 Kimi/Anthropic 400。
         因此对每条带 tool_calls 的 assistant，会向前扫描到下一条 assistant 为止，按
         tool_calls 顺序收集所有匹配的 role=tool。
-        
+
         返回：(system_content, anthropic_messages)
         """
         anthropic_messages: List[Dict[str, Any]] = []
@@ -633,13 +766,17 @@ class AnthropicCompatProvider(BaseProvider):
                         blocks: List[Dict[str, Any]] = []
                         for tid in ids_order:
                             if tid in tool_body:
-                                blocks.append({
-                                    "type": "tool_result",
-                                    "tool_use_id": tid,
-                                    "content": tool_body[tid],
-                                })
+                                blocks.append(
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": tid,
+                                        "content": tool_body[tid],
+                                    }
+                                )
                         if blocks:
-                            anthropic_messages.append({"role": "user", "content": blocks})
+                            anthropic_messages.append(
+                                {"role": "user", "content": blocks}
+                            )
                     i += 1
                     continue
 
@@ -654,7 +791,8 @@ class AnthropicCompatProvider(BaseProvider):
                         content_parts.append(
                             {
                                 "type": "thinking",
-                                "thinking": reasoning_text or "[compat] missing prior reasoning context",
+                                "thinking": reasoning_text
+                                or "[compat] missing prior reasoning context",
                             }
                         )
                     if content:
@@ -665,13 +803,17 @@ class AnthropicCompatProvider(BaseProvider):
                             continue
                         tid = str(tc.get("id", "") or "")
                         ids_order.append(tid)
-                        content_parts.append({
-                            "type": "tool_use",
-                            "id": tid,
-                            "name": _tool_name_from_openai_tc(tc),
-                            "input": _tool_use_input_from_openai_tc(tc),
-                        })
-                    anthropic_messages.append({"role": "assistant", "content": content_parts})
+                        content_parts.append(
+                            {
+                                "type": "tool_use",
+                                "id": tid,
+                                "name": _tool_name_from_openai_tc(tc),
+                                "input": _tool_use_input_from_openai_tc(tc),
+                            }
+                        )
+                    anthropic_messages.append(
+                        {"role": "assistant", "content": content_parts}
+                    )
 
                     expected = set(ids_order)
                     tool_body = {}
@@ -686,11 +828,13 @@ class AnthropicCompatProvider(BaseProvider):
                     blocks = []
                     for tid in ids_order:
                         if tid in tool_body:
-                            blocks.append({
-                                "type": "tool_result",
-                                "tool_use_id": tid,
-                                "content": tool_body[tid],
-                            })
+                            blocks.append(
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": tid,
+                                    "content": tool_body[tid],
+                                }
+                            )
                     if blocks:
                         anthropic_messages.append({"role": "user", "content": blocks})
                 else:
@@ -720,16 +864,18 @@ class AnthropicCompatProvider(BaseProvider):
             if role == "tool":
                 tool_call_id = msg.get("tool_call_id", "")
                 content_text = msg.get("content", "")
-                anthropic_messages.append({
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": tool_call_id,
-                            "content": content_text,
-                        }
-                    ],
-                })
+                anthropic_messages.append(
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": tool_call_id,
+                                "content": content_text,
+                            }
+                        ],
+                    }
+                )
                 i += 1
                 continue
 
@@ -757,7 +903,7 @@ class AnthropicCompatProvider(BaseProvider):
     ) -> Optional[List[Dict[str, Any]]]:
         """
         将 OpenAI 格式工具定义转换为 Anthropic 格式。
-        
+
         OpenAI 格式：
         {
             "type": "function",
@@ -767,7 +913,7 @@ class AnthropicCompatProvider(BaseProvider):
                 "parameters": {...}
             }
         }
-        
+
         Anthropic 格式：
         {
             "name": "...",
@@ -777,16 +923,20 @@ class AnthropicCompatProvider(BaseProvider):
         """
         if not tools:
             return None
-        
+
         anthropic_tools = []
         for tool in tools:
             if tool.get("type") == "function":
                 func = tool.get("function", {})
-                anthropic_tools.append({
-                    "name": func.get("name", ""),
-                    "description": func.get("description", ""),
-                    "input_schema": func.get("parameters", {"type": "object", "properties": {}}),
-                })
+                anthropic_tools.append(
+                    {
+                        "name": func.get("name", ""),
+                        "description": func.get("description", ""),
+                        "input_schema": func.get(
+                            "parameters", {"type": "object", "properties": {}}
+                        ),
+                    }
+                )
         return anthropic_tools
 
     def _parse_response(self, response_data: Dict[str, Any]) -> LLMResponse:
@@ -837,12 +987,11 @@ class AnthropicCompatProvider(BaseProvider):
             if reasoning_content:
                 # 规范扩展思考：对用户可见部分仅为 text 块
                 content = "\n".join(text_parts).strip()
-            elif (
-                self._capabilities.reasoning_content
-                and len(text_parts) > 1
-            ):
+            elif self._capabilities.reasoning_content and len(text_parts) > 1:
                 # 兼容：多个 text 块且无端点返回的 thinking 块时，假定最后一块为最终回复
-                reasoning_content = "\n\n".join(s.strip() for s in text_parts[:-1] if s.strip()).strip()
+                reasoning_content = "\n\n".join(
+                    s.strip() for s in text_parts[:-1] if s.strip()
+                ).strip()
                 content = (text_parts[-1] or "").strip()
             else:
                 content = "\n".join(text_parts).strip()
@@ -861,7 +1010,8 @@ class AnthropicCompatProvider(BaseProvider):
         usage = TokenUsage(
             prompt_tokens=usage_data.get("input_tokens", 0),
             completion_tokens=usage_data.get("output_tokens", 0),
-            total_tokens=usage_data.get("input_tokens", 0) + usage_data.get("output_tokens", 0),
+            total_tokens=usage_data.get("input_tokens", 0)
+            + usage_data.get("output_tokens", 0),
         )
 
         raw_blocks = response_data.get("content", [])
@@ -886,17 +1036,17 @@ class AnthropicCompatProvider(BaseProvider):
     ) -> LLMResponse:
         """不带工具的基础对话。"""
         system, anthropic_messages = self._convert_messages(messages, system_message)
-        
+
         payload: Dict[str, Any] = {
             "model": self._model,
             "messages": anthropic_messages,
             "max_tokens": self._max_tokens,
             "temperature": self._temperature,
         }
-        
+
         if system:
             payload["system"] = system
-        
+
         if self._stream:
             return await self._make_stream_request("/messages", payload)
         response_data = await self._make_request("/messages", payload)
@@ -927,10 +1077,10 @@ class AnthropicCompatProvider(BaseProvider):
             "max_tokens": effective_max_tokens,
             "temperature": self._temperature,
         }
-        
+
         if system:
             payload["system"] = system
-        
+
         if anthropic_tools and self._capabilities.function_calling:
             payload["tools"] = anthropic_tools
             # Anthropic 的 tool_choice 格式
@@ -943,7 +1093,7 @@ class AnthropicCompatProvider(BaseProvider):
             else:
                 # 指定具体工具
                 payload["tool_choice"] = {"type": "tool", "name": tool_choice}
-        
+
         if self._stream:
             return await self._make_stream_request(
                 "/messages",
@@ -965,33 +1115,33 @@ class AnthropicCompatProvider(BaseProvider):
         # Anthropic 支持 base64 图片
         # 注意：这里简化处理，假设 image_url 是 http(s) URL
         # 实际使用中可能需要先下载图片转为 base64
-        
+
         # 对于 Kimi Code 等支持 URL 的端点，直接传 URL
         # 对于需要 base64 的端点，需要先下载转换
         # 这里采用通用方案：传 URL，让后端处理
-        
+
         system, _ = self._convert_messages([], system_message)
-        
+
         anthropic_messages = [
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
-                    {"type": "image", "source": {"type": "url", "url": image_url}},
+                    _anthropic_image_block(image_url),
                 ],
             }
         ]
-        
+
         payload: Dict[str, Any] = {
             "model": model_override or self._model,
             "messages": anthropic_messages,
             "max_tokens": self._max_tokens,
             "temperature": self._temperature,
         }
-        
+
         if system:
             payload["system"] = system
-        
+
         response_data = await self._make_request("/messages", payload)
         return self._parse_response(response_data)
 

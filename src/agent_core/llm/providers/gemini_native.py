@@ -17,15 +17,20 @@ import asyncio
 import base64
 import copy
 import inspect
+import ipaddress
 import json
 import logging
 import re
+import socket
+import ssl
 import uuid
+from urllib.parse import urlparse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
 from agent_core.llm.capabilities import Capabilities
+from agent_core.llm.http_client import build_async_client, normalize_proxy
 from agent_core.llm.providers.openai_compat import (
     _GEMINI_DUMMY_THOUGHT_SIGNATURE_SKIP,
     _merge_inline_thinking,
@@ -65,20 +70,35 @@ _RETRYABLE_STREAM_ERROR_MARKERS = (
 class _GeminiStreamError(RuntimeError):
     """SSE 流内返回的 error 事件。"""
 
-    def __init__(self, message: str, *, code: Optional[int] = None, status: str = "") -> None:
+    def __init__(
+        self, message: str, *, code: Optional[int] = None, status: str = ""
+    ) -> None:
         super().__init__(f"Gemini stream error: {message}")
         self.code = code
         self.status = status
         self.raw_message = message
 
 
+def _iter_exception_chain(exc: BaseException):
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
 def _is_retryable_gemini_exception(exc: BaseException) -> bool:
     """判断是否为可自动重试的网关/网络/流式超时瞬态错误。"""
+    if any(isinstance(item, ssl.SSLError) for item in _iter_exception_chain(exc)):
+        # 代理隧道把 TLS 记录弄坏时，httpx 会原样抛出 SSLError，而不是 ReadError。
+        return True
     if isinstance(
         exc,
         (
             httpx.RemoteProtocolError,
             httpx.ConnectError,
+            httpx.ProxyError,
             httpx.ReadTimeout,
             httpx.ConnectTimeout,
             httpx.ReadError,
@@ -142,6 +162,51 @@ def _clean_json_schema_for_gemini(schema: Any) -> Any:
             if not out["required"]:
                 out.pop("required", None)
     return out
+
+
+def _gemini_function_args(raw: Any) -> Optional[Dict[str, Any]]:
+    """工具参数必须是对象。缺省视为空对象；字符串只接受 JSON 对象。"""
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _is_public_http_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip("[]")
+    if not host or host.lower() == "localhost":
+        return False
+    try:
+        ipaddress.ip_address(host)
+        addresses = [host]
+    except ValueError:
+        try:
+            addresses = [item[4][0] for item in socket.getaddrinfo(host, None)]
+        except OSError:
+            return False
+    if not addresses:
+        return False
+    for addr in addresses:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return True
 
 
 def _parse_data_url(url: str) -> Optional[Tuple[str, str]]:
@@ -227,7 +292,9 @@ def _merge_adjacent_same_role_contents(
     return merged
 
 
-def _coalesce_streamed_gemini_parts(raw_parts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _coalesce_streamed_gemini_parts(
+    raw_parts: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
     """合并流式 SSE 下发的相邻同类型纯文本/思考碎片，保持签名与工具调用块边界不变。"""
     out: List[Dict[str, Any]] = []
     for part in raw_parts:
@@ -319,11 +386,22 @@ class GeminiNativeProvider(BaseProvider):
 
         http_headers = dict(headers or {})
         trust_env = bool(self._vendor_params.pop("trust_env", True))
-        self._http_client = httpx.AsyncClient(
+        # proxy 只决定出站路径，不能进入 GenerateContent 请求体。
+        proxy_url = normalize_proxy(self._vendor_params.pop("proxy", None))
+        self._trust_env = trust_env
+        self._proxy_url = proxy_url
+        self._http_client = build_async_client(
             headers=http_headers,
             timeout=request_timeout_seconds,
             trust_env=trust_env,
+            proxy=proxy_url,
         )
+        if proxy_url:
+            logger.info(
+                "GeminiNativeProvider[%s] 出站代理 %s",
+                self._name,
+                proxy_url,
+            )
 
     @property
     def name(self) -> str:
@@ -359,7 +437,9 @@ class GeminiNativeProvider(BaseProvider):
         headers.update(self._http_client.headers)
         return headers
 
-    def _model_endpoint(self, action: str, *, model_override: Optional[str] = None) -> str:
+    def _model_endpoint(
+        self, action: str, *, model_override: Optional[str] = None
+    ) -> str:
         m = (model_override or self._model).strip()
         if m.startswith("models/"):
             m = m[len("models/") :]
@@ -371,25 +451,58 @@ class GeminiNativeProvider(BaseProvider):
             mime, b64 = parsed
             return {"inlineData": {"mimeType": mime, "data": b64}}
         if url.startswith(("http://", "https://")):
-            try:
-                resp = await self._http_client.get(url, timeout=30.0)
-                resp.raise_for_status()
-                mime = (
-                    resp.headers.get("content-type", "image/jpeg")
-                    .split(";")[0]
-                    .strip()
-                    or "image/jpeg"
+            if not await asyncio.to_thread(_is_public_http_url, url):
+                logger.warning(
+                    "GeminiNativeProvider[%s] 拒绝拉取非公网图片", self._name
                 )
-                b64 = base64.b64encode(resp.content).decode("ascii")
+                return {
+                    "text": "[系统提示：此处图片地址不在公网，已拒绝拉取。]"
+                }
+            max_image_bytes = 20 * 1024 * 1024
+            try:
+                async with build_async_client(
+                    timeout=30.0,
+                    trust_env=getattr(self, "_trust_env", True),
+                    proxy=getattr(self, "_proxy_url", None),
+                ) as client:
+                    async with client.stream(
+                        "GET", url, follow_redirects=False
+                    ) as resp:
+                        if resp.is_redirect or resp.status_code >= 300:
+                            raise RuntimeError(
+                                f"image url redirect status={resp.status_code}"
+                            )
+                        resp.raise_for_status()
+                        chunks: list[bytes] = []
+                        total = 0
+                        async for chunk in resp.aiter_bytes():
+                            total += len(chunk)
+                            if total > max_image_bytes:
+                                raise RuntimeError(
+                                    f"image exceeds {max_image_bytes} bytes limit"
+                                )
+                            chunks.append(chunk)
+                        mime = (
+                            resp.headers.get("content-type", "image/jpeg")
+                            .split(";")[0]
+                            .strip()
+                            or "image/jpeg"
+                        )
+                        raw_bytes = b"".join(chunks)
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
                 return {"inlineData": {"mimeType": mime, "data": b64}}
             except Exception as exc:
-                logger.warning("GeminiNativeProvider[%s] 拉取图片 URL 失败: %s", self._name, exc)
+                logger.warning(
+                    "GeminiNativeProvider[%s] 拉取图片 URL 失败: %s", self._name, exc
+                )
                 return {
                     "text": "[系统提示：此处图片拉取失败，未能送达模型，请基于其余内容作答。]"
                 }
         return None
 
-    async def _convert_user_content_to_parts(self, content: Any) -> List[Dict[str, Any]]:
+    async def _convert_user_content_to_parts(
+        self, content: Any
+    ) -> List[Dict[str, Any]]:
         if isinstance(content, str):
             return [{"text": content}] if content else []
         if not isinstance(content, list):
@@ -434,7 +547,9 @@ class GeminiNativeProvider(BaseProvider):
                 for tc in msg.get("tool_calls") or []:
                     if isinstance(tc, dict):
                         tid = str(tc.get("id") or "").strip()
-                        fn_name = str((tc.get("function") or {}).get("name") or "").strip()
+                        fn_name = str(
+                            (tc.get("function") or {}).get("name") or ""
+                        ).strip()
                         if tid and fn_name:
                             call_id_to_name[tid] = fn_name
 
@@ -458,7 +573,9 @@ class GeminiNativeProvider(BaseProvider):
 
             if role == "assistant":
                 raw_gmc = msg.get("gemini_message_content")
-                tool_calls = [tc for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)]
+                tool_calls = [
+                    tc for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict)
+                ]
                 ids_order = [
                     str(tc.get("id") or "").strip()
                     for tc in tool_calls
@@ -477,7 +594,9 @@ class GeminiNativeProvider(BaseProvider):
                     first_fc = True
                     for tc in tool_calls:
                         tid = str(tc.get("id") or "").strip()
-                        fn_name = str((tc.get("function") or {}).get("name") or "").strip()
+                        fn_name = str(
+                            (tc.get("function") or {}).get("name") or ""
+                        ).strip()
                         if not fn_name:
                             continue
                         fc_obj: Dict[str, Any] = {
@@ -492,7 +611,9 @@ class GeminiNativeProvider(BaseProvider):
                             part_obj["thoughtSignature"] = sig
                         elif first_fc:
                             # 仅在跨协议切换/历史无真签名时用官方占位符兜底首个并行调用
-                            part_obj["thoughtSignature"] = _GEMINI_DUMMY_THOUGHT_SIGNATURE_SKIP
+                            part_obj["thoughtSignature"] = (
+                                _GEMINI_DUMMY_THOUGHT_SIGNATURE_SKIP
+                            )
                         first_fc = False
                         model_parts.append(part_obj)
 
@@ -624,7 +745,9 @@ class GeminiNativeProvider(BaseProvider):
             gen_cfg["thinkingConfig"] = base_tc
         if "generationConfig" in vp and isinstance(vp["generationConfig"], dict):
             extra_gc = vp.pop("generationConfig")
-            if "thinkingConfig" in extra_gc and isinstance(extra_gc["thinkingConfig"], dict):
+            if "thinkingConfig" in extra_gc and isinstance(
+                extra_gc["thinkingConfig"], dict
+            ):
                 base_tc = dict(gen_cfg.get("thinkingConfig") or {})
                 base_tc.update(extra_gc.pop("thinkingConfig"))
                 gen_cfg["thinkingConfig"] = base_tc
@@ -683,12 +806,20 @@ class GeminiNativeProvider(BaseProvider):
             if isinstance(fc, dict):
                 fname = str(fc.get("name") or "").strip()
                 if fname:
-                    fid = str(fc.get("id") or "").strip() or f"call_{uuid.uuid4().hex[:16]}"
+                    fid = (
+                        str(fc.get("id") or "").strip()
+                        or f"call_{uuid.uuid4().hex[:16]}"
+                    )
                     # 确保写回 coalesced 的 functionCall 也有一致 id，供下一轮 functionResponse 对齐
                     fc["id"] = fid
-                    fargs = fc.get("args")
-                    if not isinstance(fargs, dict):
-                        fargs = {}
+                    fargs = _gemini_function_args(fc.get("args"))
+                    if fargs is None:
+                        logger.warning(
+                            "GeminiNativeProvider[%s] functionCall 参数不是对象，已跳过 %s",
+                            self._name,
+                            fname,
+                        )
+                        continue
                     sig = part.get("thoughtSignature")
                     extra: Optional[Dict[str, Any]] = None
                     if isinstance(sig, str) and sig.strip():
@@ -852,6 +983,8 @@ class GeminiNativeProvider(BaseProvider):
                 if part.get("thought") is True:
                     t = part.get("text")
                     if isinstance(t, str) and t:
+                        if on_reasoning_delta is not None:
+                            emitted_visible_content = True
                         await _emit(on_reasoning_delta, t)
                 elif "text" in part and not part.get("thought"):
                     t = part.get("text")
@@ -882,7 +1015,9 @@ class GeminiNativeProvider(BaseProvider):
                 async for chunk in response.aiter_bytes():
                     if not chunk:
                         continue
-                    buffer += chunk.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                    buffer += chunk.decode("utf-8", errors="replace").replace(
+                        "\r\n", "\n"
+                    )
                     while "\n\n" in buffer:
                         block, buffer = buffer.split("\n\n", 1)
                         await _handle_sse_block(block)

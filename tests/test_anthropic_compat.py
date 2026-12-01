@@ -98,8 +98,18 @@ def test_convert_prefers_anthropic_message_content_for_assistant():
     amc = [
         {"type": "thinking", "thinking": "x", "signature": "sig"},
         {"type": "text", "text": "查一下"},
-        {"type": "tool_use", "id": "tu_a", "name": "call_tool", "input": {"name": "get_events"}},
-        {"type": "tool_use", "id": "tu_b", "name": "call_tool", "input": {"name": "get_tasks"}},
+        {
+            "type": "tool_use",
+            "id": "tu_a",
+            "name": "call_tool",
+            "input": {"name": "get_events"},
+        },
+        {
+            "type": "tool_use",
+            "id": "tu_b",
+            "name": "call_tool",
+            "input": {"name": "get_tasks"},
+        },
     ]
     _, msgs = p._convert_messages(
         [
@@ -381,7 +391,10 @@ async def test_chat_with_tools_stream_emits_delta_and_tool_calls():
                 "function": {
                     "name": "search_tools",
                     "description": "search",
-                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}},
+                    },
                 },
             }
         ],
@@ -488,4 +501,68 @@ async def test_chat_with_tools_stream_ignores_blank_text_before_tool_use():
     assert "".join(reasoning) == "call date"
     assert out.content is None
     assert out.tool_calls and out.tool_calls[0].name == "bash"
+    await p.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_read_error_before_any_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import asyncio
+
+    import httpx
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _fast_sleep)
+
+    p = AnthropicCompatProvider(
+        name="t",
+        base_url="https://api.kimi.com/coding/v1",
+        api_key="sk-x",
+        model="k3.1-pro",
+        capabilities=Capabilities(function_calling=True),
+        temperature=1.0,
+        max_tokens=128,
+        request_timeout_seconds=30.0,
+        stream=True,
+        vendor_params={
+            "proxy": "http://127.0.0.1:7890",
+            "thinking": {"type": "enabled"},
+        },
+    )
+    assert p._proxy_url == "http://127.0.0.1:7890"
+    assert "proxy" not in p._vendor_params
+    assert p._vendor_params["thinking"]["type"] == "enabled"
+
+    calls = {"n": 0}
+    sse = (
+        "event: content_block_delta\n"
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}\n\n'
+    )
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        async def aiter_bytes(self):
+            yield sse.encode()
+
+    class _Ctx:
+        async def __aenter__(self):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise httpx.ReadError("")
+            return _Resp()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    p._http_client.stream = lambda *a, **k: _Ctx()  # type: ignore[method-assign]
+    out = await p.chat_with_tools(messages=[{"role": "user", "content": "hi"}])
+    assert calls["n"] == 2
+    assert out.content == "pong"
     await p.close()

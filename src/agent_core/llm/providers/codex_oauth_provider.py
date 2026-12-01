@@ -493,6 +493,8 @@ class CodexOAuthProvider(BaseProvider):
         self._max_tokens = max_tokens
         self._stream = stream
         self._vendor_params = dict(vendor_params or {})
+        self._trust_env = bool(self._vendor_params.pop("trust_env", True))
+        self._proxy_url = self._vendor_params.pop("proxy", None)
         self._headers = dict(headers or {})
         self._base_url = base_url
         self._request_timeout_seconds = request_timeout_seconds
@@ -608,11 +610,15 @@ class CodexOAuthProvider(BaseProvider):
         }
         headers.update(self._headers)
 
+        from agent_core.llm.http_client import build_async_client
+
         last_connect_error: Optional[Exception] = None
         for attempt in range(1, 4):
             try:
-                async with httpx.AsyncClient(
-                    timeout=self._request_timeout_seconds
+                async with build_async_client(
+                    timeout=self._request_timeout_seconds,
+                    trust_env=getattr(self, "_trust_env", True),
+                    proxy=getattr(self, "_proxy_url", None),
                 ) as client:
                     async with client.stream(
                         "POST",

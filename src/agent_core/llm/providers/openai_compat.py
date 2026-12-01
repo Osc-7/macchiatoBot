@@ -335,15 +335,24 @@ class OpenAICompatProvider(BaseProvider):
         self._max_tokens = max_tokens
         self._stream = stream
         self._vendor_params = dict(vendor_params or {})
+        trust_env = bool(self._vendor_params.pop("trust_env", True))
+        proxy_url = self._vendor_params.pop("proxy", None)
 
-        # 支持自定义 HTTP headers（如 Kimi Code 需要 User-Agent: claude-code/0.1.0）
-        if headers:
-            http_client = httpx.AsyncClient(timeout=request_timeout_seconds)
+        from agent_core.llm.http_client import build_async_client, normalize_proxy
+
+        normalized_proxy = normalize_proxy(proxy_url)
+        # 支持自定义 HTTP headers 与按 provider 出站代理/keepalive
+        if headers or normalized_proxy or not trust_env:
+            http_client = build_async_client(
+                timeout=request_timeout_seconds,
+                trust_env=trust_env,
+                proxy=normalized_proxy,
+            )
             self._client = AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
                 http_client=http_client,
-                default_headers=headers,
+                default_headers=headers or None,
             )
         else:
             self._client = AsyncOpenAI(

@@ -281,3 +281,41 @@ def test_stream_does_not_retry_after_visible_content_emitted(
         )
     assert calls == 1
     assert visible_deltas == ["Half reply "]
+
+
+def test_ssl_tunnel_error_is_retryable() -> None:
+    import ssl
+
+    from agent_core.llm.providers.gemini_native import _is_retryable_gemini_exception
+
+    assert _is_retryable_gemini_exception(
+        ssl.SSLError("DECRYPTION_FAILED_OR_BAD_RECORD_MAC")
+    )
+
+
+def test_proxy_vendor_param_stays_out_of_payload() -> None:
+    prov = GeminiNativeProvider(
+        name="custom_gemini_4_carbon",
+        base_url="https://54741234.xyz/antigravity",
+        api_key="sk-test",
+        model="gemini-4-carbon-high",
+        capabilities=Capabilities(reasoning_content=True),
+        vendor_params={
+            "trust_env": False,
+            "proxy": "http://127.0.0.1:7890",
+            "thinkingConfig": {"thinkingLevel": "HIGH"},
+        },
+    )
+    try:
+        assert prov._proxy_url == "http://127.0.0.1:7890"
+        assert "proxy" not in prov._vendor_params
+        assert "trust_env" not in prov._vendor_params
+        payload = prov._build_payload(
+            contents=[{"role": "user", "parts": [{"text": "hi"}]}],
+            system_instruction=None,
+        )
+        assert "proxy" not in payload
+        assert payload["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
+        assert type(prov._http_client._transport._pool).__name__ == "AsyncHTTPProxy"
+    finally:
+        asyncio.run(prov._http_client.aclose())

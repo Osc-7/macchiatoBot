@@ -114,7 +114,7 @@ def _principal(argv: list[str]) -> int:
             )
             os_user = canonical_principal_os_user(principal.principal_id)
             principal = (
-                auth.assign_principal_os_user(principal.principal_id, os_user)
+                auth.set_principal_os_user(principal.principal_id, os_user)
                 or principal
             )
             binding = auth.bind_login(
@@ -128,6 +128,14 @@ def _principal(argv: list[str]) -> int:
         target = auth.get_principal(args.target_id)
         if source is None or target is None:
             print("principal 不存在")
+            return 1
+        if source.principal_id == target.principal_id:
+            print("不能将 principal 合并到自身")
+            return 1
+        if source.status != "active" or target.status != "active":
+            print(
+                f"只能合并 active 状态的 principal（source={source.status}, target={target.status}）"
+            )
             return 1
         source_db = args.source_db or str(Path(source.memory_dir) / "threads.db")
         target_db = args.target_db or str(Path(target.memory_dir) / "threads.db")

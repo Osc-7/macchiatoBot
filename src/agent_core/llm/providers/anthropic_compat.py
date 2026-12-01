@@ -68,6 +68,10 @@ def assemble_stream_content_blocks(
                     "signature": signature,
                 }
             )
+        elif kind == "redacted_thinking":
+            redacted = str(block.get("data") or "")
+            if redacted:
+                out.append({"type": "redacted_thinking", "data": redacted})
         elif kind == "text":
             text = str(block.get("text") or "")
             if text:
@@ -202,31 +206,29 @@ def _is_single_tool_result_user_message(msg: Dict[str, Any]) -> bool:
     return isinstance(b0, dict) and b0.get("type") == "tool_result"
 
 
+def _content_to_blocks(content: Any) -> List[Dict[str, Any]]:
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    return []
+
+
 def _merge_adjacent_tool_result_user_messages(
     anthropic_messages: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """
-    将连续多条「仅含一个 tool_result 块的 user」合并为一条 user，内含多个 tool_result。
-
-    Anthropic Messages：assistant 在一轮中返回多个 tool_use 时，后续应使用**一条** user
-    消息，其 content 为多个 tool_result 块；拆成多条 user 会导致部分兼容端点 400。
-    """
+    """合并连续同 role 消息（含多 tool_result user、相邻 user 文本及相邻 assistant），
+    防止严格 Anthropic API 对连续同 role 报错 400。"""
     out: List[Dict[str, Any]] = []
-    i = 0
-    n = len(anthropic_messages)
-    while i < n:
-        m = anthropic_messages[i]
-        if _is_single_tool_result_user_message(m):
-            blocks: List[Dict[str, Any]] = [m["content"][0]]
-            j = i + 1
-            while j < n and _is_single_tool_result_user_message(anthropic_messages[j]):
-                blocks.append(anthropic_messages[j]["content"][0])
-                j += 1
-            out.append({"role": "user", "content": blocks})
-            i = j
+    for msg in anthropic_messages:
+        role = msg.get("role")
+        if out and out[-1].get("role") == role and role in ("user", "assistant"):
+            prev_blocks = _content_to_blocks(out[-1].get("content"))
+            curr_blocks = _content_to_blocks(msg.get("content"))
+            merged = prev_blocks + curr_blocks
+            out[-1] = {"role": role, "content": merged if merged else [{"type": "text", "text": " "}]}
         else:
-            out.append(m)
-            i += 1
+            out.append(msg)
     return out
 
 
@@ -511,6 +513,11 @@ class AnthropicCompatProvider(BaseProvider):
                     if thinking_text:
                         thinking_parts.append(thinking_text)
                         await _emit_delta(on_reasoning_delta, thinking_text)
+                elif btype == "redacted_thinking":
+                    content_blocks[idx] = {
+                        "type": "redacted_thinking",
+                        "data": str(block_obj.get("data") or ""),
+                    }
                 elif btype == "text":
                     t = block_obj.get("text")
                     text = t if isinstance(t, str) else ""
@@ -620,19 +627,25 @@ class AnthropicCompatProvider(BaseProvider):
                 if response.status_code >= 400:
                     await response.aread()
                     response.raise_for_status()
+                import codecs as _codecs
+
+                decoder = _codecs.getincrementaldecoder("utf-8")(errors="replace")
                 buffer = ""
                 async for chunk in response.aiter_bytes():
                     if not chunk:
                         continue
                     received_any_chunk = True
                     try:
-                        buffer += chunk.decode("utf-8", errors="replace")
+                        buffer += decoder.decode(chunk, final=False)
                     except Exception:
                         continue
                     buffer = buffer.replace("\r\n", "\n")
                     while "\n\n" in buffer:
                         block, buffer = buffer.split("\n\n", 1)
                         await _handle_sse_block(block)
+                tail_text = decoder.decode(b"", final=True)
+                if tail_text:
+                    buffer += tail_text.replace("\r\n", "\n")
                 if buffer.strip():
                     await _handle_sse_block(buffer)
 

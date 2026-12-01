@@ -238,8 +238,9 @@ async def _spawn_http_owner_once(server: MCPServerConfig) -> _SingleHttpOwner:
     runner_task = asyncio.create_task(
         _lifecycle(), name=f"mcp-http-{server.name}"
     )
+    ready_timeout = float(getattr(server, "init_timeout_seconds", 30.0) or 30.0)
     try:
-        session = await ready
+        session = await asyncio.wait_for(ready, timeout=ready_timeout)
     except BaseException:
         stop_event.set()
         runner_task.cancel()
@@ -306,20 +307,20 @@ class ResilientHttpSessionManager:
         self._reconnect_lock = asyncio.Lock()
         self._closed = False
 
-    async def _ensure_active_session(self) -> Any:
+    async def _ensure_active_owner(self) -> Tuple[_SingleHttpOwner, Any]:
         if self._closed:
             raise RuntimeError(f"MCP HTTP client for {self._server.name} is closed")
         owner = self._owner
         if owner is not None and owner.alive:
-            return owner.session
-        return await self._reconnect()
+            return owner, owner.session
+        return await self._reconnect_owner()
 
-    async def _reconnect(self) -> Any:
+    async def _reconnect_owner(self) -> Tuple[_SingleHttpOwner, Any]:
         async with self._reconnect_lock:
             if self._closed:
                 raise RuntimeError(f"MCP HTTP client for {self._server.name} is closed")
             if self._owner is not None and self._owner.alive:
-                return self._owner.session
+                return self._owner, self._owner.session
             old_owner = self._owner
             self._owner = None
             if old_owner is not None:
@@ -327,7 +328,15 @@ class ResilientHttpSessionManager:
             logger.info("Reconnecting MCP HTTP server: %s...", self._server.name)
             new_owner = await _spawn_http_owner_once(self._server)
             self._owner = new_owner
-            return new_owner.session
+            return new_owner, new_owner.session
+
+    async def _ensure_active_session(self) -> Any:
+        _, session = await self._ensure_active_owner()
+        return session
+
+    async def _reconnect(self) -> Any:
+        _, session = await self._reconnect_owner()
+        return session
 
     async def _drop_owner_if_same(self, failed_owner: Optional[_SingleHttpOwner]) -> None:
         async with self._reconnect_lock:
@@ -339,20 +348,18 @@ class ResilientHttpSessionManager:
                 await owner.aclose()
 
     async def list_tools(self) -> Any:
-        session = await self._ensure_active_session()
-        used_owner = self._owner
+        used_owner, session = await self._ensure_active_owner()
         try:
             return await session.list_tools()
         except Exception as exc:
             if not _is_reconnectable_transport_error(exc):
                 raise
             await self._drop_owner_if_same(used_owner)
-            session = await self._reconnect()
+            _, session = await self._reconnect_owner()
             return await session.list_tools()
 
     async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Any:
-        session = await self._ensure_active_session()
-        used_owner = self._owner
+        used_owner, session = await self._ensure_active_owner()
         try:
             return await session.call_tool(name, arguments=arguments or {})
         except Exception as exc:
@@ -418,6 +425,13 @@ async def connect_http_mcp_with_retries(
             manager = ResilientHttpSessionManager(server, owner)
             runtime = MCPServerRuntime(config=server, session=manager)
             return manager, runtime
+        except _MCPHttpHtmlResponseError as exc:
+            logger.warning(
+                "MCP HTTP server %s returned HTML response (not retrying): %s",
+                server.name,
+                exc,
+            )
+            return None
         except Exception as exc:
             if attempt < max_attempts - 1:
                 logger.warning(

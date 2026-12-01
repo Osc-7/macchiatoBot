@@ -155,12 +155,15 @@ def test_gather_tool_results_across_interleaved_user_message():
             {"role": "tool", "tool_call_id": "tool_b", "content": "{}"},
         ]
     )
-    assert len(msgs) == 3
+    assert len(msgs) == 2
     assert msgs[0]["role"] == "assistant"
     assert msgs[1]["role"] == "user"
-    assert len(msgs[1]["content"]) == 2
-    assert msgs[2]["role"] == "user"
-    assert msgs[2]["content"] == "中间插一句"
+    assert len(msgs[1]["content"]) == 3
+    assert msgs[1]["content"][0]["type"] == "tool_result"
+    assert msgs[1]["content"][0]["tool_use_id"] == "tool_a"
+    assert msgs[1]["content"][1]["type"] == "tool_result"
+    assert msgs[1]["content"][1]["tool_use_id"] == "tool_b"
+    assert msgs[1]["content"][2] == {"type": "text", "text": "中间插一句"}
 
 
 def test_merge_two_consecutive_tool_results_into_one_user_message():

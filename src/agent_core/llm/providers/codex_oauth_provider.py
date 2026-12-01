@@ -356,23 +356,31 @@ async def _parse_sse_stream(
 
         # 错误事件
         elif evt_type in ("response.failed", "error"):
-            error = data.get("error", {})
+            resp_obj = data.get("response")
+            error = data.get("error") or (
+                resp_obj.get("error") if isinstance(resp_obj, dict) else {}
+            )
             message = (
                 error.get("message", json.dumps(data))
                 if isinstance(error, dict)
                 else json.dumps(data)
             )
+            # 流内 error/response.failed 发生在 HTTP 200 SSE 流内，不可传 status_code=200，
+            # 否则 classify_llm_error 会跳过流式错误识别落入 KIND_UNKNOWN。
             raise _CodexAPIError(
                 message,
-                status_code=getattr(response, "status_code", 502),
+                status_code=None,
             )
 
+    import codecs as _codecs
+
+    decoder = _codecs.getincrementaldecoder("utf-8")(errors="replace")
     buffer = ""
     async for chunk in response.aiter_bytes():
         if not chunk:
             continue
         try:
-            buffer += chunk.decode("utf-8", errors="replace")
+            buffer += decoder.decode(chunk, final=False)
         except Exception:
             continue
         buffer = buffer.replace("\r\n", "\n")
@@ -381,6 +389,9 @@ async def _parse_sse_stream(
             block, buffer = buffer.split("\n\n", 1)
             await handle_sse_block(block)
 
+    tail_text = decoder.decode(b"", final=True)
+    if tail_text:
+        buffer += tail_text.replace("\r\n", "\n")
     if buffer.strip():
         await handle_sse_block(buffer)
 
@@ -719,7 +730,8 @@ class CodexOAuthProvider(BaseProvider):
             if e.status_code == 401:
                 logger.info("401，刷新 token 后重试")
                 async with self._refresh_lock:
-                    self._token_state = None
+                    if self._token_state is not None:
+                        self._token_state.expires_at = 0
                 return await self._make_request(
                     instructions,
                     input_list,
@@ -732,7 +744,8 @@ class CodexOAuthProvider(BaseProvider):
             if _is_401(e):
                 logger.info("401（httpx），刷新后重试")
                 async with self._refresh_lock:
-                    self._token_state = None
+                    if self._token_state is not None:
+                        self._token_state.expires_at = 0
                 return await self._make_request(
                     instructions,
                     input_list,

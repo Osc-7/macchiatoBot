@@ -160,6 +160,17 @@ class AutomationIPCServer:
         self._thread_stores: Dict[str, Any] = {}
         self._thread_stores_lock = threading.Lock()
 
+    def _trim_client_state(self, max_entries: int = 2048) -> None:
+        """Evict oldest idle client_id entries to keep per-client dicts bounded."""
+        for mapping in (
+            self._channel_sessions,
+            self._auth_contexts,
+            self._client_active_session,
+        ):
+            while len(mapping) > max_entries:
+                oldest = next(iter(mapping))
+                mapping.pop(oldest, None)
+
     @property
     def socket_path(self) -> str:
         return self._socket_path
@@ -1127,7 +1138,9 @@ class AutomationIPCServer:
                     endpoint_id=str(params.get("endpoint_id") or client_id),
                 )
             )
+            self._channel_sessions.pop(client_id, None)
             self._channel_sessions[client_id] = session
+            self._trim_client_state()
             return {"channel_id": session.channel_id, "peer_uid": session.peer_uid}
 
         session = self._channel_sessions.get(client_id)
@@ -1159,17 +1172,20 @@ class AutomationIPCServer:
                     chat_type=str(params.get("chat_type") or "p2p"),
                 )
             auth = endpoint.authenticate(session, identity)
+            self._auth_contexts.pop(client_id, None)
             self._auth_contexts[client_id] = auth
             endpoint.note_online(auth)
             active_tid = endpoint.active_thread(auth) or endpoint.existing_chat_thread(
                 auth
             )
+            self._client_active_session.pop(client_id, None)
             if active_tid:
                 self._client_active_session[client_id] = (
                     f"thread:{auth.owner_ref}:{active_tid}"
                 )
             else:
                 self._client_active_session[client_id] = f"thread:{auth.owner_ref}:"
+            self._trim_client_state()
             out = auth.as_dict()
             out["active_thread_id"] = active_tid or ""
             return out
@@ -1181,7 +1197,14 @@ class AutomationIPCServer:
             if str(getattr(auth, "author_ref", "") or "").startswith("ext:"):
                 raise AuthError("未绑定的外部身份不能修改群 Thread 状态")
         if method == "thread_list":
-            return {"threads": endpoint.list_threads(auth)}
+            raw_limit = params.get("limit")
+            limit = 20
+            if raw_limit is not None:
+                try:
+                    limit = max(1, min(500, int(raw_limit)))
+                except (TypeError, ValueError):
+                    limit = 20
+            return {"threads": endpoint.list_threads(auth, limit=limit)}
         if method == "thread_switch":
             thread_id = endpoint.switch_thread(auth, str(params.get("thread_id") or ""))
             return {"thread_id": thread_id}
@@ -2347,7 +2370,7 @@ class AutomationIPCClient:
 
     async def list_sessions(self) -> list[str]:
         if self._thread_endpoint_ready:
-            data = await self._request("thread_list", {})
+            data = await self._thread_request("thread_list", {"limit": 200})
             threads = data.get("threads")
             if not isinstance(threads, list):
                 return []
@@ -2368,7 +2391,7 @@ class AutomationIPCClient:
             sid = str(session_id or "").strip()
             if not sid:
                 raise ValueError("session_id 不能为空")
-            await self._request("thread_switch", {"thread_id": sid})
+            await self._thread_request("thread_switch", {"thread_id": sid})
             self.active_session_id = sid
             return False
         data = await self._request(

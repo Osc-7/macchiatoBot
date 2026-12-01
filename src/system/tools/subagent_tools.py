@@ -69,6 +69,86 @@ def _guard_subagent_parent(
     return None
 
 
+def _resolve_p2p_core_pool(scheduler: Any) -> Any:
+    pool = getattr(scheduler, "_core_pool", None)
+    if pool is not None:
+        return pool
+    try:
+        from agent_core.tools.bash_job_notify import get_notify_dependencies
+
+        return get_notify_dependencies().get("core_pool")
+    except Exception:
+        return None
+
+
+def _p2p_session_namespace(session_id: str, pool: Any) -> Optional[tuple[str, str]]:
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    if sid.startswith("thread:"):
+        parts = sid.split(":", 2)
+        owner = parts[1].strip() if len(parts) >= 2 else ""
+        return ("principal", owner) if owner else None
+    if pool is None:
+        return None
+    ent = pool.get_entry(sid)
+    if ent is None and sid.startswith("sub:") and hasattr(pool, "get_sub_info"):
+        ent = pool.get_sub_info(sid)
+    if ent is None:
+        return None
+    from system.multi_agent.registry import memory_namespace_key
+
+    return memory_namespace_key(sid, ent, pool)
+
+
+def _guard_p2p_namespace_boundary(
+    sender_session_id: str,
+    target_session_id: str,
+    scheduler: Any,
+) -> Optional[ToolResult]:
+    """阻止跨 Principal/Space 的 Thread P2P 消息或回复注入。"""
+    sender = (sender_session_id or "").strip()
+    target = (target_session_id or "").strip()
+    if not target.startswith("thread:") and not sender.startswith("thread:"):
+        return None
+
+    pool = _resolve_p2p_core_pool(scheduler)
+    if pool is not None:
+        s_ent = pool.get_entry(sender) or (
+            pool.get_sub_info(sender)
+            if sender.startswith("sub:") and hasattr(pool, "get_sub_info")
+            else None
+        )
+        t_ent = pool.get_entry(target) or (
+            pool.get_sub_info(target)
+            if target.startswith("sub:") and hasattr(pool, "get_sub_info")
+            else None
+        )
+        if s_ent is not None and (s_ent.parent_session_id or "").strip() == target:
+            return None
+        if t_ent is not None and (t_ent.parent_session_id or "").strip() == sender:
+            return None
+
+    sender_ns = _p2p_session_namespace(sender, pool)
+    target_ns = _p2p_session_namespace(target, pool)
+
+    if target.startswith("thread:"):
+        if sender_ns is None or target_ns is None or sender_ns != target_ns:
+            return ToolResult(
+                success=False,
+                message=f"无权向跨身份目标会话 {target} 投递消息",
+                error="FORBIDDEN_CROSS_PRINCIPAL_P2P",
+            )
+    elif sender.startswith("thread:") and target_ns is not None:
+        if sender_ns is None or sender_ns != target_ns:
+            return ToolResult(
+                success=False,
+                message=f"无权向跨身份目标会话 {target} 投递消息",
+                error="FORBIDDEN_CROSS_PRINCIPAL_P2P",
+            )
+    return None
+
+
 # 子 Agent 必须能调用的通信工具，用于向父 Agent 汇报结果。创建 subagent 时若指定了
 # allowed_tools，会自动合并此列表，避免父 Agent 配置遗漏导致子 Agent 无法汇报。
 SUBAGENT_COMMUNICATION_TOOLS = ["send_message_to_agent", "reply_to_message"]
@@ -1138,6 +1218,12 @@ class SendMessageToAgentTool(BaseTool):
         if reject is not None:
             return reject
 
+        cross_denied = _guard_p2p_namespace_boundary(
+            sender_session_id, target_session_id, self._scheduler
+        )
+        if cross_denied is not None:
+            return cross_denied
+
         from agent_core.kernel_interface.action import AgentMessage, KernelRequest
 
         message_id = str(uuid.uuid4())
@@ -1382,6 +1468,12 @@ class ReplyToMessageTool(BaseTool):
 
         exec_ctx: Dict[str, Any] = kwargs.get("__execution_context__") or {}
         my_session_id: str = exec_ctx.get("session_id", "unknown")
+
+        cross_denied = _guard_p2p_namespace_boundary(
+            my_session_id, sender_session_id, self._scheduler
+        )
+        if cross_denied is not None:
+            return cross_denied
 
         from agent_core.kernel_interface.action import AgentMessage, KernelRequest
 

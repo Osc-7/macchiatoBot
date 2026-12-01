@@ -187,6 +187,14 @@ export function getBinding(sessionId) {
 	return readBindings()[String(sessionId)] ?? null;
 }
 
+/** 删除一个会话的绑定（回滚或解绑时使用）。 */
+export function deleteBinding(sessionId) {
+	const all = readBindings();
+	if (!(String(sessionId) in all)) return true;
+	delete all[String(sessionId)];
+	return writeJson(BINDINGS_PATH, all);
+}
+
 // ---------------------------------------------------------------- 解析
 
 /** 一条机器/proj 对应的 DSH 工作区路径（远端 → `~/mnt/<机器>/<proj>`，本机 → proj 真实路径）。 */

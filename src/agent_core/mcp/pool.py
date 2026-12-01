@@ -120,6 +120,9 @@ class SharedMCPPool:
             else:
                 connected = await connect_stdio_mcp_with_retries(server)
             if connected is None:
+                async with self._lock:
+                    if key not in self._entries and self._key_locks.get(key) is key_lock:
+                        self._key_locks.pop(key, None)
                 return None
             stack, runtime = connected
             t_list = time.perf_counter()
@@ -143,6 +146,9 @@ class SharedMCPPool:
                     exc,
                 )
                 await stack.aclose()
+                async with self._lock:
+                    if key not in self._entries and self._key_locks.get(key) is key_lock:
+                        self._key_locks.pop(key, None)
                 return None
 
             tools = getattr(tool_resp, "tools", []) or []
@@ -175,19 +181,27 @@ class SharedMCPPool:
             return key, entry.runtime, list(entry.tool_metas)
 
     async def release(self, key: str) -> None:
-        """引用 -1；归零时关闭子进程。"""
-        to_close = None
-        async with self._lock:
-            entry = self._entries.get(key)
-            if entry is None:
-                return
-            entry.refcount -= 1
-            if entry.refcount <= 0:
-                to_close = entry.stack
+        """引用 -1；归零时等待在途调用结束后关闭连接并清理桶锁。"""
+        key_lock = await self._lock_for_key(key)
+        async with key_lock:
+            async with self._lock:
+                entry = self._entries.get(key)
+                if entry is None:
+                    if self._key_locks.get(key) is key_lock:
+                        self._key_locks.pop(key, None)
+                    return
+                entry.refcount -= 1
+                if entry.refcount > 0:
+                    return
                 del self._entries[key]
+            try:
+                async with entry.call_lock:
+                    await entry.stack.aclose()
                 logger.info("MCP pool: closed shared connection %s…", key[:12])
-        if to_close is not None:
-            await to_close.aclose()
+            finally:
+                async with self._lock:
+                    if key not in self._entries and self._key_locks.get(key) is key_lock:
+                        self._key_locks.pop(key, None)
 
     @asynccontextmanager
     async def locked_session_call(self, key: str):

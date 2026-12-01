@@ -341,25 +341,18 @@ class OpenAICompatProvider(BaseProvider):
         from agent_core.llm.http_client import build_async_client, normalize_proxy
 
         normalized_proxy = normalize_proxy(proxy_url)
-        # 支持自定义 HTTP headers 与按 provider 出站代理/keepalive
-        if headers or normalized_proxy or not trust_env:
-            http_client = build_async_client(
-                timeout=request_timeout_seconds,
-                trust_env=trust_env,
-                proxy=normalized_proxy,
-            )
-            self._client = AsyncOpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                http_client=http_client,
-                default_headers=headers or None,
-            )
-        else:
-            self._client = AsyncOpenAI(
-                api_key=api_key,
-                base_url=base_url,
-                timeout=request_timeout_seconds,
-            )
+        # 始终使用 build_async_client 确保所有 provider 都具备 TCP keepalive 与安全代理池配置
+        http_client = build_async_client(
+            timeout=request_timeout_seconds,
+            trust_env=trust_env,
+            proxy=normalized_proxy,
+        )
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=base_url,
+            http_client=http_client,
+            default_headers=headers or None,
+        )
 
     @property
     def name(self) -> str:
@@ -753,6 +746,21 @@ class OpenAICompatProvider(BaseProvider):
 
             if hasattr(chunk, "usage") and chunk.usage:
                 last_usage = chunk.usage
+
+        # 流结束时刷出标签过滤缓冲中残留的短前缀（如末尾孤立 "<" 或 "<th"）
+        tail_pending = str(filter_state.get("pending") or "")
+        if tail_pending:
+            filter_state["pending"] = ""
+            if filter_state.get("mode") == "in_think":
+                if on_reasoning_delta is not None:
+                    res = on_reasoning_delta(tail_pending)
+                    if inspect.isawaitable(res):
+                        await res
+            else:
+                if on_content_delta is not None:
+                    res = on_content_delta(tail_pending)
+                    if inspect.isawaitable(res):
+                        await res
 
         raw_content = "".join(content_parts) if content_parts else None
 

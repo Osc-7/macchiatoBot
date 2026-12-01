@@ -44,9 +44,9 @@ ThreadStore            events / turns / checkpoint / journal / inbox
 | Thread 模型与存储 | `src/agent_core/thread/` | 事件日志、turn、checkpoint、journal、inbox、迁移 |
 | 认证 | `src/system/automation/auth/` | Principal、Space、LoginBinding、绑定码、channel token |
 | 入口与调度 | `src/system/automation/endpoint.py`、`thread_coordinator.py` | 认证后的输入、单写者队列、输出路由信息 |
-| 飞书绑定 | `src/frontend/feishu/binding.py` | open_id 只作为外部身份 |
+| 飞书入口 | `src/frontend/feishu/ipc_bridge.py`、`slash_commands.py` | open_id 只作为外部身份，通过 IPC 走 AgentEndpoint |
 | DSH | `src/frontend/dsh/` | work item 映射为子 Thread，结果写入父 inbox |
-| CLI 管理命令 | `src/macchiato_bot_cli/thread_admin.py` | `migrate threads`、`principal bootstrap/merge` |
+| CLI 管理命令 | `src/macchiato_bot_cli/thread_admin.py` | `migrate threads`、`principal bootstrap/merge/cleanup` |
 
 前端仍然只解析输入、展示输出和转发回调。身份由服务端决定，请求体里没有 `principal_id`。
 
@@ -109,7 +109,7 @@ active Thread 的解析顺序：
 
 每次成功提交都更新 Principal 的 active 指针。`switch_thread` 和 `new_thread` 改当前 endpoint 的 override，不复制历史。`follow` 把当前入口显式切到 Principal 最近使用的 Thread。飞书本地 `session_overrides.json` 不参与路由。
 
-TurnProfile 由 owner 和 Thread kind 决定 Core 权限，Channel 只叠加额外限制，例如飞书禁用部分本机工具、未绑定的群成员禁止副作用工具。因此 CLI 和飞书交替使用同一 Thread 时不重建工具注册表。
+TurnProfile 由 owner 和 Thread kind 决定 Core 权限，Channel 只叠加额外限制（例如未绑定的群成员禁止副作用工具、按角色/隔离策略决定 `allow_workspace_switch` 与只读工具边界）。因此 CLI 和飞书交替使用同一 Thread 时不重建工具注册表。
 
 用户 turn 的结果和 `ask_user` 回到发起它的 endpoint。inbox 唤醒的 system turn 发往该 owner 最近活跃的 endpoint。
 
@@ -128,7 +128,7 @@ TurnProfile 由 owner 和 Thread kind 决定 Core 权限，Channel 只叠加额�
 
 - 已有 `threads.db` 时，CorePool 加载 Core 后用其中的 ThreadCheckpoint 覆盖内存上下文。
 - 还没有 `threads.db` 时，继续使用现有的 `checkpoint.json` 和 ChatHistoryDB。现有 kernel、gateway 和 IPC 测试不依赖新库。
-- AgentCore 在 TurnBuffer 存在时把本轮消息写入 buffer；ChatHistoryDB 仍双写，直到调用方完全切到 Thread 工具。
+- AgentCore 在 TurnBuffer 存在时把本轮消息写入 buffer，由 ThreadCoordinator 统一原子提交到 `threads.db`（不再双写 `ChatHistoryDB`）。
 - 配置了 ThreadStore 的 Core 使用 `chat_search` / `chat_context` / `chat_scroll` 的 Thread 实现。
 - `macchiato migrate threads` 把旧 owner 目录、`chat_history.db`、`checkpoint.json` 导入 Principal 和 Thread。导入后新入口以 Thread 为准。旧模块仍留给尚未迁移的 daemon 路径和现有测试，不在运行中的请求里再推断 `feishu:` 前缀作为身份。
 
@@ -140,13 +140,14 @@ TurnProfile 由 owner 和 Thread kind 决定 Core 权限，Channel 只叠加额�
 macchiato migrate threads [--memory-base DIR] [--auth-db PATH] [--dry-run]
 macchiato principal bootstrap --name NAME [--uid N] [--host-id ID]
 macchiato principal merge --from PRINCIPAL --into PRINCIPAL [--auth-db PATH]
+macchiato principal cleanup [--auth-db PATH] [--apply] [--drop-legacy KEY]
 ```
 
 对话里：
 
 ```text
 /login
-/thread list|switch <id>|new|follow
+/thread list|switch <id>|new [title]|follow|delete <id>
 /bind feishu
 ```
 

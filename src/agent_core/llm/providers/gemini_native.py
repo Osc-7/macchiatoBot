@@ -819,6 +819,7 @@ class GeminiNativeProvider(BaseProvider):
                             self._name,
                             fname,
                         )
+                        part.pop("functionCall", None)
                         continue
                     sig = part.get("thoughtSignature")
                     extra: Optional[Dict[str, Any]] = None
@@ -1011,16 +1012,22 @@ class GeminiNativeProvider(BaseProvider):
                 if response.status_code >= 400:
                     await response.aread()
                     response.raise_for_status()
+                import codecs as _codecs
+
+                decoder = _codecs.getincrementaldecoder("utf-8")(errors="replace")
                 buffer = ""
                 async for chunk in response.aiter_bytes():
                     if not chunk:
                         continue
-                    buffer += chunk.decode("utf-8", errors="replace").replace(
-                        "\r\n", "\n"
-                    )
+                    buffer += decoder.decode(chunk, final=False)
+                    buffer = buffer.replace("\r\n", "\n")
                     while "\n\n" in buffer:
                         block, buffer = buffer.split("\n\n", 1)
                         await _handle_sse_block(block)
+                tail_text = decoder.decode(b"", final=True)
+                if tail_text:
+                    buffer += tail_text
+                    buffer = buffer.replace("\r\n", "\n")
                 if buffer.strip():
                     await _handle_sse_block(buffer)
 

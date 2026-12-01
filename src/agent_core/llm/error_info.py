@@ -155,7 +155,26 @@ def _body_dict(exc: BaseException) -> Dict[str, Any]:
         if isinstance(err, dict):
             return err
         return body
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        try:
+            parsed = resp.json()
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                return err if isinstance(err, dict) else parsed
+        except Exception:
+            pass
     return {}
+
+
+def _response_body_text(exc: BaseException) -> str:
+    resp = getattr(exc, "response", None)
+    if resp is None:
+        return ""
+    try:
+        return str(getattr(resp, "text", "") or "").strip()
+    except Exception:
+        return ""
 
 
 def _looks_like_html(text: str) -> bool:
@@ -165,9 +184,12 @@ def _looks_like_html(text: str) -> bool:
 
 _OVERFLOW_MARKERS = (
     "context length",
+    "context_length_exceeded",
     "maximum context",
     "too many tokens",
     "context window",
+    "prompt is too long",
+    "exceeds the maximum number of tokens",
 )
 
 # httpx 传输错误带 request，原文又常常是一句英文。不能因此进拒绝桶。
@@ -279,6 +301,11 @@ def classify_llm_error(
     type_name = type(exc).__name__
     message = _text_of(exc)[:_MAX_MESSAGE_CHARS]
     body = _body_dict(exc)
+    resp_text = _response_body_text(exc)
+    if resp_text and resp_text not in message:
+        body_msg = str(body.get("message") or "").strip() if isinstance(body, dict) else ""
+        detail = body_msg or resp_text
+        message = f"{message} | {detail}"[:_MAX_MESSAGE_CHARS]
     status = getattr(exc, "status_code", None)
     if status is None:
         status = getattr(getattr(exc, "response", None), "status_code", None)
@@ -332,6 +359,8 @@ def classify_llm_error(
             )
     elif status == 404:
         kind = KIND_BAD_REQUEST
+    elif status == 413:
+        kind = KIND_CONTEXT_OVERFLOW
     elif status in (400, 422):
         kind = (
             KIND_CONTEXT_OVERFLOW

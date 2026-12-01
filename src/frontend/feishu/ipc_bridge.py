@@ -79,33 +79,6 @@ MSG_FEISHU_DAEMON_UNAVAILABLE = (
 )
 
 
-def _extract_override_session_target(text: str) -> tuple[Optional[str], bool]:
-    """解析会改变当前会话绑定的斜杠命令目标 session_id。
-
-    Returns:
-        (target, needs_active_fallback)
-    """
-    raw = (text or "").strip()
-    if not raw.startswith("/"):
-        return None, False
-    parts = raw[1:].strip().split()
-    if not parts:
-        return None, False
-    cmd = parts[0].lower()
-    if cmd == "new":
-        if len(parts) > 1 and parts[1].strip():
-            return parts[1].strip(), False
-        return None, True
-    if cmd != "session" or len(parts) < 2:
-        return None, False
-    sub = parts[1].lower()
-    if sub in ("new", "switch"):
-        if len(parts) > 2 and parts[2].strip():
-            return parts[2].strip(), False
-        return None, sub == "new"
-    return None, False
-
-
 def _default_feishu_session_id(
     *,
     chat_type: str,

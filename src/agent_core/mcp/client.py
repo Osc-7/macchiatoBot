@@ -133,7 +133,8 @@ class MCPClientManager:
 
         before = {t.name for t in self._proxy_tools}
         await self._connect_one_server(server, pool=get_shared_mcp_pool())
-        self._connected = True
+        if name in self._servers:
+            self._connected = True
         return [t for t in self._proxy_tools if t.name not in before]
 
     async def disconnect_server(self, server_name: str) -> List[str]:
@@ -296,19 +297,33 @@ class MCPClientManager:
 
     async def close(self) -> None:
         """关闭所有 MCP 连接。"""
-        if not self._connected:
+        if (
+            not self._connected
+            and not self._pooled_release_keys
+            and not self._server_stacks
+            and not self._servers
+        ):
             return
         pool = get_shared_mcp_pool()
-        for key in self._pooled_release_keys:
-            await pool.release(key)
+        for key in list(self._pooled_release_keys):
+            try:
+                await pool.release(key)
+            except Exception as exc:
+                logger.warning("MCP pool release failed for %s: %s", key[:12], exc)
         self._pooled_release_keys.clear()
         self._pool_key_by_server.clear()
 
-        for stack in self._server_stacks:
-            await stack.aclose()
+        for stack in list(self._server_stacks):
+            try:
+                await stack.aclose()
+            except Exception as exc:
+                logger.warning("MCP server stack aclose failed: %s", exc)
         self._server_stacks.clear()
         self._server_stacks_by_name.clear()
-        await self._exit_stack.aclose()
+        try:
+            await self._exit_stack.aclose()
+        except Exception as exc:
+            logger.warning("MCP exit_stack aclose failed: %s", exc)
         self._servers.clear()
         self._proxy_tools.clear()
         self._connected = False

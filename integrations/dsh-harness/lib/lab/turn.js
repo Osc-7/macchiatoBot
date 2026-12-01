@@ -178,7 +178,7 @@ export class LabTurn {
 		const candidates = effort ? [`${model}__${effort}`, model] : [model];
 		for (const name of candidates) {
 			try {
-				await this.link.request("model_switch", { name }, { timeoutMs: 15_000 });
+				await this.link.request("model_switch", { client_id: this.clientId, name }, { timeoutMs: 15_000 });
 				if (this.config.verbose) this.#log(`model_switch → ${name}`);
 				return;
 			} catch (error) {

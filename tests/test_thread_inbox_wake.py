@@ -180,9 +180,16 @@ def test_p2p_to_thread_uses_inbox_not_inject(tmp_path: Path) -> None:
     set_thread_runtime(store_for=lambda _owner: store)
     sid = make_thread_session_id(owner, thread.thread_id)
 
+    class _Pool:
+        def get_entry(self, entry_sid: str):
+            if entry_sid == "sub:child":
+                return type("_E", (), {"parent_session_id": sid, "profile": None})()
+            return None
+
     class _Sched:
         def __init__(self) -> None:
             self.injected = 0
+            self._core_pool = _Pool()
 
         def session_inflight_request_count(self, _sid: str) -> int:
             return 1

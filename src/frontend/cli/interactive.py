@@ -535,6 +535,17 @@ async def run_interactive_loop(agent: Any) -> str:
                 print(thin_separator())
                 return True
             target = parts[2].strip()
+            if getattr(agent, "_thread_endpoint_ready", False) is True:
+                try:
+                    await _call_method("thread_switch", target)
+                except Exception as exc:
+                    print(hint(f"  切换 Thread 失败: {exc}"))
+                    print(hint("  可用 `/thread list` 查看，或 `/thread new` 创建。"))
+                    print(thin_separator())
+                    return True
+                print(hint(f"  已切换到 Thread: {target}"))
+                print(thin_separator())
+                return True
             raw_sessions = await _call_method("list_sessions")
             sessions = list(raw_sessions or [])
             if target not in sessions:
@@ -878,14 +889,15 @@ async def run_interactive_loop(agent: Any) -> str:
             if await _handle_session_command(cmd_text):
                 continue
 
-            from frontend.cli.thread_commands import handle_thread_command
+            if is_slash_cmd:
+                from frontend.cli.thread_commands import handle_thread_command
 
-            def _emit_thread(text: str) -> None:
-                print(hint(text))
-                print(thin_separator())
+                def _emit_thread(text: str) -> None:
+                    print(hint(text))
+                    print(thin_separator())
 
-            if await handle_thread_command(agent, cmd_text, _emit_thread, _call_method):
-                continue
+                if await handle_thread_command(agent, cmd_text, _emit_thread, _call_method):
+                    continue
 
             # ── /interrupt | /cancel | /stop ─────────────────────────────
             if cmd_lower in ("interrupt", "cancel", "stop"):

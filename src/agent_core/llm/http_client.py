@@ -78,4 +78,7 @@ def build_async_client(
         pool = getattr(tr, "_pool", None)
         if pool is not None:
             pool._socket_options = opts
+            # 环境变量代理 mount 的隧道同样关闭 keepalive 复用，避免 bad record mac
+            if "Proxy" in type(pool).__name__ and hasattr(pool, "_max_keepalive_connections"):
+                pool._max_keepalive_connections = 0
     return client

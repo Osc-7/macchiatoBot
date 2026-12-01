@@ -116,7 +116,7 @@ def import_owner_dir(
             legacy_key=f"{source}:{user_id}",
         )
         principal_id = principal.principal_id
-        auth_store.assign_principal_os_user(
+        auth_store.set_principal_os_user(
             principal_id, canonical_principal_os_user(principal_id)
         )
         owner_ref = principal.principal_id
@@ -168,14 +168,27 @@ def merge_principal_threads(
 ) -> int:
     """Copy Thread rows (threads, events, FTS, checkpoints, turns, journal, inbox) into target."""
     src_path = Path(source_db)
+    dst_path = Path(target_db)
     if not src_path.is_file():
         return 0
     # Ensure target schema (including FTS trigram & runtime pref columns) is initialized.
-    init_store = ThreadStore(str(target_db), target_owner)
+    init_store = ThreadStore(str(dst_path), target_owner)
     init_store.close()
 
-    source = sqlite3.connect(str(src_path))
-    target = sqlite3.connect(str(target_db))
+    if src_path.resolve() == dst_path.resolve():
+        conn = sqlite3.connect(str(dst_path), timeout=30.0)
+        try:
+            cur = conn.execute(
+                "UPDATE threads SET owner_ref=? WHERE owner_ref=?",
+                (target_owner, source_owner),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+        finally:
+            conn.close()
+
+    source = sqlite3.connect(str(src_path), timeout=30.0)
+    target = sqlite3.connect(str(dst_path), timeout=30.0)
     source.row_factory = sqlite3.Row
     try:
         src_thread_cols = {
@@ -194,6 +207,14 @@ def merge_principal_threads(
             ).fetchone()
             if exists:
                 continue
+            legacy_sid = row["legacy_session_id"]
+            if legacy_sid:
+                legacy_conflict = target.execute(
+                    "SELECT 1 FROM threads WHERE legacy_session_id=?",
+                    (legacy_sid,),
+                ).fetchone()
+                if legacy_conflict:
+                    legacy_sid = None
             reviewer = row["approvals_reviewer"] if "approvals_reviewer" in src_thread_cols else None
             bypass = row["approval_bypass"] if "approval_bypass" in src_thread_cols else None
             target.execute(
@@ -213,7 +234,7 @@ def merge_principal_threads(
                     row["head_seq"],
                     row["last_turn_id"],
                     row["status"],
-                    row["legacy_session_id"],
+                    legacy_sid,
                     row["created_at"],
                     row["updated_at"],
                     reviewer,

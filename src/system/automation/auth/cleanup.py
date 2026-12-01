@@ -26,7 +26,7 @@ from typing import Iterable
 from system.automation.auth.store import AuthStore
 
 NOISE_LEGACY_PREFIXES = ("subagent:", "shuiyuan:", "cron:")
-DEFAULT_EXTRA_DROP_LEGACY = ("cli:--help", "cli:2", "feishu:u42")
+DEFAULT_EXTRA_DROP_LEGACY = ("cli:--help",)
 
 
 @dataclass
@@ -137,23 +137,64 @@ def cleanup_principals_db(
         if group_ext:
             group_rows.append((dict(row), group_ext))
             continue
+
+    noise_id_set = {nid for nid, _ in noise_ids}
+    group_id_set = {str(r["principal_id"]) for r, _ in group_rows}
+
+    # Walk merged_into chains transitively so A(admin)->B(merged)->C(user) promotes C.
+    for row in principals:
+        pid = str(row["principal_id"])
+        if pid in noise_id_set or pid in group_id_set:
+            continue
         if (
             str(row["status"] or "") == "merged"
             and str(row["role"] or "") == "admin"
             and row["merged_into"]
         ):
-            target_id = str(row["merged_into"])
-            target = by_id.get(target_id)
-            if target is not None and str(target.get("role") or "") != "admin":
-                admin_promotions.append(
-                    (target_id, str(target.get("legacy_key") or ""))
-                )
+            seen_chain = {pid}
+            cur_id = str(row["merged_into"])
+            final_target: dict | None = None
+            while cur_id and cur_id not in seen_chain:
+                seen_chain.add(cur_id)
+                candidate = by_id.get(cur_id)
+                if candidate is None:
+                    break
+                final_target = candidate
+                if (
+                    str(candidate.get("status") or "") == "merged"
+                    and candidate.get("merged_into")
+                ):
+                    cur_id = str(candidate["merged_into"])
+                else:
+                    break
+            if final_target is not None:
+                target_id = str(final_target["principal_id"])
+                if (
+                    target_id not in noise_id_set
+                    and target_id not in group_id_set
+                    and str(final_target.get("role") or "") != "admin"
+                ):
+                    admin_promotions.append(
+                        (target_id, str(final_target.get("legacy_key") or ""))
+                    )
 
-    noise_id_set = {nid for nid, _ in noise_ids}
+    existing_zero_owner: str | None = None
+    for b in bindings:
+        if str(b["channel_id"]) == "cli" and str(b["external_id"]) == "local:0":
+            existing_zero_owner = str(b["principal_id"])
+            break
+
+    planned_zero_owner = existing_zero_owner
     for b in bindings:
         if str(b["channel_id"]) == "cli" and str(b["external_id"]) == "local:root":
             pid = str(b["principal_id"])
-            if pid not in noise_id_set:
+            if pid in noise_id_set or pid in group_id_set:
+                continue
+            if planned_zero_owner is None:
+                root_binding_fixes.append((str(b["binding_id"]), pid))
+                planned_zero_owner = pid
+            elif planned_zero_owner == pid:
+                # Redundant local:root binding on the same principal that already owns local:0
                 root_binding_fixes.append((str(b["binding_id"]), pid))
 
     report.removed_principals = list(noise_ids)
@@ -167,14 +208,27 @@ def cleanup_principals_db(
             )
         return report
 
+    from agent_core.thread.importer import merge_principal_threads
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     backup = path.with_name(f"{path.name}.bak.{stamp}")
     _create_sqlite_backup(path, backup)
     report.backup_path = str(backup)
 
+    backed_up_dbs: set[Path] = set()
+
+    def _backup_threads_db_once(tdb: Path) -> None:
+        if not tdb.is_file():
+            return
+        resolved = tdb.resolve()
+        if resolved in backed_up_dbs:
+            return
+        _create_sqlite_backup(tdb, tdb.with_name(f"{tdb.name}.bak.{stamp}"))
+        backed_up_dbs.add(resolved)
+
     store = AuthStore(str(path))
     try:
-        # 1. Convert Feishu group chats to Spaces and rewrite their threads.db owner_ref.
+        # 1. Convert Feishu group chats to Spaces and migrate/rewrite their threads.db owner_ref.
         for row, ext in group_rows:
             pid = str(row["principal_id"])
             mem_dir = str(row["memory_dir"] or "")
@@ -183,12 +237,30 @@ def cleanup_principals_db(
                 external_id=ext,
                 memory_dir=mem_dir,
             )
-            _rewrite_threads_db_owner(mem_dir, pid, space.space_id)
+            src_tdb = Path(mem_dir) / "threads.db" if mem_dir else None
+            dst_tdb = Path(space.memory_dir) / "threads.db" if space.memory_dir else None
+            if src_tdb is not None and src_tdb.is_file():
+                _backup_threads_db_once(src_tdb)
+                if dst_tdb is not None and dst_tdb.resolve() != src_tdb.resolve():
+                    _backup_threads_db_once(dst_tdb)
+                    merge_principal_threads(
+                        src_tdb,
+                        dst_tdb,
+                        source_owner=pid,
+                        target_owner=space.space_id,
+                    )
+                else:
+                    _rewrite_threads_db_owner(mem_dir, pid, space.space_id)
             with store._write() as cur:
                 cur.execute(
-                    "UPDATE active_threads SET owner_ref=? WHERE owner_ref=?",
+                    """
+                    INSERT OR IGNORE INTO active_threads(owner_ref, thread_id, updated_at)
+                    SELECT ?, thread_id, updated_at FROM active_threads WHERE owner_ref=?
+                    """,
                     (space.space_id, pid),
                 )
+                cur.execute("DELETE FROM active_threads WHERE owner_ref=?", (pid,))
+                cur.execute("DELETE FROM binding_codes WHERE principal_id=?", (pid,))
                 cur.execute(
                     "DELETE FROM login_bindings WHERE principal_id=?", (pid,)
                 )
@@ -208,6 +280,7 @@ def cleanup_principals_db(
         # 2. Remove noise principals and orphaned references.
         with store._write() as cur:
             for pid, _legacy in noise_ids:
+                cur.execute("DELETE FROM binding_codes WHERE principal_id=?", (pid,))
                 cur.execute(
                     "DELETE FROM login_bindings WHERE principal_id=?", (pid,)
                 )
@@ -233,17 +306,26 @@ def cleanup_principals_db(
                     (target_id,),
                 )
 
-            # 4. Fix cli:local:root -> cli:local:0 (avoid conflict if local:0 already bound).
-            existing_zero = cur.execute(
-                "SELECT binding_id FROM login_bindings WHERE channel_id='cli' AND external_id='local:0'"
+            # 4. Fix cli:local:root -> cli:local:0 (or drop redundant duplicate on same owner).
+            existing_zero_row = cur.execute(
+                "SELECT binding_id, principal_id FROM login_bindings WHERE channel_id='cli' AND external_id='local:0'"
             ).fetchone()
-            for binding_id, _pid in root_binding_fixes:
-                if existing_zero is None:
+            applied_fixes: list[tuple[str, str]] = []
+            for binding_id, pid in root_binding_fixes:
+                if existing_zero_row is None:
                     cur.execute(
                         "UPDATE login_bindings SET external_id='local:0' WHERE binding_id=?",
                         (binding_id,),
                     )
-                    existing_zero = (binding_id,)
+                    existing_zero_row = (binding_id, pid)
+                    applied_fixes.append((binding_id, pid))
+                elif str(existing_zero_row[1]) == pid:
+                    cur.execute(
+                        "DELETE FROM login_bindings WHERE binding_id=?",
+                        (binding_id,),
+                    )
+                    applied_fixes.append((binding_id, pid))
+            report.fixed_root_bindings = applied_fixes
     finally:
         store.close()
     return report

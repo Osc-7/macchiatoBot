@@ -17,9 +17,11 @@ import { labConfig, mbotIdentity } from "./lab/config.js";
 import { MbotLink } from "./lab/wire.js";
 import {
 	bindingsPath,
+	deleteBinding,
 	describeSelection,
 	getBinding,
 	listMachines,
+	normalizeDir,
 	resolveSessionWorkspace,
 	setBinding,
 	upsertProj,
@@ -142,12 +144,18 @@ export function apply(ctx) {
 				return { kind: "error", text: `机器 ${machine.name} 没有 proj ${projName}（已有：${machine.projs.map((p) => p.name).join(", ")}）` };
 			}
 			const prevBinding = getBinding(sessionId);
+			try {
+				normalizeDir(dir);
+			} catch (error) {
+				return { kind: "error", text: String(error?.message || error) };
+			}
 			setBinding(sessionId, { machine: machine.name, proj: projName, dir, legacyPath: "" });
 			try {
 				const selection = resolveSessionWorkspace(sessionId);
 				return { kind: "success", text: `已切到 ${describeSelection(selection)}` };
 			} catch (error) {
 				if (prevBinding) setBinding(sessionId, prevBinding);
+				else deleteBinding(sessionId);
 				return { kind: "error", text: String(error?.message || error) };
 			}
 		},

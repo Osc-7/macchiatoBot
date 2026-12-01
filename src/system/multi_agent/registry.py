@@ -28,6 +28,8 @@ def memory_namespace_key(
             break
         nxt = pool.get_entry(parent)
         if nxt is None:
+            if parent.startswith("thread:"):
+                sid = parent
             break
         sid = parent
         ent = nxt

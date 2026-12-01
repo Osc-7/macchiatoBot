@@ -393,6 +393,13 @@ async def perform_workspace_switch(
         opened,
         ttl_seconds=ttl_seconds,
     )
+    try:
+        from agent_core.remote.workspace_state import snapshot_remote_workspace
+        from system.automation.core_gateway import _persist_thread_remote_workspace
+
+        _persist_thread_remote_workspace(sid, snapshot_remote_workspace(sid))
+    except Exception:
+        logger.debug("workspace switch: persist auth snapshot skipped", exc_info=True)
     mcp_line, skill_count = await _refresh_remote_side(sid, live, admission.target)
     notice = _remote_notice(state, skill_count=skill_count, mcp_line=mcp_line)
     await _append_notice(live, notice)
@@ -426,6 +433,12 @@ async def _release_to_daemon(session_id: str, agent: Any) -> ToolResult:
 
     previous = get_remote_workspace_state(session_id)
     released = await release_remote_workspace_session(agent, session_id=session_id)
+    try:
+        from system.automation.core_gateway import _persist_thread_remote_workspace
+
+        _persist_thread_remote_workspace(session_id, None)
+    except Exception:
+        logger.debug("workspace release: clear auth snapshot skipped", exc_info=True)
     notice = format_local_workspace_switch_notice(previous=previous)
     if previous is not None:
         await _append_notice(agent, notice)

@@ -22,17 +22,22 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 _LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_LOCK_STATE = threading.local()
 
 
 def owner_lock_path(path: str | Path) -> Path:
     """Return the stable lock file for one owner memory tree."""
     target = Path(path)
     resolved = target.resolve()
-    names = set(resolved.parts)
-    for marker in ("long_term", "corpus", "content"):
-        if marker in names:
-            index = resolved.parts.index(marker)
-            return Path(*resolved.parts[:index]) / ".memory.lock"
+    parts = resolved.parts
+    # Match the deepest (last) memory-tree marker so parent directories named
+    # "content"/"corpus"/"long_term" cannot pull .memory.lock outside the tree.
+    last_idx = -1
+    for i, part in enumerate(parts):
+        if part in ("long_term", "corpus", "content"):
+            last_idx = i
+    if last_idx > 0:
+        return Path(*parts[:last_idx]) / ".memory.lock"
     return (
         resolved / ".memory.lock"
         if resolved.suffix == ""
@@ -52,17 +57,39 @@ def _process_lock(lock_path: Path) -> threading.RLock:
 
 @contextmanager
 def memory_write_lock(path: str | Path) -> Iterator[None]:
-    """Serialize writes within a process and across processes on POSIX."""
+    """Serialize writes within a process (re-entrantly) and across processes on POSIX.
+
+    On POSIX, ``fcntl.flock`` locks are associated with open file descriptions
+    rather than PIDs/threads; opening a second fd on the same path while the
+    same thread already holds ``LOCK_EX`` would self-deadlock. Track per-thread
+    re-entrancy depth so ``flock`` is acquired only on depth 0 -> 1 and
+    released on depth 1 -> 0.
+    """
     lock_path = owner_lock_path(path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path)
     process_lock = _process_lock(lock_path)
     with process_lock:
-        with lock_path.open("a+", encoding="utf-8") as lock_file:
-            if fcntl is not None:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        depths: dict[str, int] = getattr(_THREAD_LOCK_STATE, "depths", None)
+        if depths is None:
+            depths = {}
+            _THREAD_LOCK_STATE.depths = depths
+        depth = depths.get(key, 0)
+        if depth > 0:
+            depths[key] = depth + 1
             try:
                 yield
             finally:
+                depths[key] = depth
+            return
+        with lock_path.open("a+", encoding="utf-8") as lock_file:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            depths[key] = 1
+            try:
+                yield
+            finally:
+                depths.pop(key, None)
                 if fcntl is not None:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 

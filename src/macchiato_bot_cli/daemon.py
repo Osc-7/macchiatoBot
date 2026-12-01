@@ -952,16 +952,21 @@ async def _main() -> None:
         usage_stats_db=usage_stats_db,
     )
     stop_event = asyncio.Event()
-    consumer_task = asyncio.create_task(
-        _consume_loop(queue, scheduler_runtime, stop_event),
-        name="automation-consumer",
-    )
     remote_server_task: asyncio.Task[Any] | None = None
     if remote_server_enabled():
         remote_server_task = asyncio.create_task(
             run_remote_worker_server_until_stopped(stop_event),
             name="remote-worker-server",
         )
+
+    # 启动阶段先恢复所有 Thread Store（把上次未完回合标为 interrupted），
+    # 再初始化 CorePool / IPC / 后台消费者，避免竞态把新回合误标中断。
+    try:
+        from system.automation.thread_recovery import recover_all_thread_stores
+
+        recover_all_thread_stores()
+    except Exception:
+        logger.exception("thread recovery failed")
 
     # IPC core session and gateway (interactive frontends)
     async with AgentCore(
@@ -1023,7 +1028,18 @@ async def _main() -> None:
             terminal=kernel_terminal,
         )
 
+        # 在 scheduler_runtime / consumer_task / notify_task 启动前装配好
+        # ThreadCoordinator / store_for / wake_runner，消除冷启动竞态。
+        try:
+            ipc.init_thread_runtime()
+        except Exception:
+            logger.exception("thread runtime init failed")
+
         await scheduler_runtime.start()
+        consumer_task = asyncio.create_task(
+            _consume_loop(queue, scheduler_runtime, stop_event),
+            name="automation-consumer",
+        )
 
         notify_enabled = bool(
             getattr(cfg.command_tools, "bash_job_notify_inject_enabled", True)
@@ -1073,18 +1089,6 @@ async def _main() -> None:
                 name="model-catalog-watcher",
             )
 
-        try:
-            from system.automation.thread_recovery import recover_all_thread_stores
-
-            recover_all_thread_stores()
-        except Exception:
-            logger.exception("thread recovery failed")
-        try:
-            # 启动阶段主动装配 ThreadCoordinator / store_for / wake_runner 与 pending replay，
-            # 避免冷启动首条后台唤醒/定时任务进来时尚未注册运行时。
-            ipc.init_thread_runtime()
-        except Exception:
-            logger.exception("thread runtime init failed")
         await scheduler.start()
         await ipc.start()
         logger.info("Automation daemon started. socket=%s", ipc.socket_path)
@@ -1124,11 +1128,14 @@ async def _main() -> None:
             if catalog_watch_task is not None:
                 catalog_watch_task.cancel()
                 await asyncio.gather(catalog_watch_task, return_exceptions=True)
-            await ipc.stop()
+            # 关停顺序：先停止接受新请求并排空调度器/核心池，最后再关闭 SQLite Store，
+            # 避免在途回合提交时遇到 "Cannot operate on a closed database"。
+            await ipc.stop_accepting()
             await scheduler.stop()
             await scheduler_runtime.stop()
             await core_pool.evict_all()
             await gateway.close()
+            ipc.close_stores()
 
     # 旧版 daemon 级 SessionLogger 已关闭，核心会话日志改由 Kernel/CoreLifecycleLogger 管理。
 

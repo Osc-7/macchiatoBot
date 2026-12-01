@@ -187,18 +187,38 @@ class AutomationIPCServer:
             path.chmod(0o660)
         self._stopped.clear()
 
-    async def stop(self) -> None:
+    async def stop_accepting(self) -> None:
+        """Stop accepting new IPC requests and drain Coordinator workers while DB stores stay open."""
         self._stopped.set()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        replay_task = getattr(self, "_pending_replay_task", None)
+        if replay_task is not None and not replay_task.done():
+            replay_task.cancel()
+            await asyncio.gather(replay_task, return_exceptions=True)
         coord = getattr(self, "_thread_coordinator", None)
         if coord is not None:
+            shutdown_fn = getattr(coord, "shutdown", None)
+            if callable(shutdown_fn):
+                try:
+                    await shutdown_fn()
+                except Exception:
+                    logger.debug("thread coordinator shutdown error", exc_info=True)
             from system.automation.thread_session import clear_thread_runtime
 
             clear_thread_runtime(coordinator=coord)
             self._thread_coordinator = None
+        path = Path(self._socket_path)
+        if path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+
+    def close_stores(self) -> None:
+        """Close ThreadStore and AuthStore connections strictly after all tasks have drained."""
         with self._thread_stores_lock:
             for store in list(self._thread_stores.values()):
                 try:
@@ -212,9 +232,10 @@ class AutomationIPCServer:
             except Exception:
                 pass
             self._auth_store = None
-        path = Path(self._socket_path)
-        if path.exists():
-            path.unlink()
+
+    async def stop(self) -> None:
+        await self.stop_accepting()
+        self.close_stores()
 
     # 空闲连接超时：客户端建立连接后若超过此时长无数据，服务端关闭连接释放协程。
     _READ_IDLE_TIMEOUT: float = 1800.0  # 30 分钟
@@ -932,19 +953,8 @@ class AutomationIPCServer:
                         f"wake-{thread_id}-{record.turn_id}",
                         result,
                     )
-                # 若这是 cron 子线程的后台任务唤醒，唤醒轮完成后再尝试延迟归档。
-                try:
-                    from system.automation.cron_thread_notify import (
-                        flush_deferred_cron_archive,
-                    )
-
-                    flush_deferred_cron_archive(
-                        session_id, ignore_pending_wake=True
-                    )
-                except Exception:
-                    logger.debug(
-                        "wake_runner: deferred cron archive skipped", exc_info=True
-                    )
+                # 注意：cron 子线程的延迟归档统一在 ThreadCoordinator._worker commit_turn()
+                # 之后执行，避免在仍有第二个并发后台任务进入 inbox 时过早归档。
                 return payload
 
             return _wake_runner
@@ -954,6 +964,13 @@ class AutomationIPCServer:
                 channel = str(getattr(record, "channel_id", "") or "cli")
                 endpoint_id = str(getattr(record, "endpoint_id", "") or "recovery")
                 auth = _build_system_auth(owner_ref, channel, endpoint_id)
+                # Preserve original author_ref (e.g. ext:* unbound group guest) so
+                # block_side_effects is never dropped on crash replay!
+                orig_author = str(getattr(record, "author_ref", "") or "").strip()
+                if orig_author and orig_author != auth.author_ref:
+                    from dataclasses import replace as _replace_dc
+
+                    auth = _replace_dc(auth, author_ref=orig_author)
                 profile = build_turn_profile(auth)
                 raw_input = getattr(record, "input", None)
                 text = str(getattr(raw_input, "text", "") or "")
@@ -976,9 +993,25 @@ class AutomationIPCServer:
                         "_thread_endpoint_id": auth.endpoint_id,
                     },
                 )
-                return await runner(
+                payload = await runner(
                     auth, record.thread_id, req, record, base_seq, profile
                 )
+                # Push replayed reply back to frontend so crash-replayed turns are not lost.
+                if (
+                    hasattr(self._gateway, "enqueue_push_result")
+                    and (payload.output_text.strip() or payload.attachments)
+                ):
+                    sid = f"thread:{auth.owner_ref}:{record.thread_id}"
+                    self._gateway.enqueue_push_result(
+                        sid,
+                        f"replay-{record.thread_id}-{record.turn_id}",
+                        AgentRunResult(
+                            output_text=payload.output_text,
+                            metadata=dict(payload.result_metadata or {}),
+                            attachments=list(payload.attachments or []),
+                        ),
+                    )
+                return payload
 
             return _pending_runner
 
@@ -1000,14 +1033,20 @@ class AutomationIPCServer:
         from system.automation.thread_session import set_thread_runtime
 
         set_thread_runtime(coordinator=coordinator, store_for=store_for)
-        self._schedule_pending_replay(coordinator, _make_pending_runner, store_for)
+        self._schedule_pending_replay(
+            coordinator, _make_pending_runner, wake_runner_factory, store_for
+        )
         self._agent_endpoint = AgentEndpoint(
             self._auth_store, coordinator, store_for, runner
         )
         return self._agent_endpoint
 
     def _schedule_pending_replay(
-        self, coordinator: Any, pending_runner_factory: Any, store_for: Any
+        self,
+        coordinator: Any,
+        pending_runner_factory: Any,
+        wake_runner_factory: Any,
+        store_for: Any,
     ) -> None:
         if getattr(self, "_pending_replay_started", False):
             return
@@ -1017,14 +1056,26 @@ class AutomationIPCServer:
         except RuntimeError:
             return
 
-        async def _replay() -> None:
-            from system.automation.thread_recovery import pending_thread_turns
-
-            for owner, _db_path, turn in pending_thread_turns():
+        async def _replay_thread_group(
+            owner: str, turns: list[Any]
+        ) -> None:
+            for turn in turns:
                 try:
                     store = store_for(owner)
-                    turn_runner = pending_runner_factory(owner, store)
-                    await coordinator.resume_pending(store, turn, turn_runner)
+                    raw_in = getattr(turn, "input", None)
+                    in_meta = getattr(raw_in, "metadata", None)
+                    is_wake = bool(
+                        getattr(turn, "kind", "") == "system"
+                        and isinstance(in_meta, dict)
+                        and in_meta.get("inbox_wake")
+                    )
+                    if is_wake and wake_runner_factory is not None:
+                        turn_runner = wake_runner_factory(store, turn.thread_id)
+                    else:
+                        turn_runner = pending_runner_factory(owner, store)
+                    await coordinator.resume_pending(
+                        store, turn, turn_runner, is_wake=is_wake
+                    )
                 except Exception:
                     logger.exception(
                         "replay pending turn failed owner=%s thread=%s turn=%s",
@@ -1033,7 +1084,26 @@ class AutomationIPCServer:
                         getattr(turn, "turn_id", ""),
                     )
 
-        loop.create_task(_replay(), name="thread-pending-replay")
+        async def _replay() -> None:
+            from system.automation.thread_recovery import pending_thread_turns
+
+            by_thread: dict[tuple[str, str], list[Any]] = {}
+            for owner, _db_path, turn in pending_thread_turns():
+                key = (owner, str(getattr(turn, "thread_id", "")))
+                by_thread.setdefault(key, []).append(turn)
+            if not by_thread:
+                return
+            await asyncio.gather(
+                *(
+                    _replay_thread_group(owner, turns)
+                    for (owner, _tid), turns in by_thread.items()
+                ),
+                return_exceptions=True,
+            )
+
+        self._pending_replay_task = loop.create_task(
+            _replay(), name="thread-pending-replay"
+        )
 
     async def _dispatch_thread(
         self, method: str, client_id: str, params: Dict[str, Any]

@@ -555,6 +555,14 @@ class CorePool:
                     exc,
                 )
                 release_remote_workspace(session_id)
+                try:
+                    from system.automation.core_gateway import (
+                        _persist_thread_remote_workspace,
+                    )
+
+                    _persist_thread_remote_workspace(session_id, None)
+                except Exception:
+                    pass
                 await append_workspace_switch_notice_async(
                     agent,
                     format_local_workspace_switch_notice(previous=state)
@@ -1292,6 +1300,12 @@ class CorePool:
                 "CorePool.restore_from_checkpoints: failed to read shutdown_at: %s", exc
             )
             return 0
+        finally:
+            # 消费后即删，防止后续异常崩溃复用更早一次正常关停的陈旧时间戳。
+            try:
+                shutdown_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         restored = await self._restore_recent_threads(shutdown_at)
         owners_with_threads = self._owners_with_threads_db(base_dir)
@@ -2096,7 +2110,11 @@ class CorePool:
             "allow_dangerous_commands",
             "tool_template",
             "bash_workspace_admin",
-            "memory_scopes",
+            "visible_memory_scopes",
+            "permission_mode",
+            "allow_workspace_switch",
+            "tool_exposure_mode",
+            "memory_enabled",
         )
         for name in fields:
             if getattr(current, name, None) != getattr(new_profile, name, None):
@@ -2122,6 +2140,9 @@ class CorePool:
         kept_os_user = str(os_user or "").strip()
         if kept_os_user:
             entry.agent._os_user = kept_os_user
+        max_iter_override = getattr(profile, "max_iterations_override", None)
+        if max_iter_override is not None:
+            entry.agent._max_iterations = int(max_iter_override)
         if current == profile and cur_source == req_source and cur_user_id == req_user_id:
             return
         if cur_user_id == req_user_id and not self._profile_requires_tool_rebuild(

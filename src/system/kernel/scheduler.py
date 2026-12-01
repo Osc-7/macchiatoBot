@@ -955,6 +955,7 @@ class KernelScheduler:
         self._maybe_wake_agent_inbox_waiter(request)
 
         self._inflight_sessions[session_id] += 1
+        auto_thread_fence = False
         try:
             # 同 session 的并发请求在此排队，确保 context/turn_id/DB 写入不竞争
             session_lock = await self._get_session_lock(session_id)
@@ -1052,8 +1053,11 @@ class KernelScheduler:
                             or getattr(agent, "_thread_id", "")
                             or ""
                         )
+                        prev_store = getattr(agent, "thread_store", None)
+                        needs_resync = bool(getattr(agent, "_thread_needs_resync", False))
                         if (
-                            getattr(agent, "thread_store", None) is not thread_store
+                            needs_resync
+                            or prev_store is not thread_store
                             or current_thread_id != thread_id
                         ):
                             state = thread_store.load_state(thread_id)
@@ -1066,10 +1070,20 @@ class KernelScheduler:
                                     recent_messages=messages,
                                 )
                             )
+                            if (
+                                prev_store is not None
+                                and prev_store is not thread_store
+                                and callable(getattr(prev_store, "close", None))
+                            ):
+                                try:
+                                    prev_store.close()
+                                except Exception:
+                                    pass
                             agent._thread_store = thread_store
                             agent._thread_id = thread_id
                             agent._thread_kind = state.thread.kind
                             agent._owner_ref = thread_owner_ref or mem_user_id
+                            agent._thread_needs_resync = False
                             _swap_chat_tools(agent, thread_store)
                         elif not getattr(agent, "_thread_kind", None):
                             meta = thread_store.get_thread(thread_id)
@@ -1320,8 +1334,10 @@ class KernelScheduler:
                     self._finalize_agent_wake_delivery(request, confirmed=True)
 
                 except asyncio.CancelledError:
-                    # 取消时也写 checkpoint，保证 daemon 重启后可恢复
+                    # 取消时标记 Thread Core 下轮必须从已提交 Checkpoint 重载，避免脏上下文残留
                     if agent is not None:
+                        if getattr(agent, "thread_store", None) is not None:
+                            setattr(agent, "_thread_needs_resync", True)
                         try:
                             await agent._finalize_turn(None)
                         except Exception:
@@ -1354,8 +1370,10 @@ class KernelScheduler:
                     err_detail = _kernel_task_exception_detail(exc)
                     # 结构化错误信息：供前端兜底回复、owner 通知与日志诊断使用
                     err_info = _classify_request_error(exc, agent=agent, request=request)
-                    # 异常时也写 checkpoint，保证 daemon 重启后可从未完成状态恢复
+                    # 异常时标记 Thread Core 下轮必须从已提交 Checkpoint 重载，避免未提交消息残留
                     if agent is not None:
+                        if getattr(agent, "thread_store", None) is not None:
+                            setattr(agent, "_thread_needs_resync", True)
                         try:
                             await agent._finalize_turn(None)
                         except Exception:
@@ -1466,11 +1484,26 @@ class KernelScheduler:
                         session_id,
                         exc,
                     )
-                # Note: Thread inbox wakes are intentionally NOT triggered here.
                 # For Coordinator-managed turns, KernelScheduler.finally runs
                 # BEFORE ThreadCoordinator._worker calls store.commit_turn(), so
-                # waking here would race with stale base_seq. Post-commit wake
-                # lives strictly inside ThreadCoordinator._worker's finally.
+                # waking here would race with stale base_seq. Only when this turn
+                # was self-committed via auto_thread_fence (non-Coordinator caller
+                # such as /goal or cron child thread) do we wake pending inbox here.
+                if auto_thread_fence:
+                    try:
+                        from system.automation.thread_session import (
+                            wake_thread_inbox_if_pending,
+                        )
+
+                        wake_thread_inbox_if_pending(
+                            session_id, scheduler=self, core_pool=self._core_pool
+                        )
+                    except Exception:
+                        logger.debug(
+                            "KernelScheduler: post-auto-fence inbox wake skipped session=%s",
+                            session_id,
+                            exc_info=True,
+                        )
                 # 仅当无在途且无排队时清除 cancel（避免仍在队列中的请求被误放行）
                 self._maybe_clear_cancelled(session_id)
 

@@ -151,16 +151,65 @@ def _hash_secret(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+class _LockedCursor:
+    """Materialized cursor returned by locked AuthStore read queries."""
+
+    def __init__(self, rows: list[sqlite3.Row]) -> None:
+        self._rows = rows
+        self._idx = 0
+
+    def fetchone(self) -> sqlite3.Row | None:
+        if self._idx >= len(self._rows):
+            return None
+        row = self._rows[self._idx]
+        self._idx += 1
+        return row
+
+    def fetchall(self) -> list[sqlite3.Row]:
+        rest = self._rows[self._idx :]
+        self._idx = len(self._rows)
+        return rest
+
+    def __iter__(self) -> Iterator[sqlite3.Row]:
+        return iter(self.fetchall())
+
+
+class _LockedSQLiteConnection:
+    """Thread-safe proxy ensuring AuthStore reads serialize with _write() under _lock."""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock) -> None:
+        self._raw = conn
+        self._lock = lock
+
+    def execute(self, sql: str, parameters: Any = ()) -> _LockedCursor:
+        with self._lock:
+            cur = self._raw.execute(sql, parameters)
+            try:
+                rows = cur.fetchall()
+            finally:
+                cur.close()
+        return _LockedCursor(rows)
+
+    def close(self) -> None:
+        with self._lock:
+            self._raw.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
 class AuthStore:
     def __init__(self, db_path: str) -> None:
         self._path = Path(db_path)
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self._path), check_same_thread=False, timeout=30.0)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA busy_timeout=30000")
-        self._conn.executescript(
+        raw_conn = sqlite3.connect(str(self._path), check_same_thread=False, timeout=30.0)
+        raw_conn.row_factory = sqlite3.Row
+        raw_conn.execute("PRAGMA journal_mode=WAL")
+        raw_conn.execute("PRAGMA busy_timeout=30000")
+        self._raw_conn = raw_conn
+        self._conn: Any = _LockedSQLiteConnection(raw_conn, self._lock)
+        raw_conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS principals (
                 principal_id TEXT PRIMARY KEY,
@@ -249,12 +298,12 @@ class AuthStore:
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Cursor]:
         with self._lock:
-            cur = self._conn.cursor()
+            cur = self._raw_conn.cursor()
             try:
                 yield cur
-                self._conn.commit()
+                self._raw_conn.commit()
             except Exception:
-                self._conn.rollback()
+                self._raw_conn.rollback()
                 raise
             finally:
                 cur.close()

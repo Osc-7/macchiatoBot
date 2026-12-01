@@ -456,22 +456,6 @@ def deliver_via_inject(
                 )
             if scheduler is None:
                 return True
-            cnt_fn = getattr(scheduler, "session_inflight_request_count", None)
-            inflight = 0
-            if callable(cnt_fn):
-                try:
-                    inflight = int(cnt_fn(sid))
-                except (TypeError, ValueError):
-                    inflight = 0
-            if inflight > 0:
-                logger.info(
-                    "bash_job_notify: thread inbox only session=%s job=%s status=%s inflight=%d",
-                    sid,
-                    jid or "?",
-                    note_payload.get("status"),
-                    inflight,
-                )
-                return True
             woke = wake_thread_inbox_if_pending(
                 sid,
                 scheduler=scheduler,

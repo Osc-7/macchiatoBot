@@ -300,15 +300,39 @@ class ThreadStore:
         title: str | None = None,
     ) -> ThreadMeta:
         """Idempotently open a child Thread (subagent/job/cron) under ``parent_thread_id``."""
-        existing = self.get_thread_by_legacy(legacy_key)
-        if existing is not None:
-            return existing
-        return self.create_thread(
-            kind=kind,
-            title=title or legacy_key,
-            parent_thread_id=parent_thread_id,
-            legacy_session_id=legacy_key,
-        )
+        legacy = str(legacy_key or "").strip()
+        now = _now()
+        with self._write() as cur:
+            if legacy:
+                row = cur.execute(
+                    "SELECT * FROM threads WHERE legacy_session_id=? AND owner_ref=?",
+                    (legacy, self.owner_ref),
+                ).fetchone()
+                if row is not None:
+                    return self._thread(row)
+            thread_id = f"t_{uuid.uuid4().hex}"
+            cur.execute(
+                """
+                INSERT INTO threads(
+                    thread_id, owner_ref, kind, title, status, head_seq,
+                    created_at, updated_at, parent_thread_id, legacy_session_id
+                ) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?, ?)
+                """,
+                (
+                    thread_id,
+                    self.owner_ref,
+                    kind,
+                    (title or legacy or kind).strip() or kind,
+                    now,
+                    now,
+                    parent_thread_id,
+                    legacy or None,
+                ),
+            )
+            created_row = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=?", (thread_id,)
+            ).fetchone()
+            return self._thread(created_row)
 
     def get_thread_by_legacy(self, legacy_session_id: str) -> ThreadMeta | None:
         legacy = str(legacy_session_id or "").strip()
@@ -458,7 +482,10 @@ class ThreadStore:
                 """
                 SELECT * FROM turns
                 WHERE status='pending'
-                  AND thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?)
+                  AND thread_id IN (
+                      SELECT thread_id FROM threads
+                      WHERE owner_ref=? AND status != 'archived'
+                  )
                 ORDER BY created_at, turn_id
                 """,
                 (self.owner_ref,),
@@ -539,7 +566,7 @@ class ThreadStore:
             db_lease_owner = turn["lease_owner"]
             db_lease_expires = turn["lease_expires_at"]
             if db_lease_owner is not None:
-                if lease_owner is not None and lease_owner != db_lease_owner:
+                if lease_owner != db_lease_owner:
                     raise ThreadConflict("turn lease 已被其他 worker 持有")
                 if db_lease_expires and str(db_lease_expires) < now:
                     raise ThreadConflict("turn lease 已过期，不能提交")
@@ -626,6 +653,14 @@ class ThreadStore:
         now = _now()
         with self._write() as cur:
             thread = self._thread_for_cursor(cur, thread_id)
+            if status in {"failed", "interrupted"}:
+                cur_row = cur.execute(
+                    "SELECT status FROM turns WHERE thread_id=? AND turn_id=?",
+                    (thread_id, turn_id),
+                ).fetchone()
+                if cur_row is not None and str(cur_row["status"] or "") == "committed":
+                    # Never overwrite an already-committed turn (e.g. timeout/commit race).
+                    return
             for event in events:
                 thread = replace(thread, head_seq=thread.head_seq + 1)
                 self._insert_event(cur, thread_id, thread.head_seq, turn_id, event, now)
@@ -713,22 +748,46 @@ class ThreadStore:
         return RecoveryReport(requeued_turns=requeued, interrupted_turns=interrupted)
 
     def load_state(self, thread_id: str) -> ThreadState:
-        thread = self.get_thread(thread_id)
-        if thread is None:
-            raise KeyError(f"thread 不存在: {thread_id}")
-        checkpoint = self.latest_checkpoint(thread_id) or ThreadCheckpoint(
-            thread_id=thread_id, upto_seq=0
-        )
-        tail = self.events_after(thread_id, checkpoint.upto_seq)
-        with self._read() as cur:
-            cur.execute(
+        """Read thread metadata, latest checkpoint, tail events, and pending inbox atomically."""
+        conn = self._get_read_conn()
+        cur = conn.cursor()
+        try:
+            conn.execute("BEGIN DEFERRED")
+            t_row = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+                (thread_id, self.owner_ref),
+            ).fetchone()
+            if t_row is None:
+                raise KeyError(f"thread 不存在: {thread_id}")
+            thread = self._thread(t_row)
+            ck_row = cur.execute(
+                "SELECT payload FROM checkpoints WHERE thread_id=? ORDER BY upto_seq DESC LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+            checkpoint = (
+                self._checkpoint(json.loads(ck_row["payload"]))
+                if ck_row is not None
+                else ThreadCheckpoint(thread_id=thread_id, upto_seq=0)
+            )
+            ev_rows = cur.execute(
+                "SELECT * FROM events WHERE thread_id=? AND seq>? ORDER BY seq",
+                (thread_id, int(checkpoint.upto_seq)),
+            ).fetchall()
+            tail = [self._event(row) for row in ev_rows]
+            in_rows = cur.execute(
                 "SELECT * FROM inbox WHERE thread_id=? AND consumed_turn_id IS NULL ORDER BY inbox_id",
                 (thread_id,),
+            ).fetchall()
+            inbox = [self._inbox(row) for row in in_rows]
+            return ThreadState(
+                thread=thread, checkpoint=checkpoint, tail_events=tail, pending_inbox=inbox
             )
-            inbox = [self._inbox(row) for row in cur.fetchall()]
-        return ThreadState(
-            thread=thread, checkpoint=checkpoint, tail_events=tail, pending_inbox=inbox
-        )
+        finally:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cur.close()
 
     def latest_checkpoint(self, thread_id: str) -> ThreadCheckpoint | None:
         if self.get_thread(thread_id) is None:
@@ -849,13 +908,16 @@ class ThreadStore:
     def search(
         self, query: str, *, thread_ids: list[str] | None = None, top_k: int = 5
     ) -> list[SearchHit]:
-        query = str(query or "").strip()
+        query = str(query or "").replace("\x00", " ").strip()
         limit = max(0, int(top_k))
         if not query or limit == 0:
             return []
-        tokens = [token for token in query.split() if token]
+        tokens = [token for token in query.split() if token][:32]
+        if not tokens:
+            return []
         # FTS5 trigram cannot index terms shorter than 3 characters (e.g. 1-2 char CJK words).
         use_like = any(len(token) < 3 for token in tokens)
+        fts_ok = False
         rows: list[sqlite3.Row] = []
         if not use_like:
             fts_query = " OR ".join(
@@ -871,13 +933,17 @@ class ThreadStore:
                 clauses.append(f"f.thread_id IN ({marks})")
                 params.extend(thread_ids)
             params.append(limit)
-            with self._read() as cur:
-                cur.execute(
-                    f"SELECT f.* FROM events_fts f WHERE {' AND '.join(clauses)} ORDER BY rank LIMIT ?",
-                    params,
-                )
-                rows = cur.fetchall()
-        if use_like or not rows:
+            try:
+                with self._read() as cur:
+                    cur.execute(
+                        f"SELECT f.* FROM events_fts f WHERE {' AND '.join(clauses)} ORDER BY rank LIMIT ?",
+                        params,
+                    )
+                    rows = cur.fetchall()
+                fts_ok = True
+            except sqlite3.OperationalError:
+                fts_ok = False
+        if use_like or not fts_ok:
             like_clauses = ["e.text LIKE ? ESCAPE '\\'" for _ in tokens]
             clauses = [
                 "(" + " OR ".join(like_clauses) + ")",
@@ -989,6 +1055,7 @@ class ThreadStore:
             datetime.now(timezone.utc) + timedelta(seconds=float(ttl_seconds))
         ).isoformat()
         with self._write() as cur:
+            self._thread_for_cursor(cur, thread_id)
             row = cur.execute(
                 "SELECT status, base_seq, lease_owner FROM turns WHERE thread_id=? AND turn_id=?",
                 (thread_id, int(turn_id)),

@@ -45,17 +45,26 @@ def recover_all_thread_stores() -> None:
         try:
             report = store.recover_on_startup()
             for turn in report.interrupted_turns:
-                store.append_inbox(
-                    turn.thread_id,
-                    "system",
-                    {
-                        "text": "上一轮执行中断",
-                        "turn_id": turn.turn_id,
-                        "status": "interrupted",
-                    },
-                    wake=False,
-                    dedupe_key=f"interrupted:{turn.thread_id}:{turn.turn_id}",
-                )
+                try:
+                    store.append_inbox(
+                        turn.thread_id,
+                        "system",
+                        {
+                            "text": "上一轮执行中断",
+                            "turn_id": turn.turn_id,
+                            "status": "interrupted",
+                        },
+                        wake=False,
+                        dedupe_key=f"interrupted:{turn.thread_id}:{turn.turn_id}",
+                    )
+                except Exception:
+                    logger.debug(
+                        "thread recovery: append_inbox skipped owner=%s thread=%s turn=%s",
+                        owner,
+                        turn.thread_id,
+                        turn.turn_id,
+                        exc_info=True,
+                    )
             if report.interrupted_turns or report.requeued_turns:
                 logger.info(
                     "thread recovery owner=%s interrupted=%d pending=%d",

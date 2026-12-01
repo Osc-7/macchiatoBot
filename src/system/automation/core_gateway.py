@@ -767,6 +767,18 @@ class AutomationCoreGateway:
             result: AgentRunResult = await self._kernel_scheduler.wait_result(
                 submit_handle
             )
+        except asyncio.CancelledError:
+            cancel_fn = getattr(self._kernel_scheduler, "cancel_session_tasks", None)
+            if callable(cancel_fn):
+                try:
+                    await cancel_fn(session_id)
+                except Exception:
+                    logger.debug(
+                        "cancel_session_tasks failed on wait cancel session=%s",
+                        session_id,
+                        exc_info=True,
+                    )
+            raise
         finally:
             self._pending_submits.discard(request.request_id)
         await self.mark_activity(session_id)

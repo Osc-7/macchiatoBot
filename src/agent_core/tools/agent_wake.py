@@ -714,14 +714,6 @@ def deliver_wake_via_inject(
         # 都必须立即标为 fired，避免每 3 秒无限重扫同一 wake_id 刷屏告警。
         if wid:
             _mark_fired(wid)
-        if inflight > 0:
-            logger.info(
-                "agent_wake: thread inbox only session=%s wake=%s inflight=%d",
-                sid,
-                wid or "?",
-                inflight,
-            )
-            return True
         woke = wake_thread_inbox_if_pending(
             sid,
             scheduler=scheduler,

@@ -133,6 +133,7 @@ class ThreadCoordinator:
         runner: Runner,
         *,
         timeout_seconds: float | None = None,
+        is_wake: bool = False,
     ) -> int:
         """Run a pending turn left by the previous process. Does not enqueue another.
 
@@ -142,7 +143,7 @@ class ThreadCoordinator:
         if getattr(record, "status", "pending") != "pending":
             raise ThreadConflict(f"不会自动重放 turn 状态 {record.status}")
         return await self._enqueue_and_await(
-            store, record, runner, timeout_seconds=timeout_seconds, is_wake=False
+            store, record, runner, timeout_seconds=timeout_seconds, is_wake=is_wake
         )
 
     async def _enqueue_and_await(
@@ -172,6 +173,8 @@ class ThreadCoordinator:
                 asyncio.shield(future), timeout=effective_timeout
             )
         except asyncio.TimeoutError:
+            if future.done():
+                return future.result()
             await self._cancel_timed_out_turn(store, record.thread_id, record.turn_id)
             raise
 
@@ -266,9 +269,12 @@ class ThreadCoordinator:
             loop = self._loop
             if loop is None or loop.is_closed():
                 return False
-            loop.call_soon_threadsafe(
-                self._enqueue_wake_on_loop, store, thread_id, wake_runner
-            )
+            try:
+                loop.call_soon_threadsafe(
+                    self._enqueue_wake_on_loop, store, thread_id, wake_runner
+                )
+            except RuntimeError:
+                return False
             return True
 
     def _enqueue_wake_on_loop(
@@ -345,17 +351,41 @@ class ThreadCoordinator:
             if "head 已变化" not in str(exc):
                 raise
             logger.warning(
-                "thread commit conflict thread=%s turn=%s, retrying once",
+                "thread commit conflict thread=%s turn=%s, merging competing events before retry",
                 thread_id,
                 turn_id,
             )
             refreshed = store.refresh_running_base_seq(thread_id, turn_id)
+            merged_checkpoint = payload.checkpoint
+            try:
+                from dataclasses import replace
+
+                from agent_core.thread.context_builder import ContextBuilder
+
+                competing = store.events_after(thread_id, base_seq)
+                if competing:
+                    builder = ContextBuilder()
+                    extra_msgs = [
+                        m
+                        for ev in competing
+                        for m in [builder._render_event(ev)]
+                        if m is not None
+                    ]
+                    if extra_msgs:
+                        # Preserve competing committed messages alongside this turn's checkpoint.
+                        base_msgs = list(payload.checkpoint.recent_messages or [])
+                        merged_checkpoint = replace(
+                            payload.checkpoint,
+                            recent_messages=base_msgs + extra_msgs,
+                        )
+            except Exception:
+                logger.debug("merge competing checkpoint events skipped", exc_info=True)
             return store.commit_turn(
                 thread_id,
                 turn_id,
                 base_seq=refreshed,
                 events=payload.events,
-                checkpoint=payload.checkpoint,
+                checkpoint=merged_checkpoint,
                 consumed_inbox_ids=payload.consumed_inbox_ids,
             )
 
@@ -398,6 +428,30 @@ class ThreadCoordinator:
             self._worker(thread_id, queue), name=f"thread-{thread_id}"
         )
 
+    @staticmethod
+    def _max_wakeable_inbox_id(store: ThreadStore, thread_id: str) -> int:
+        try:
+            state = store.load_state(thread_id)
+        except Exception:
+            return 0
+        ids = [
+            int(getattr(item, "inbox_id", 0) or 0)
+            for item in state.pending_inbox
+            if bool(getattr(item, "wake", False))
+        ]
+        return max(ids) if ids else 0
+
+    async def shutdown(self) -> None:
+        """Cancel and await all active per-thread worker tasks cleanly."""
+        workers = list(self._workers.values())
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        self._workers.clear()
+        self._queues.clear()
+
     async def _worker(self, thread_id: str, queue: asyncio.Queue) -> None:
         while True:
             try:
@@ -405,6 +459,7 @@ class ThreadCoordinator:
             except asyncio.TimeoutError:
                 if queue.empty():
                     self._workers.pop(thread_id, None)
+                    self._queues.pop(thread_id, None)
                     return
                 continue
             store, record, runner, future, is_wake = item
@@ -421,6 +476,10 @@ class ThreadCoordinator:
 
             self._running[thread_id] = record
             turn_failed = False
+            turn_committed = False
+            started_max_inbox_id = (
+                self._max_wakeable_inbox_id(store, thread_id) if is_wake else 0
+            )
             try:
                 base_seq = store.start_turn(thread_id, record.turn_id)
                 runner_task = asyncio.create_task(
@@ -429,9 +488,12 @@ class ThreadCoordinator:
                 )
                 self._running_tasks[thread_id] = (record.turn_id, runner_task)
                 payload = await runner_task
+                if turn_key in self._timed_out_turns:
+                    raise asyncio.CancelledError("turn timed out before commit")
                 head = self._commit_with_retry(
                     store, thread_id, record.turn_id, base_seq, payload
                 )
+                turn_committed = True
                 if not future.done():
                     future.set_result(head)
             except asyncio.CancelledError:
@@ -476,15 +538,43 @@ class ThreadCoordinator:
                 if is_wake:
                     self._wake_scheduled.discard(thread_id)
                 queue.task_done()
+                current_task = asyncio.current_task()
+                worker_cancelling = (
+                    current_task is not None and current_task.cancelling() > 0
+                )
+                if turn_committed and not worker_cancelling:
+                    # Strictly AFTER commit_turn(): flush deferred cron child archive
+                    # only if no more wakeable inbox items remain pending.
+                    try:
+                        from system.automation.cron_thread_notify import (
+                            flush_deferred_cron_archive,
+                        )
+
+                        flush_deferred_cron_archive(
+                            f"thread:{store.owner_ref}:{thread_id}",
+                            ignore_pending_wake=False,
+                        )
+                    except Exception:
+                        logger.debug(
+                            "thread post-commit deferred cron archive skipped thread=%s",
+                            thread_id,
+                            exc_info=True,
+                        )
                 # Strictly AFTER commit_turn() or failure cleanup: if no other
                 # turn is queued and wakeable inbox items exist, schedule the
                 # next wake turn inside this single-writer worker. Never spin
-                # infinitely if a wake turn itself just failed.
-                if (
-                    queue.empty()
+                # infinitely if a wake turn itself failed unless NEW inbox items arrived.
+                should_wake = (
+                    not worker_cancelling
+                    and queue.empty()
                     and self._wake_runner_factory is not None
-                    and not (is_wake and turn_failed)
-                ):
+                )
+                if should_wake and is_wake and turn_failed:
+                    should_wake = (
+                        self._max_wakeable_inbox_id(store, thread_id)
+                        > started_max_inbox_id
+                    )
+                if should_wake:
                     try:
                         self._enqueue_wake_on_loop(store, thread_id)
                     except Exception:

@@ -717,13 +717,16 @@ class AgentKernel:
 
     @classmethod
     def _record_thread_fold(cls, agent: "AgentCore", summary: str, round_no: int) -> None:
-        """Write the fold into the open turn and a checkpoint before the turn commits."""
+        """Write the fold into the open turn buffer; only save standalone checkpoint when outside a turn."""
         buffer = getattr(agent, "_turn_buffer", None)
         if buffer is not None and hasattr(buffer, "add_fold"):
             try:
                 buffer.add_fold(summary, round_no)
             except Exception as exc:
                 logger.warning("AgentKernel: summary_fold buffer failed: %s", exc)
+            # Do NOT overwrite committed ThreadCheckpoint mid-turn while _turn_buffer
+            # is open (ctx.messages contains uncommitted user/tool messages from this turn).
+            return
         store = getattr(agent, "thread_store", None)
         thread_id = getattr(agent, "thread_id", None)
         build = getattr(agent, "build_thread_checkpoint", None)

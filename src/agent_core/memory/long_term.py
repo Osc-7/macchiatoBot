@@ -122,6 +122,13 @@ class LongTermMemory:
                     continue
         return entries
 
+    def _entries_file_sig(self) -> tuple[int, int, int]:
+        try:
+            st = self._entries_file.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return (0, 0, 0)
+
     def _save(self) -> None:
         with memory_write_lock(self._owner_lock):
             latest = self._load()
@@ -138,9 +145,10 @@ class LongTermMemory:
             )
             atomic_write_text(self._entries_file, content)
             self._removed_entry_ids.clear()
-        self._entries_mtime = (
-            self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
-        )
+            self._entries_sig = self._entries_file_sig()
+            self._entries_mtime = (
+                self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
+            )
 
     def _append_entry(self, entry: MemoryEntry) -> None:
         with memory_write_lock(self._owner_lock):
@@ -150,19 +158,28 @@ class LongTermMemory:
                 import os
 
                 os.fsync(f.fileno())
+            # Reload inside the write lock so any concurrent merges/writes from
+            # other Threads are immediately reflected in self._entries.
+            self._entries = self._load()
+            self._entries_sig = self._entries_file_sig()
+            self._entries_mtime = (
+                self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
+            )
+
+    def _refresh_entries_if_needed(self) -> None:
+        sig = self._entries_file_sig()
+        if sig == (0, 0, 0):
+            self._entries_sig = (0, 0, 0)
+            self._entries_mtime = 0.0
+            return
+        prev_sig = getattr(self, "_entries_sig", None)
+        if prev_sig is not None and sig == prev_sig:
+            return
+        self._entries = self._load()
+        self._entries_sig = sig
         self._entries_mtime = (
             self._entries_file.stat().st_mtime if self._entries_file.exists() else 0.0
         )
-
-    def _refresh_entries_if_needed(self) -> None:
-        if not self._entries_file.exists():
-            self._entries_mtime = 0.0
-            return
-        mtime = self._entries_file.stat().st_mtime
-        if mtime <= self._entries_mtime:
-            return
-        self._entries = self._load()
-        self._entries_mtime = mtime
 
     @property
     def entries(self) -> List[MemoryEntry]:
@@ -458,64 +475,66 @@ class LongTermMemory:
         Returns:
             新生成的合并条目；未触发合并时返回 None。
         """
-        self._refresh_entries_if_needed()
-        chapters = [
-            e
-            for e in self._entries
-            if e.category == "recent_topic"
-            and "chapter" in (e.tags or [])
-            and e.source_session_ids
-            and self.base_session_id(e.source_session_ids[0]) == base_session_id
-        ]
-        if len(chapters) <= max_chapters:
-            return None
+        with memory_write_lock(self._owner_lock):
+            # Always load authoritative on-disk state inside the lock before deciding
+            # whether to merge, preventing duplicate chapter merges across Threads.
+            self._entries = self._load()
+            chapters = [
+                e
+                for e in self._entries
+                if e.category == "recent_topic"
+                and "chapter" in (e.tags or [])
+                and e.source_session_ids
+                and self.base_session_id(e.source_session_ids[0]) == base_session_id
+            ]
+            if len(chapters) <= max_chapters:
+                self._entries_sig = self._entries_file_sig()
+                return None
 
-        to_merge = chapters[:merge_batch]
-        lines: List[str] = ["（早期章节合并）"]
-        for e in to_merge:
-            date = (e.created_at or "")[:10]
-            snippet = " ".join((e.content or "").split())
-            if len(snippet) > 300:
-                snippet = snippet[:300] + "…"
-            lines.append(f"- [{date}] {snippet}")
+            to_merge = chapters[:merge_batch]
+            lines: List[str] = ["（早期章节合并）"]
+            for e in to_merge:
+                date = (e.created_at or "")[:10]
+                snippet = " ".join((e.content or "").split())
+                if len(snippet) > 300:
+                    snippet = snippet[:300] + "…"
+                lines.append(f"- [{date}] {snippet}")
 
-        merged = MemoryEntry(
-            id=f"topic-{uuid.uuid4().hex[:8]}",
-            created_at=to_merge[-1].created_at,
-            source_session_ids=[to_merge[-1].source_session_ids[0]],
-            content="\n".join(lines),
-            category="recent_topic",
-            tags=["chapter", "merged"],
-            confidence=1.0,
-            owner_id=to_merge[-1].owner_id,
-        )
+            merged = MemoryEntry(
+                id=f"topic-{uuid.uuid4().hex[:8]}",
+                created_at=to_merge[-1].created_at,
+                source_session_ids=[to_merge[-1].source_session_ids[0]],
+                content="\n".join(lines),
+                category="recent_topic",
+                tags=["chapter", "merged"],
+                confidence=1.0,
+                owner_id=to_merge[-1].owner_id,
+            )
 
-        merged_ids = {e.id for e in to_merge}
-        self._removed_entry_ids.update(merged_ids)
-        new_entries: List[MemoryEntry] = []
-        inserted = False
-        for e in self._entries:
-            if e.id in merged_ids:
-                if not inserted:
-                    new_entries.append(merged)
-                    inserted = True
-                continue
-            new_entries.append(e)
-        self._entries = new_entries
-        self._save()
+            merged_ids = {e.id for e in to_merge}
+            self._removed_entry_ids.update(merged_ids)
+            new_entries: List[MemoryEntry] = []
+            inserted = False
+            for e in self._entries:
+                if e.id in merged_ids:
+                    if not inserted:
+                        new_entries.append(merged)
+                        inserted = True
+                    continue
+                new_entries.append(e)
+            self._entries = new_entries
+            self._save()
 
-        # 清理被合并条目的镜像文件，再写合并条目的镜像
-        for e in to_merge:
-            md_file = self._md_dir / f"{e.id}.md"
-            if md_file.exists():
-                md_file.unlink()
-            if self._corpus_dir is not None:
-                corpus_file = self._corpus_dir / "recent_topic" / f"{e.id}.md"
-                if corpus_file.exists():
-                    corpus_file.unlink()
-        self._write_entries_as_markdown([merged], defer_qmd=True)
+            # 清理被合并条目的镜像文件，再写合并条目的镜像
+            for e in to_merge:
+                md_file = self._md_dir / f"{e.id}.md"
+                md_file.unlink(missing_ok=True)
+                if self._corpus_dir is not None:
+                    corpus_file = self._corpus_dir / "recent_topic" / f"{e.id}.md"
+                    corpus_file.unlink(missing_ok=True)
+            self._write_entries_as_markdown([merged], defer_qmd=True)
 
-        return merged
+            return merged
 
     def _sync_entry_to_corpus(self, entry: MemoryEntry, *, embed: bool = True) -> None:
         """将会话摘要等条目同步到统一语料库，供 memory_search 检索。"""

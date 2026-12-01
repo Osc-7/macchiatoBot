@@ -244,7 +244,9 @@ class AutomationIPCServer:
                         "error": _format_ipc_error(exc),
                     }
                 writer.write(
-                    (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+                    (
+                        json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+                    ).encode("utf-8")
                 )
                 await writer.drain()
         finally:
@@ -402,12 +404,13 @@ class AutomationIPCServer:
                         ),
                     )
                     active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
+                    result_meta = dict(handle.result_metadata or {})
+                    result_meta["thread_id"] = handle.thread_id
+                    result_meta["head_seq"] = handle.head_seq
                     result = AgentRunResult(
                         output_text=handle.output_text,
-                        metadata={
-                            "thread_id": handle.thread_id,
-                            "head_seq": handle.head_seq,
-                        },
+                        metadata=result_meta,
+                        attachments=list(handle.attachments or []),
                     )
                 elif params.get("thread_endpoint"):
                     # 显式要求 thread endpoint 时，保持未登录报错语义。
@@ -515,9 +518,14 @@ class AutomationIPCServer:
         client_id: str,
     ) -> None:
         """Keep a completed result available after its streaming IPC client disconnects."""
+        from system.automation.core_gateway import (
+            sanitize_json_list,
+            sanitize_push_metadata,
+        )
+
         result_meta = result.metadata if isinstance(result.metadata, dict) else {}
         output_text = result.output_text or ""
-        attachments = getattr(result, "attachments", [])
+        attachments = sanitize_json_list(getattr(result, "attachments", []))
         if not output_text.strip() and not attachments:
             return
 
@@ -525,50 +533,70 @@ class AutomationIPCServer:
         for key, value in metadata.items():
             if key.startswith("feishu_") or key in {"source", "user_id"}:
                 recovery_meta[key] = value
-        recovery_meta.update(result_meta)
+        recovery_meta.update(sanitize_push_metadata(result_meta))
         recovery_meta["_stream_recovery"] = True
 
-        self._stream_recoveries_by_client[client_id].append(
-            {
-                "request_id": str(request_id or ""),
-                "session_id": session_id,
-                "output_text": output_text,
-                "metadata": recovery_meta,
-                "attachments": attachments if isinstance(attachments, list) else [],
-            }
+        entry = {
+            "request_id": str(request_id or ""),
+            "session_id": session_id,
+            "output_text": output_text,
+            "metadata": recovery_meta,
+            "attachments": attachments,
+        }
+        channel_session = self._channel_sessions.get(client_id)
+        channel_id = (
+            str(getattr(channel_session, "channel_id", "") or "").strip()
+            if channel_session is not None
+            else ""
         )
+        bucket_key = (
+            f"channel:{channel_id}"
+            if channel_id in {"feishu", "dsh"}
+            else client_id
+        )
+        self._stream_recoveries_by_client[bucket_key].append(entry)
         logger.info(
             "buffered stream recovery result "
-            "(session_id=%s, request_id=%s, client_id=%s, queue_size=%d)",
+            "(session_id=%s, request_id=%s, bucket=%s, queue_size=%d)",
             session_id,
             str(request_id or "")[:8],
-            client_id,
-            len(self._stream_recoveries_by_client[client_id]),
+            bucket_key,
+            len(self._stream_recoveries_by_client[bucket_key]),
         )
 
     def _poll_stream_recoveries(self, client_id: str) -> list[Dict[str, Any]]:
+        results: list[Dict[str, Any]] = []
         queue = self._stream_recoveries_by_client.get(client_id)
-        if not queue:
-            return []
-        results = list(queue)
-        queue.clear()
+        if queue:
+            results.extend(queue)
+            queue.clear()
+        channel_session = self._channel_sessions.get(client_id)
+        channel_id = (
+            str(getattr(channel_session, "channel_id", "") or "").strip()
+            if channel_session is not None
+            else ""
+        )
+        if channel_id in {"feishu", "dsh"}:
+            ch_queue = self._stream_recoveries_by_client.get(f"channel:{channel_id}")
+            if ch_queue:
+                results.extend(ch_queue)
+                ch_queue.clear()
         return results
 
     def _serialize_run_result_for_push(
         self, request_id: str, session_id: str, result: AgentRunResult
     ) -> Dict[str, Any]:
-        from system.automation.core_gateway import sanitize_push_metadata
+        from system.automation.core_gateway import (
+            sanitize_json_list,
+            sanitize_push_metadata,
+        )
 
         return {
             "request_id": request_id,
             "session_id": session_id,
             "output_text": result.output_text,
             "metadata": sanitize_push_metadata(getattr(result, "metadata", None)),
-            "attachments": (
-                getattr(result, "attachments", [])
-                if isinstance(getattr(result, "attachments", []), list)
-                else []
-            ),
+            "attachments": sanitize_json_list(getattr(result, "attachments", [])),
         }
 
     def _peer_uid(self, writer: asyncio.StreamWriter) -> Optional[int]:
@@ -590,15 +618,17 @@ class AutomationIPCServer:
         session_id: str,
         *,
         allow_channel_push: bool = False,
+        request_ids: list[str] | None = None,
     ) -> None:
         sid = (session_id or "").strip()
         if not sid.startswith("thread:"):
             return
         from system.automation.auth.models import AuthRequired
+        from system.automation.thread_session import parse_thread_session_id
 
         auth = self._auth_contexts.get(client_id)
-        parts = sid.split(":", 2)
-        owner = parts[1] if len(parts) >= 3 else ""
+        parsed = parse_thread_session_id(sid)
+        owner = parsed[0] if parsed is not None else ""
         if auth is not None and str(getattr(auth, "owner_ref", "") or "") == owner:
             return
         if allow_channel_push:
@@ -608,6 +638,13 @@ class AutomationIPCServer:
                 "dsh",
             }:
                 if self._gateway.frontend_of_session(sid) == channel_session.channel_id:
+                    return
+                checker = getattr(self._gateway, "is_push_leased_to", None)
+                if (
+                    callable(checker)
+                    and request_ids
+                    and checker(sid, request_ids, channel_session.channel_id)
+                ):
                     return
         raise AuthRequired("未登录")
 
@@ -631,16 +668,29 @@ class AutomationIPCServer:
             build_turn_profile,
         )
 
-        self._auth_store = AuthStore(default_auth_db_path())
+        auth_db_path = default_auth_db_path()
+        self._auth_store = AuthStore(auth_db_path)
         try:
-            verification_token = str(
-                getattr(get_config().feishu, "verification_token", None) or ""
-            ).strip()
+            from system.automation.auth.store import resolve_local_channel_ipc_token
+
+            verification_token = (
+                os.environ.get("FEISHU_VERIFICATION_TOKEN", "").strip()
+                or str(
+                    getattr(get_config().feishu, "verification_token", None) or ""
+                ).strip()
+            )
             if verification_token:
                 self._auth_store.set_channel_token("feishu", verification_token)
             else:
-                # 配置里没有 token 时清掉历史哈希，避免空 token 被旧凭证拒绝。
-                self._auth_store.clear_channel_token("feishu")
+                # 长连接模式可能不配置 verification_token。若数据库里还没有预置凭证，
+                # 自动生成仅 root 与部署用户可读的 0600 本地 IPC 渠道密钥，兼容 --automation-root。
+                local_tok = resolve_local_channel_ipc_token(
+                    "feishu",
+                    auth_db_path=auth_db_path,
+                    create_if_missing=not self._auth_store.has_channel_token("feishu"),
+                )
+                if local_tok:
+                    self._auth_store.set_channel_token("feishu", local_tok)
         except Exception:
             logger.debug("failed to initialize feishu channel token", exc_info=True)
 
@@ -725,6 +775,8 @@ class AutomationIPCServer:
             commit_sink: list[CommitPayload] = []
             metadata["_thread_commit_sink"] = commit_sink
             session_id = f"thread:{auth.owner_ref}:{thread_id}"
+            if "_ipc_permission_forward" in metadata:
+                metadata["_ipc_permission_session_id"] = session_id
             from system.automation.thread_session import register_thread_session_channel
 
             register_thread_session_channel(session_id, auth.channel_id)
@@ -738,7 +790,18 @@ class AutomationIPCServer:
             payload = commit_sink[-1] if commit_sink else None
             if not isinstance(payload, CommitPayload):
                 raise RuntimeError("AgentCore 未返回 Thread 提交载荷")
+            from system.automation.core_gateway import (
+                sanitize_json_list,
+                sanitize_push_metadata,
+            )
+
             payload.output_text = result.output_text
+            payload.attachments = sanitize_json_list(
+                getattr(result, "attachments", None)
+            )
+            payload.result_metadata = sanitize_push_metadata(
+                getattr(result, "metadata", None)
+            )
             return payload
 
         def _build_system_auth(owner_ref: str, channel_id: str, endpoint_id: str) -> AuthContext:
@@ -1019,7 +1082,18 @@ class AutomationIPCServer:
             auth = endpoint.authenticate(session, identity)
             self._auth_contexts[client_id] = auth
             endpoint.note_online(auth)
-            return auth.as_dict()
+            active_tid = endpoint.active_thread(auth) or endpoint.existing_chat_thread(
+                auth
+            )
+            if active_tid:
+                self._client_active_session[client_id] = (
+                    f"thread:{auth.owner_ref}:{active_tid}"
+                )
+            else:
+                self._client_active_session[client_id] = f"thread:{auth.owner_ref}:"
+            out = auth.as_dict()
+            out["active_thread_id"] = active_tid or ""
+            return out
 
         auth = self._auth_contexts.get(client_id)
         if auth is None:
@@ -1105,14 +1179,38 @@ class AutomationIPCServer:
         auth = self._auth_contexts.get(client_id)
         if auth is not None:
             endpoint = self._endpoint()
-            active_tid = endpoint.active_thread(auth)
+            active_tid = endpoint.active_thread(auth) or endpoint.existing_chat_thread(
+                auth
+            )
             if active_tid:
                 active_session = f"thread:{auth.owner_ref}:{active_tid}"
+                self._client_active_session[client_id] = active_session
+            elif method in {
+                "clear_context",
+                "compress_context",
+                "goal_create",
+                "model_switch",
+                "remote_workspace_use",
+                "remote_workspace_release",
+                "mcp_attach",
+                "mcp_detach",
+                "mcp_reload",
+                "load_skill",
+                "session_set_dangerous_mode",
+                "session_set_review_mode",
+            }:
+                active_session = endpoint.kernel_session_for_chat(auth)
+                self._client_active_session[client_id] = active_session
+            else:
+                # 严禁回落到 daemon 默认的 cli:root 会话。
+                active_session = f"thread:{auth.owner_ref}:"
                 self._client_active_session[client_id] = active_session
         if auth is not None and method.startswith("session_"):
             endpoint = self._endpoint()
             if method == "session_get":
-                active_tid = endpoint.active_thread(auth)
+                active_tid = endpoint.active_thread(
+                    auth
+                ) or endpoint.existing_chat_thread(auth)
                 return {
                     "owner_id": auth.owner_ref,
                     "source": auth.channel_id,
@@ -1562,6 +1660,15 @@ class AutomationIPCServer:
         if method == "poll_frontend_push":
             # 按前端租出还没确认的结果。队列里的原件留到 ack 或 release。
             frontend = str(params.get("frontend") or "").strip()
+            if frontend in {"feishu", "dsh"}:
+                from system.automation.auth.models import AuthRequired
+
+                channel_session = self._channel_sessions.get(client_id)
+                if (
+                    channel_session is None
+                    or channel_session.channel_id != frontend
+                ):
+                    raise AuthRequired("未登录")
             results = []
             if frontend and hasattr(self._gateway, "lease_frontend_push"):
                 for sid, request_id, result in self._gateway.lease_frontend_push(
@@ -1574,10 +1681,13 @@ class AutomationIPCServer:
 
         if method == "ack_push":
             session_id = str(params.get("session_id") or "").strip()
-            self._require_session_access(
-                client_id, session_id, allow_channel_push=True
-            )
             request_ids = params.get("request_ids")
+            self._require_session_access(
+                client_id,
+                session_id,
+                allow_channel_push=True,
+                request_ids=request_ids if isinstance(request_ids, list) else None,
+            )
             removed = 0
             if (
                 session_id
@@ -1589,10 +1699,13 @@ class AutomationIPCServer:
 
         if method == "release_push":
             session_id = str(params.get("session_id") or "").strip()
-            self._require_session_access(
-                client_id, session_id, allow_channel_push=True
-            )
             request_ids = params.get("request_ids")
+            self._require_session_access(
+                client_id,
+                session_id,
+                allow_channel_push=True,
+                request_ids=request_ids if isinstance(request_ids, list) else None,
+            )
             count_attempt = params.get("count_attempt", True)
             kept = 0
             if (
@@ -1657,12 +1770,13 @@ class AutomationIPCServer:
                     ),
                 )
                 active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
+                result_meta = dict(handle.result_metadata or {})
+                result_meta["thread_id"] = handle.thread_id
+                result_meta["head_seq"] = handle.head_seq
                 result = AgentRunResult(
                     output_text=handle.output_text,
-                    metadata={
-                        "thread_id": handle.thread_id,
-                        "head_seq": handle.head_seq,
-                    },
+                    metadata=result_meta,
+                    attachments=list(handle.attachments or []),
                 )
             else:
                 self._require_session_access(client_id, active_session)
@@ -1678,6 +1792,7 @@ class AutomationIPCServer:
             return {
                 "output_text": result.output_text,
                 "metadata": result.metadata,
+                "attachments": list(getattr(result, "attachments", None) or []),
                 "trace_events": trace_events,
                 "token_usage": usage,
                 "turn_count": turn_count,
@@ -1840,17 +1955,47 @@ class AutomationIPCClient:
     def config(self) -> Any:
         return None
 
+    @staticmethod
+    def _resolve_feishu_channel_token(
+        explicit_token: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        meta = metadata or {}
+        token = (
+            explicit_token
+            or meta.get("channel_token")
+            or meta.get("feishu_channel_token")
+            or os.environ.get("FEISHU_VERIFICATION_TOKEN")
+        )
+        if not token:
+            try:
+                from agent_core.config import get_config
+
+                token = getattr(get_config().feishu, "verification_token", None)
+            except Exception:
+                token = None
+        if not token:
+            try:
+                from system.automation.auth.store import (
+                    resolve_local_channel_ipc_token,
+                )
+
+                token = resolve_local_channel_ipc_token("feishu")
+            except Exception:
+                token = None
+        return str(token).strip() or None
+
     async def connect(self) -> None:
+        # Binding lives in AuthStore; hydrate the in-memory Endpoint session BEFORE
+        # session_get so CLI immediately adopts its real active Thread ID rather than cli:root.
+        if self.source == "cli":
+            await self._ensure_thread_endpoint({})
         data = await self._request("session_get", {})
         self.owner_id = str(data.get("owner_id") or self.owner_id)
         self.source = str(data.get("source") or self.source)
-        self.active_session_id = str(
-            data.get("active_session_id") or self.active_session_id
-        )
-        # Binding lives in AuthStore; hydrate the in-memory Endpoint session now so
-        # /thread list 等命令不必先手敲 /login。
-        if self.source == "cli":
-            await self._ensure_thread_endpoint({})
+        active = str(data.get("active_session_id") or "").strip()
+        if active:
+            self.active_session_id = active
 
     async def close(self) -> None:
         return
@@ -1866,6 +2011,12 @@ class AutomationIPCClient:
                 },
             )
         result = await self._request("thread_login", {})
+        if isinstance(result, dict):
+            self._auth_role = str(result.get("role") or "")
+            self._owner_ref = str(result.get("owner_ref") or "")
+            active_tid = str(result.get("active_thread_id") or "").strip()
+            if active_tid:
+                self.active_session_id = active_tid
         self._thread_endpoint_ready = True
         return result
 
@@ -1876,16 +2027,11 @@ class AutomationIPCClient:
     async def hello_channel(self, channel_token: Optional[str] = None) -> Dict[str, Any]:
         """Authenticate a channel-level IPC session (e.g., FeishuPushForwarder)."""
         channel = self.source or "cli"
-        token = channel_token
-        if channel == "feishu" and not token:
-            token = os.environ.get("FEISHU_VERIFICATION_TOKEN")
-            if not token:
-                try:
-                    from agent_core.config import get_config
-
-                    token = getattr(get_config().feishu, "verification_token", None)
-                except Exception:
-                    token = None
+        token = (
+            self._resolve_feishu_channel_token(explicit_token=channel_token)
+            if channel == "feishu"
+            else channel_token
+        )
         return await self._request(
             "hello",
             {
@@ -1935,14 +2081,7 @@ class AutomationIPCClient:
     async def thread_redeem_feishu(
         self, code: str, *, external_id: str | None = None
     ) -> Dict[str, Any]:
-        token = os.environ.get("FEISHU_VERIFICATION_TOKEN")
-        if not token:
-            try:
-                from agent_core.config import get_config
-
-                token = getattr(get_config().feishu, "verification_token", None)
-            except Exception:
-                token = None
+        token = self._resolve_feishu_channel_token()
         await self._request(
             "hello",
             {
@@ -2002,19 +2141,10 @@ class AutomationIPCClient:
         channel = self.source or "cli"
         try:
             channel_token = (
-                metadata.get("channel_token")
-                or metadata.get("feishu_channel_token")
-                or os.environ.get("FEISHU_VERIFICATION_TOKEN")
+                self._resolve_feishu_channel_token(metadata=metadata)
+                if channel == "feishu"
+                else metadata.get("channel_token")
             )
-            if channel == "feishu" and not channel_token:
-                try:
-                    from agent_core.config import get_config
-
-                    channel_token = getattr(
-                        get_config().feishu, "verification_token", None
-                    )
-                except Exception:
-                    channel_token = None
             await self._request(
                 "hello",
                 {
@@ -2043,6 +2173,9 @@ class AutomationIPCClient:
             if isinstance(login_info, dict):
                 self._auth_role = str(login_info.get("role") or "")
                 self._owner_ref = str(login_info.get("owner_ref") or "")
+                active_tid = str(login_info.get("active_thread_id") or "").strip()
+                if active_tid:
+                    self.active_session_id = active_tid
             self._thread_endpoint_ready = True
             return True
         except Exception as exc:
@@ -2631,6 +2764,9 @@ class AutomationIPCClient:
             pass
         meta = data.get("metadata")
         meta_dict: Dict[str, Any] = meta if isinstance(meta, dict) else {}
+        returned_tid = str(meta_dict.get("thread_id") or "").strip()
+        if returned_tid:
+            self.active_session_id = returned_tid
         attachments = data.get("attachments")
         if not isinstance(attachments, list):
             attachments = []

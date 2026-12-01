@@ -78,6 +78,13 @@ def sanitize_push_metadata(raw: Any) -> Dict[str, Any]:
     return _sanitize_json_value(raw, _depth=0)
 
 
+def sanitize_json_list(raw: Any) -> list[Any]:
+    """Ensure a list (e.g. attachments) is strictly JSON-serializable."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [_sanitize_json_value(item, _depth=0) for item in raw]
+
+
 def _persist_thread_remote_workspace(
     session_id: str, snapshot: Optional[Dict[str, Any]]
 ) -> None:
@@ -176,6 +183,7 @@ class _QueuedPush:
     result: AgentRunResult
     attempts: int = 0
     leased_until: float = 0.0
+    leased_frontend: str = ""
 
 
 @dataclass
@@ -510,10 +518,31 @@ class AutomationCoreGateway:
                     self._drop_push(sid, item)
                     continue
                 item.leased_until = now + lease_for
+                item.leased_frontend = name
                 kept.append(item)
                 leased.append((sid, item.request_id, item.result))
             self._store_push_buffer(sid, kept)
         return leased
+
+    def is_push_leased_to(
+        self, session_id: str, request_ids: List[str], frontend: str
+    ) -> bool:
+        """Check whether the requested push items were leased to ``frontend``."""
+        sid = (session_id or "").strip()
+        name = (frontend or "").strip()
+        wanted = {str(rid).strip() for rid in request_ids or [] if str(rid).strip()}
+        if not sid or not name or not wanted:
+            return False
+        buf = self._push_buffers.get(sid)
+        if not buf:
+            return False
+        matched = False
+        for item in buf:
+            if item.request_id in wanted:
+                matched = True
+                if item.leased_frontend != name:
+                    return False
+        return matched
 
     def ack_push_payloads(self, session_id: str, request_ids: List[str]) -> int:
         """前端确认送达后，从队列删除这些结果。"""

@@ -28,6 +28,62 @@ def default_auth_db_path() -> str:
     return "data/auth/principals.db"
 
 
+def local_channel_ipc_token_path(
+    channel_id: str, auth_db_path: str | None = None
+) -> Path:
+    safe_ch = (
+        "".join(
+            c
+            for c in (channel_id or "").strip().lower()
+            if c.isalnum() or c in {"-", "_"}
+        )
+        or "channel"
+    )
+    db_path = Path(auth_db_path or default_auth_db_path())
+    return db_path.parent / f".{safe_ch}_ipc.token"
+
+
+def resolve_local_channel_ipc_token(
+    channel_id: str,
+    *,
+    auth_db_path: str | None = None,
+    create_if_missing: bool = False,
+) -> str | None:
+    """Read (or lazily generate) a local IPC channel secret stored beside principals.db.
+
+    Permissions are restricted to ``0600`` and owned by the auth directory's owner
+    so both a root daemon (``--automation-root``) and a non-root deploy-user gateway
+    (e.g. ``ubuntu``) can authenticate while isolated ``m_*`` sandbox users cannot
+    read the secret.
+    """
+    token_path = local_channel_ipc_token_path(channel_id, auth_db_path)
+    try:
+        if token_path.is_file():
+            val = token_path.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+    except OSError:
+        return None
+    if not create_if_missing:
+        return None
+    try:
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_urlsafe(32)
+        fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (token + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(token_path, 0o600)
+        if os.geteuid() == 0:
+            dir_st = token_path.parent.stat()
+            if dir_st.st_uid != 0 or dir_st.st_gid != 0:
+                os.chown(token_path, dir_st.st_uid, dir_st.st_gid)
+        return token
+    except OSError:
+        return None
+
+
 def principal_bash_identity(
     store: Any,
     owner_ref: str,
@@ -399,6 +455,13 @@ class AuthStore:
                 "DELETE FROM channel_credentials WHERE channel_id=?",
                 (channel_id,),
             )
+
+    def has_channel_token(self, channel_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM channel_credentials WHERE channel_id=?",
+            (channel_id,),
+        ).fetchone()
+        return row is not None
 
     def verify_channel_token(
         self,

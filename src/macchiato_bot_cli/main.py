@@ -52,7 +52,24 @@ def _parse_args(argv: List[str]) -> tuple[List[str], bool]:
 
 
 async def run_single_command(agent: Any, command: str) -> str:
-    """执行单条命令并返回响应文本。要求 agent 实现 run_turn。"""
+    """执行单条命令并返回响应文本。斜杠命令优先走命令分发，其余要求 agent 实现 run_turn。"""
+    stripped = (command or "").strip()
+    if stripped.startswith("/"):
+        from frontend.cli.thread_commands import handle_thread_command
+        from frontend.feishu.slash_commands import try_handle_slash_command
+
+        async def _call(method: str, *args: Any, **kwargs: Any) -> Any:
+            fn = getattr(agent, method, None)
+            if callable(fn):
+                return await fn(*args, **kwargs)
+            return None
+
+        outputs: List[str] = []
+        if await handle_thread_command(agent, stripped.lstrip("/"), outputs.append, _call):
+            return "\n".join(outputs)
+        handled, reply = await try_handle_slash_command(agent, stripped)
+        if handled:
+            return reply or ""
     result = await agent.run_turn(AgentRunInput(text=command), hooks=AgentHooks())
     return result.output_text
 

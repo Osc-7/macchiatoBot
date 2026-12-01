@@ -28,6 +28,8 @@ class CommitPayload:
     checkpoint: ThreadCheckpoint
     consumed_inbox_ids: list[int] = field(default_factory=list)
     output_text: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    result_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class ThreadCoordinator:

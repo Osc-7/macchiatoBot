@@ -1189,6 +1189,7 @@ class CorePool:
             await self._scheduler.cancel_session_tasks(sub_session_id)
         entry.sub_status = "cancelled"
         entry.sub_completed_at = time.time()
+        self._archive_child_thread(entry)
         if self._scheduler is not None:
             notify = getattr(self._scheduler, "notify_subagent_terminal_waiter", None)
             if callable(notify):

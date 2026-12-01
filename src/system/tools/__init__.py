@@ -303,7 +303,9 @@ def _build_automation_tools(
                 or memory_owner_id
                 or "default"
             )
-            if src and uid:
+            if uid.startswith(("p_", "s_")):
+                default_memory_owner = uid
+            elif src and uid:
                 default_memory_owner = f"{src}:{uid}"
 
     tools: List[BaseTool] = [

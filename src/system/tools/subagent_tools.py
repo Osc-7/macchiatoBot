@@ -610,7 +610,7 @@ def _open_subagent_thread(
             parent_thread_id=parent_thread_id,
             kind="job",
             title=title or subagent_id,
-            legacy_session_id=f"sub:{subagent_id}",
+            legacy_key=f"sub:{subagent_id}",
         )
         return child.thread_id
     except Exception as exc:  # noqa: BLE001

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -70,10 +71,22 @@ class TurnBuffer:
     def add_tool_result(
         self, tool_call_id: str, tool_name: str, result: ToolResult
     ) -> None:
-        if dataclasses.is_dataclass(result):
-            payload = dataclasses.asdict(result)
+        if hasattr(result, "to_json") and callable(result.to_json):
+            try:
+                parsed = json.loads(result.to_json())
+                payload = parsed if isinstance(parsed, dict) else {"data": parsed}
+            except Exception:
+                payload = {"message": str(getattr(result, "message", "") or result)}
+        elif dataclasses.is_dataclass(result):
+            payload = json.loads(
+                json.dumps(dataclasses.asdict(result), ensure_ascii=False, default=str)
+            )
+        elif isinstance(result, dict):
+            payload = json.loads(
+                json.dumps(result, ensure_ascii=False, default=str)
+            )
         else:
-            payload = {"result": result}
+            payload = {"result": str(result)}
         payload.update({"tool_call_id": tool_call_id, "tool_name": tool_name})
         text = str(getattr(result, "message", "") or payload.get("message", ""))
         self._append("tool_result", role="tool", text=text, payload=payload)

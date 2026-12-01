@@ -51,6 +51,8 @@ class AgentRunHandle:
     head_seq: int
     profile: TurnProfile
     output_text: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    result_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class AgentEndpoint:
@@ -248,6 +250,8 @@ class AgentEndpoint:
             head_seq=head,
             profile=profile,
             output_text=payload.output_text if payload is not None else "",
+            attachments=list(payload.attachments) if payload is not None else [],
+            result_metadata=dict(payload.result_metadata) if payload is not None else {},
         )
 
     def switch_thread(self, auth: AuthContext, thread_id: str) -> str:
@@ -303,6 +307,22 @@ class AgentEndpoint:
             meta = store.get_thread(override)
             if meta is not None and meta.status == "open":
                 return override
+        return None
+
+    def existing_chat_thread(self, auth: AuthContext) -> str | None:
+        """Read-only lookup of the best existing open chat thread without creating one."""
+        current = self.active_thread(auth)
+        if current:
+            return current
+        store = self._store_for(auth.owner_ref)
+        active = self._auth.get_active_thread(auth.owner_ref)
+        if active:
+            meta = store.get_thread(active)
+            if meta is not None and meta.status == "open" and meta.kind == "chat":
+                return active
+        chats = store.list_threads(limit=1, kinds=["chat"])
+        if chats:
+            return chats[0].thread_id
         return None
 
     def kernel_session_for_chat(self, auth: AuthContext) -> str:

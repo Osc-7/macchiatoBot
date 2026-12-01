@@ -325,48 +325,16 @@ async def handle_feishu_event(request: Request) -> JSONResponse:
             status_code=500,
         )
 
-    # 将 Agent 回复通过飞书再发回用户（流式 PATCH 已完成时跳过重复卡片）
+    # 将 Agent 回复通过飞书再发回用户（统一处理 _error_info 错误卡片、最终回复与出站附件）
     feishu_client = _build_feishu_client()
-    result_meta = result.metadata or {}
     try:
-        from agent_core.agent.media_helpers import filter_undelivered_attachments
+        from .reply_dispatch import deliver_feishu_agent_result
 
-        if result_meta.get("_error_info"):
-            # 主会话失败兜底：给用户一条可读的错误回执，而不是静默或内部串。
-            # 注意这里不看 feishu_skip_final_reply——失败轮次不会有正常最终回复，
-            # 流式卡片若已建也只可能是半截内容，错误说明必须补上。
-            try:
-                from system.kernel.error_notify import (
-                    build_user_facing_error_card,
-                    error_info_from_dict,
-                )
-
-                card = build_user_facing_error_card(
-                    error_info_from_dict(result_meta["_error_info"])
-                )
-                await feishu_client.send_interactive_card(
-                    chat_id=msg.chat_id, card=card
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("发送飞书错误回执失败，降级为文本: %s", exc)
-                await send_feishu_agent_final_reply(
-                    client=feishu_client,
-                    chat_id=msg.chat_id,
-                    output_text=result.output_text,
-                )
-        elif not result_meta.get("feishu_skip_final_reply"):
-            await send_feishu_agent_final_reply(
-                client=feishu_client,
-                chat_id=msg.chat_id,
-                output_text=result.output_text,
-            )
-        attachments = filter_undelivered_attachments(
-            getattr(result, "attachments", None)
+        await deliver_feishu_agent_result(
+            client=feishu_client,
+            chat_id=msg.chat_id,
+            result=result,
         )
-        if attachments:
-            await feishu_client.send_reply_attachments(
-                chat_id=msg.chat_id, attachments=attachments
-            )
     except Exception as exc:  # noqa: BLE001
         logger.exception("failed to send feishu reply message: %s", exc)
 

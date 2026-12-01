@@ -66,3 +66,44 @@ async def send_feishu_agent_final_reply(
         markdown_card_header_title="回复",
         reply_phase="final",
     )
+
+
+async def deliver_feishu_agent_result(
+    *,
+    client: FeishuClient,
+    chat_id: str,
+    result: object,
+) -> None:
+    """统一发送 AgentRunResult：优先渲染 `_error_info` 错误卡片，其次最终回复与未投递附件。"""
+    from agent_core.agent.media_helpers import filter_undelivered_attachments
+
+    raw_meta = getattr(result, "metadata", None)
+    result_meta = raw_meta if isinstance(raw_meta, dict) else {}
+    output_text = str(getattr(result, "output_text", "") or "")
+    if result_meta.get("_error_info"):
+        try:
+            from system.kernel.error_notify import (
+                build_user_facing_error_card,
+                error_info_from_dict,
+            )
+
+            card = build_user_facing_error_card(
+                error_info_from_dict(result_meta["_error_info"])
+            )
+            await client.send_interactive_card(chat_id=chat_id, card=card)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("发送飞书错误回执失败，降级为文本: %s", exc)
+            await send_feishu_agent_final_reply(
+                client=client,
+                chat_id=chat_id,
+                output_text=output_text,
+            )
+    elif not result_meta.get("feishu_skip_final_reply"):
+        await send_feishu_agent_final_reply(
+            client=client,
+            chat_id=chat_id,
+            output_text=output_text,
+        )
+    attachments = filter_undelivered_attachments(getattr(result, "attachments", None))
+    if attachments:
+        await client.send_reply_attachments(chat_id=chat_id, attachments=attachments)

@@ -37,7 +37,10 @@ async def handle_thread_command(
             f"  登录: {result if result is not None else '当前 daemon 未启用 Endpoint 登录'}"
         )
         return True
-    if head == "bind" and len(parts) > 1 and parts[1].lower() == "feishu":
+    if head == "bind":
+        if len(parts) != 2 or parts[1].lower() != "feishu":
+            emit("  用法: /bind feishu")
+            return True
         try:
             result = await call("thread_bind_feishu")
         except Exception as exc:  # noqa: BLE001

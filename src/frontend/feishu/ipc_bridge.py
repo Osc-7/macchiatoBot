@@ -267,13 +267,22 @@ async def try_handle_slash_command_via_ipc(
     if handled:
         # /goal 等斜杠命令会 inject_turn 异步执行；须注册 push 转发，否则结果不会回到飞书。
         chat_id = (feishu_chat_id or "").strip()
-        active_sid = str(
-            getattr(client, "active_session_id", "") or effective_session
-        ).strip()
+        active_sid = str(getattr(client, "active_session_id", "") or "").strip()
         owner_ref = str(getattr(client, "_owner_ref", "") or "").strip()
-        if owner_ref and active_sid and not active_sid.startswith("thread:"):
+        if owner_ref and (not active_sid or (":" in active_sid and not active_sid.startswith("thread:"))):
+            try:
+                refreshed = await client._request("session_get", {})
+                refreshed_sid = str(refreshed.get("active_session_id") or "").strip()
+                if refreshed_sid:
+                    active_sid = refreshed_sid
+                    client.active_session_id = refreshed_sid
+            except Exception:
+                logger.debug("feishu slash post-refresh session_get failed", exc_info=True)
+        if owner_ref and active_sid and not active_sid.startswith("thread:") and ":" not in active_sid:
             active_sid = f"thread:{owner_ref}:{active_sid}"
-        if chat_id and active_sid:
+        elif not owner_ref and not active_sid:
+            active_sid = effective_session
+        if chat_id and active_sid and (not owner_ref or active_sid.startswith("thread:")):
             get_feishu_push_forwarder().start()
             # Goal 可能长时间运行；与 agent_wake 一致保持 push 转发注册
             is_goal = text.strip().lower().startswith("/goal")
@@ -540,11 +549,12 @@ class FeishuPushForwarder:
             )
             if not await client.ping():
                 return
-            try:
-                if hasattr(client, "hello_channel"):
+            if hasattr(client, "hello_channel"):
+                try:
                     await client.hello_channel()
-            except Exception as exc:
-                logger.debug("FeishuPushForwarder hello_channel skipped: %s", exc)
+                except Exception as exc:
+                    logger.warning("FeishuPushForwarder hello_channel failed: %s", exc)
+                    return
             try:
                 from agent_core.tools.agent_wake import (
                     load_feishu_push_watch_targets_from_file,

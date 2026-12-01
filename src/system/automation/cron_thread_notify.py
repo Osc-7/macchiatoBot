@@ -25,8 +25,14 @@ def _auth_db_path() -> str:
     return default_auth_db_path()
 
 
+def _owner_id(owner: Any) -> str:
+    return str(
+        getattr(owner, "principal_id", None) or getattr(owner, "space_id", "") or ""
+    ).strip()
+
+
 def resolve_principal_for_memory_owner(memory_owner: str):
-    """Map job ``memory_owner`` (``feishu:ou_…`` / ``cli:root`` / ``p_…``) to Principal."""
+    """Map job ``memory_owner`` (``feishu:ou_…`` / ``cli:root`` / ``p_…`` / ``s_…`` / ``feishu:p_…``) to Principal or Space."""
     from system.automation.auth.store import AuthStore
 
     raw = (memory_owner or "").strip()
@@ -34,13 +40,30 @@ def resolve_principal_for_memory_owner(memory_owner: str):
         return None
     store = AuthStore(_auth_db_path())
     try:
-        if raw.startswith("p_"):
-            return store.get_principal(raw)
+        if raw.startswith(("p_", "s_")):
+            return store.get_owner(raw)
+        if ":" in raw:
+            prefix, rest = raw.split(":", 1)
+            rest_clean = rest.strip()
+            if prefix in {"principal", "cli", "feishu", "dsh", "space"} and rest_clean.startswith(
+                ("p_", "s_")
+            ):
+                owner = store.get_owner(rest_clean)
+                if owner is not None:
+                    return owner
+            if prefix == "feishu" and rest_clean.startswith(("oc_", "chat_")):
+                space = store.get_space_by_external("feishu", rest_clean)
+                if space is not None:
+                    return space
         by_legacy = store.get_principal_by_legacy(raw)
         if by_legacy is not None:
             return by_legacy
-        # feishu open_id without prefix
+        # feishu open_id / chat_id without prefix
         if ":" not in raw:
+            if raw.startswith(("oc_", "chat_")):
+                space = store.get_space_by_external("feishu", raw)
+                if space is not None:
+                    return space
             return store.get_principal_by_legacy(f"feishu:{raw}")
         return None
     finally:
@@ -200,13 +223,16 @@ def open_cron_child_session(
     principal = resolve_principal_for_memory_owner(memory_owner)
     if principal is None:
         return None
+    owner_ref = _owner_id(principal)
+    if not owner_ref:
+        return None
     db_path = Path(principal.memory_dir) / "threads.db"
     if not db_path.exists():
         return None
-    store = ThreadStore(str(db_path), principal.principal_id)
+    store = ThreadStore(str(db_path), owner_ref)
     try:
         parents = resolve_notify_thread_ids(
-            principal.principal_id,
+            owner_ref,
             store,
             notify_thread_id=notify_thread_id,
             fanout=False,
@@ -220,7 +246,7 @@ def open_cron_child_session(
             parent_thread_id=parent_id,
         )
         return (
-            make_thread_session_id(principal.principal_id, child.thread_id),
+            make_thread_session_id(owner_ref, child.thread_id),
             parent_id,
             child.thread_id,
         )
@@ -282,10 +308,13 @@ def archive_cron_child(metadata: dict[str, Any] | None, memory_owner: str) -> No
     principal = resolve_principal_for_memory_owner(memory_owner)
     if principal is None:
         return
+    owner_ref = _owner_id(principal)
+    if not owner_ref:
+        return
     db_path = Path(principal.memory_dir) / "threads.db"
     if not db_path.exists():
         return
-    store = ThreadStore(str(db_path), principal.principal_id)
+    store = ThreadStore(str(db_path), owner_ref)
     try:
         store.archive_thread(child_id)
     finally:
@@ -310,20 +339,23 @@ def notify_thread_of_cron_result(
             "cron_thread_notify: no principal for memory_owner=%s", memory_owner
         )
         return False
+    owner_ref = _owner_id(principal)
+    if not owner_ref:
+        return False
     memory_dir = Path(principal.memory_dir)
     db_path = memory_dir / "threads.db"
     if not db_path.exists():
         logger.debug(
             "cron_thread_notify: threads.db missing owner=%s path=%s",
-            principal.principal_id,
+            owner_ref,
             db_path,
         )
         return False
-    store = ThreadStore(str(db_path), principal.principal_id)
+    store = ThreadStore(str(db_path), owner_ref)
     keep_store = False
     try:
         thread_ids = resolve_notify_thread_ids(
-            principal.principal_id,
+            owner_ref,
             store,
             notify_thread_id=notify_thread_id,
             fanout=fanout,
@@ -331,7 +363,7 @@ def notify_thread_of_cron_result(
         if not thread_ids:
             logger.debug(
                 "cron_thread_notify: no chat thread for owner=%s",
-                principal.principal_id,
+                owner_ref,
             )
             return False
         text = (result_text or "").strip()
@@ -367,7 +399,7 @@ def notify_thread_of_cron_result(
             wrote = wrote or inbox_id is not None
             logger.info(
                 "cron_thread_notify: inbox owner=%s thread=%s job=%s inbox_id=%s",
-                principal.principal_id,
+                owner_ref,
                 thread_id,
                 job_name,
                 inbox_id,
@@ -383,7 +415,7 @@ def notify_thread_of_cron_result(
                     wake_thread_inbox_if_pending,
                 )
 
-                owner = principal.principal_id
+                owner = owner_ref
                 factory = get_thread_store_for()
                 usable = False
                 if factory is not None:

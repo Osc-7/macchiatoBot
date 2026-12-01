@@ -15,6 +15,7 @@ def client_for(session_id, *, running=False):
     return SimpleNamespace(
         active_session_id=session_id,
         ping=AsyncMock(return_value=True),
+        _ensure_thread_endpoint=AsyncMock(return_value=True),
         switch_session=AsyncMock(),
         close=AsyncMock(),
         terminal_queue=AsyncMock(

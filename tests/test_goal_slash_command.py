@@ -117,6 +117,9 @@ async def test_slash_command_via_ipc_registers_feishu_push(monkeypatch) -> None:
 
     client = MagicMock()
     client.ping = AsyncMock(return_value=True)
+    client._ensure_thread_endpoint = AsyncMock(return_value=True)
+    client._request = AsyncMock(return_value={"active_session_id": "feishu:user:ou_test:123"})
+    client._owner_ref = ""
     client.switch_session = AsyncMock()
     client.active_session_id = "feishu:user:ou_test:123"
     client.create_goal = AsyncMock(

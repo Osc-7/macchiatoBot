@@ -6,8 +6,9 @@ import pytest
 
 from agent_core.job_manager import get_job_manager
 from agent_core.tools.bash_job_notify import (
+    _mark_notified,
     clear_all_tracking_for_tests,
-    poll_completed_notifications,
+    poll_terminal_jobs,
     register_local_job,
     register_remote_job,
     stage_notification,
@@ -33,19 +34,20 @@ async def test_local_background_notification_emits_once(tmp_path):
     )
 
     # 任务仍在运行时不应发通知。
-    early = await poll_completed_notifications(session_id=session_id)
+    early = [n for n in await poll_terminal_jobs() if n["session_id"] == session_id]
     assert early == []
 
     await asyncio.sleep(0.6)
-    notes = await poll_completed_notifications(session_id=session_id)
+    notes = [n for n in await poll_terminal_jobs() if n["session_id"] == session_id]
     assert len(notes) == 1
     note = notes[0]
     assert note["job_id"] == handle.job_id
     assert note["status"] in {"finished", "failed", "timed_out", "cancelled"}
     assert note["remote"] is False
 
+    _mark_notified(session_id, handle.job_id, remote=False)
     # 终态通知只应出现一次。
-    again = await poll_completed_notifications(session_id=session_id)
+    again = [n for n in await poll_terminal_jobs() if n["session_id"] == session_id]
     assert again == []
 
 
@@ -86,10 +88,10 @@ async def test_remote_background_notification_emits_on_terminal(monkeypatch):
         log_path="/tmp/remote-job.log",
     )
 
-    first = await poll_completed_notifications(session_id=session_id)
+    first = [n for n in await poll_terminal_jobs() if n["session_id"] == session_id]
     assert first == []
 
-    second = await poll_completed_notifications(session_id=session_id)
+    second = [n for n in await poll_terminal_jobs() if n["session_id"] == session_id]
     assert len(second) == 1
     assert second[0]["job_id"] == "job_remote_1"
     assert second[0]["status"] == "finished"
@@ -127,10 +129,9 @@ async def test_suppress_job_notification_skips_agent_stopped_job(monkeypatch):
 
     assert suppress_job_notification(session_id, job_id, remote=True) is True
 
-    notes = await poll_completed_notifications(session_id=session_id)
+    notes = [n for n in await poll_terminal_jobs() if n["session_id"] == session_id]
     assert notes == []
 
     from agent_core.tools import bash_job_notify as bjn
 
     assert bjn._PENDING_BY_SESSION.get(session_id, []) == []
-

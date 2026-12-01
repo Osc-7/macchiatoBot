@@ -127,19 +127,3 @@ def make_cron_task(
         context_policy=ContextPolicy.EPHEMERAL,
         metadata=metadata,
     )
-
-
-def make_user_task(
-    instruction: str,
-    *,
-    channel: str = "cli",
-    user_id: str = "root",
-) -> AgentTask:
-    """构造一个用户会话 AgentTask（persistent，session_id 按渠道固定）。"""
-    return AgentTask(
-        source=channel,
-        user_id=user_id,
-        session_id=f"{channel}:{user_id}",
-        instruction=instruction,
-        context_policy=ContextPolicy.PERSISTENT,
-    )

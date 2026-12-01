@@ -108,7 +108,14 @@ def print_help():
 - `/tasks` &nbsp;&nbsp;列出待办
 - `/session` &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;显示当前会话
 - `/session whoami` &nbsp;显示当前 user/source/session
-- `/session list` &nbsp;列出当前已加载会话
+- `/login` &nbsp;登录或重新绑定本机 CLI Endpoint 身份
+- `/bind feishu` &nbsp;生成 6 位飞书绑定码（在飞书私聊发送 `/bind <绑定码>` 完成跨端绑定）
+- `/thread` / `/thread list` &nbsp;列出当前身份的所有 Thread
+- `/thread switch <id>` &nbsp;切换到指定 Thread
+- `/thread new [title]` &nbsp;创建并切换到新 Thread
+- `/thread follow` &nbsp;显式跟随当前 Principal 最近活跃的 Thread
+- `/thread delete <id>` &nbsp;归档指定 Thread
+- `/session list` &nbsp;列出当前已加载会话（兼容映射到 Thread）
 - `/session switch <id>` &nbsp;切换到指定会话（已存在）
 - `/session new [id]` &nbsp;创建并切换到新会话
 - `/session delete <id>` &nbsp;删除会话记录（仅从会话列表移除，不删历史）
@@ -495,6 +502,7 @@ async def run_interactive_loop(agent: Any) -> str:
         if not parts or parts[0].lower() != "session":
             return False
         sub = parts[1].lower() if len(parts) > 1 else "show"
+        print(hint("  提示: /session 已兼容到 Thread 语义，建议改用 /thread 命令。"))
         if sub in {"show", "current"}:
             active = getattr(agent, "active_session_id", "unknown")
             print(hint(f"  当前会话: {active}"))
@@ -539,11 +547,20 @@ async def run_interactive_loop(agent: Any) -> str:
             print(thin_separator())
             return True
         if sub == "new":
-            session_id = (
-                parts[2].strip()
-                if len(parts) > 2 and parts[2].strip()
-                else f"cli:{int(time.time())}"
-            )
+            title = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+            if getattr(agent, "_thread_endpoint_ready", False) is True:
+                payload = await _call_method("thread_new", title)
+                tid = (
+                    str(payload.get("thread_id") or "").strip()
+                    if isinstance(payload, dict)
+                    else str(payload or "").strip()
+                )
+                if tid and hasattr(agent, "active_session_id"):
+                    setattr(agent, "active_session_id", tid)
+                print(hint(f"  已创建 Thread: {tid or payload}"))
+                print(thin_separator())
+                return True
+            session_id = title or f"cli:{int(time.time())}"
             err = await _expire_active_before_new(session_id)
             if err:
                 print(hint(f"  新建会话前保存当前会话记忆失败: {err}"))
@@ -861,6 +878,15 @@ async def run_interactive_loop(agent: Any) -> str:
             if await _handle_session_command(cmd_text):
                 continue
 
+            from frontend.cli.thread_commands import handle_thread_command
+
+            def _emit_thread(text: str) -> None:
+                print(hint(text))
+                print(thin_separator())
+
+            if await handle_thread_command(agent, cmd_text, _emit_thread, _call_method):
+                continue
+
             # ── /interrupt | /cancel | /stop ─────────────────────────────
             if cmd_lower in ("interrupt", "cancel", "stop"):
                 sid = str(getattr(agent, "active_session_id", "") or "").strip()
@@ -1057,11 +1083,24 @@ async def run_interactive_loop(agent: Any) -> str:
             # ── /new [id] ───────────────────────────────────────────────
             if cmd_lower.split()[:1] == ["new"]:
                 parts_n = cmd_text.strip().split()
-                session_id = (
+                title = (
                     parts_n[1].strip()
                     if len(parts_n) > 1 and parts_n[1].strip()
-                    else f"cli:{int(time.time())}"
+                    else None
                 )
+                if getattr(agent, "_thread_endpoint_ready", False) is True:
+                    payload = await _call_method("thread_new", title)
+                    tid = (
+                        str(payload.get("thread_id") or "").strip()
+                        if isinstance(payload, dict)
+                        else str(payload or "").strip()
+                    )
+                    if tid and hasattr(agent, "active_session_id"):
+                        setattr(agent, "active_session_id", tid)
+                    print(hint(f"  已创建 Thread: {tid or payload}"))
+                    print(thin_separator())
+                    continue
+                session_id = title or f"cli:{int(time.time())}"
                 err = await _expire_active_before_new(session_id)
                 if err:
                     print(hint(f"  新建会话前保存当前会话记忆失败: {err}"))
@@ -1207,18 +1246,17 @@ async def run_interactive_loop(agent: Any) -> str:
                 continue
 
             if cmd_lower in ("retry", "continue"):
-                from frontend.feishu.slash_commands import CONTINUE_AFTER_PAUSE_TEXT
+                from frontend.feishu.slash_commands import (
+                    CONTINUE_AFTER_PAUSE_TEXT,
+                    session_is_inflight,
+                )
 
                 queue = await _call_method("terminal_queue")
                 inflight = (
                     queue.get("inflight_sessions") if isinstance(queue, dict) else {}
                 )
                 sid = str(getattr(agent, "active_session_id", "") or "")
-                if (
-                    sid
-                    and isinstance(inflight, dict)
-                    and int(inflight.get(sid, 0) or 0) > 0
-                ):
+                if sid and session_is_inflight(inflight, sid):
                     print(hint("  当前会话还在执行。先 /stop，再 /retry。"))
                     print(thin_separator())
                     continue

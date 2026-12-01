@@ -1450,7 +1450,6 @@ class AgentCore:
         while iteration < self._max_iterations:
             iteration += 1
             previous_messages = self._context.get_messages()
-            await self._inject_background_job_notifications(turn_id=turn_id)
 
             try:
                 # ── L1.5 scrub 超限巨石 + L2 清扫陈旧 tool_result ──────────
@@ -2604,11 +2603,6 @@ class AgentCore:
             unseen_media=self._last_unseen_media,
             turn_id=self._current_turn_id,
         )
-
-    async def _inject_background_job_notifications(self, *, turn_id: int) -> None:
-        """后台任务通知已迁移到 daemon watcher + inject_turn，AgentCore 内不再被动注入。"""
-        # 保留方法签名以兼容旧调用点；实际逻辑由 system.kernel.scheduler + daemon 主动通知接管。
-        return
 
     async def finalize_session(self) -> Optional[SessionSummary]:
         """

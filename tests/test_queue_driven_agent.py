@@ -3,7 +3,6 @@
 Covers:
   - AgentTask model serialization / factory helpers
   - AgentTaskQueue push / pop_pending / update_status / list_recent / recover_stale_running
-  - SessionManager ephemeral vs persistent behaviour (Agent mocked)
   - AutomationScheduler dispatches AgentTask to queue (not event_bus) when task_queue is set
 """
 
@@ -21,7 +20,6 @@ from system.automation.agent_task import (
     ContextPolicy,
     TaskStatus,
     make_cron_task,
-    make_user_task,
 )
 from system.automation.task_queue import AgentTaskQueue
 
@@ -74,12 +72,6 @@ class TestAgentTaskModel:
         assert task.session_id.startswith("cron:sync.course:")
         assert task.instruction == "请同步课表数据（Canvas）"
         assert task.user_id == "default"
-
-    def test_make_user_task(self):
-        task = make_user_task("帮我看今天待办", channel="social:wechat", user_id="u123")
-        assert task.source == "social:wechat"
-        assert task.context_policy == ContextPolicy.PERSISTENT
-        assert task.session_id == "social:wechat:u123"
 
     def test_id_property(self):
         task = make_cron_task("summary.daily", "请生成今日摘要")
@@ -210,157 +202,6 @@ class TestAgentTaskQueue:
 
         items = queue.list_recent(status=TaskStatus.PENDING)
         assert len(items) == 1
-
-
-# ---------------------------------------------------------------------------
-# SessionManager
-# ---------------------------------------------------------------------------
-
-
-class TestSessionManager:
-    """SessionManager 行为测试，Agent 完全 mock，不调用真实 LLM。"""
-
-    def _make_mock_agent(self, response: str = "ok"):
-        """创建 kernel 兼容的 mock agent，供 CoreSessionAdapter.run_turn 使用。"""
-        from agent_core.kernel_interface import ReturnAction
-
-        agent = AsyncMock()
-        agent.prepare_turn = AsyncMock(return_value=1)
-        agent._finalize_turn = AsyncMock()
-        agent._tool_registry = MagicMock()
-        agent._session_id = "mock"
-        agent.close = AsyncMock()
-
-        async def _run_loop(turn_id=0, hooks=None):
-            yield ReturnAction(message=response, status="completed")
-
-        agent.run_loop = _run_loop
-        return agent
-
-    @pytest.mark.asyncio
-    async def test_ephemeral_creates_new_agent_each_time(self):
-        from system.automation.session_manager import SessionManager
-
-        def make_agent_factory():
-            def factory():
-                return []
-
-            return factory
-
-        manager = SessionManager(tools_factory=make_agent_factory())
-
-        created_agents = []
-
-        def fake_create_agent(session_id="", **kwargs):
-            ag = self._make_mock_agent("done")
-            created_agents.append(ag)
-            return ag
-
-        with patch.object(manager, "_create_agent", side_effect=fake_create_agent), \
-             patch.object(manager, "_create_session_logger", return_value=None):
-            await manager.run_task(
-                "cron:sync.course:2025-01-01", "同步课表", ContextPolicy.EPHEMERAL
-            )
-            await manager.run_task(
-                "cron:sync.course:2025-01-01", "同步课表", ContextPolicy.EPHEMERAL
-            )
-
-        # 两次调用应各创建一个独立 Agent
-        assert len(created_agents) == 2
-        # ephemeral agent 应在执行后关闭
-        for ag in created_agents:
-            ag.close.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_persistent_reuses_agent_for_same_session(self):
-        from system.automation.session_manager import SessionManager
-
-        manager = SessionManager(tools_factory=lambda: [])
-
-        created_agents = []
-
-        def fake_create_agent(session_id="", **kwargs):
-            ag = self._make_mock_agent("pong")
-            created_agents.append(ag)
-            return ag
-
-        with patch.object(manager, "_create_agent", side_effect=fake_create_agent), \
-             patch.object(manager, "_create_session_logger", return_value=None):
-            r1 = await manager.run_task("cli:root", "你好", ContextPolicy.PERSISTENT)
-            r2 = await manager.run_task("cli:root", "再见", ContextPolicy.PERSISTENT)
-
-        # 同一个 session_id 只创建一个 Agent
-        assert len(created_agents) == 1
-        # persistent agent 不主动关闭（由 close_all 统一清理）
-        created_agents[0].close.assert_not_awaited()
-        assert r1 == "pong"
-        assert r2 == "pong"
-
-    @pytest.mark.asyncio
-    async def test_persistent_different_sessions_use_different_agents(self):
-        from system.automation.session_manager import SessionManager
-
-        manager = SessionManager(tools_factory=lambda: [])
-        created_agents = []
-
-        def fake_create_agent(session_id="", **kwargs):
-            ag = self._make_mock_agent()
-            created_agents.append(ag)
-            return ag
-
-        with patch.object(manager, "_create_agent", side_effect=fake_create_agent), \
-             patch.object(manager, "_create_session_logger", return_value=None):
-            await manager.run_task("cli:root", "来自 CLI", ContextPolicy.PERSISTENT)
-            await manager.run_task(
-                "social:wechat:u123", "来自微信", ContextPolicy.PERSISTENT
-            )
-
-        assert len(created_agents) == 2
-
-    @pytest.mark.asyncio
-    async def test_close_all_closes_persistent_sessions(self):
-        from system.automation.session_manager import SessionManager
-
-        manager = SessionManager(tools_factory=lambda: [])
-        agents = []
-
-        def fake_create_agent(session_id="", **kwargs):
-            ag = self._make_mock_agent()
-            agents.append(ag)
-            return ag
-
-        with patch.object(manager, "_create_agent", side_effect=fake_create_agent), \
-             patch.object(manager, "_create_session_logger", return_value=None):
-            await manager.run_task("cli:root", "ping", ContextPolicy.PERSISTENT)
-            await manager.run_task("social:wechat:u1", "ping", ContextPolicy.PERSISTENT)
-            await manager.close_all()
-
-        for ag in agents:
-            ag.close.assert_awaited_once()
-        assert manager.active_sessions() == []
-
-    @pytest.mark.asyncio
-    async def test_run_task_uses_core_session_run_turn(self):
-        from system.automation.session_manager import SessionManager
-
-        manager = SessionManager(tools_factory=lambda: [])
-        core_session = AsyncMock()
-        core_session.run_turn = AsyncMock(return_value=AgentRunResult(output_text="ok"))
-        core_session.activate_session = AsyncMock(return_value=None)
-        core_session.close = AsyncMock()
-
-        with patch.object(manager, "_create_session", return_value=core_session):
-            result = await manager.run_task(
-                session_id="cli:root",
-                instruction="你好",
-                context_policy=ContextPolicy.PERSISTENT,
-            )
-
-        assert result == "ok"
-        core_session.activate_session.assert_awaited_once_with("cli:root")
-        core_session.run_turn.assert_awaited_once()
-        call_args = core_session.run_turn.await_args
-        assert call_args.args[0].text == "你好"
 
 
 # ---------------------------------------------------------------------------

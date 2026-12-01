@@ -49,6 +49,9 @@ def _thread_store_for_session(session_id: str):
     return ThreadStore(str(Path(memory_dir) / "threads.db"), owner), thread_id
 
 
+_PUSH_ALLOWED_INTERNAL_KEYS = frozenset({"_error_info"})
+
+
 def _sanitize_json_value(value: Any, *, _depth: int = 0) -> Any:
     """Recursively ensure push metadata is strictly JSON-serializable."""
     if _depth > 8:
@@ -59,7 +62,7 @@ def _sanitize_json_value(value: Any, *, _depth: int = 0) -> Any:
         out: dict[str, Any] = {}
         for k, v in value.items():
             key = str(k)
-            if key.startswith("_"):
+            if key.startswith("_") and key not in _PUSH_ALLOWED_INTERNAL_KEYS:
                 continue
             out[key] = _sanitize_json_value(v, _depth=_depth + 1)
         return out

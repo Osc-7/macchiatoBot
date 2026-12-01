@@ -674,28 +674,6 @@ def _is_staged(session_id: str, job_id: str, *, remote: bool) -> bool:
         return rec is not None and rec.staged
 
 
-# ── 旧版兼容 API（保留供现有测试/调用方过渡）───────────────────────────
-
-
-async def poll_completed_notifications(
-    *,
-    session_id: str,
-    max_items: int = 3,
-) -> List[Dict[str, Any]]:
-    """轮询指定 session 的后台任务终态通知（每个 job 只返回一次）。"""
-    sid = str(session_id or "").strip()
-    if not sid or max_items <= 0:
-        return []
-    notes = await poll_terminal_jobs(max_items=max_items)
-    result = [n for n in notes if n.get("session_id") == sid]
-    # 旧语义：返回后标记为已通知/移除
-    for note in result:
-        _mark_notified(
-            sid, str(note.get("job_id") or ""), remote=bool(note.get("remote", False))
-        )
-    return result
-
-
 def clear_session_tracking_for_tests(session_id: str) -> None:
     sid = str(session_id or "").strip()
     if not sid:

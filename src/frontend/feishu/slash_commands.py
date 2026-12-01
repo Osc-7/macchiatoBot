@@ -73,6 +73,22 @@ def _scoped_sessions_for_display(
     client: Any, sessions: List[str]
 ) -> tuple[List[str], int, bool]:
     active = _string_attr(client, "active_session_id")
+    if getattr(client, "_thread_endpoint_ready", False) is True:
+        # Thread 模式下 list_sessions() 已按当前 Principal/Space 隔离，无需再用旧 feishu: 前缀过滤。
+        deduped_t: List[str] = []
+        seen_t: set[str] = set()
+        for sid in sessions:
+            if sid and sid not in seen_t:
+                seen_t.add(sid)
+                deduped_t.append(sid)
+        limit_t = _int_attr(client, "session_list_limit", _DEFAULT_SESSION_LIST_LIMIT)
+        if len(deduped_t) <= limit_t:
+            return deduped_t, 0, False
+        shown_t = deduped_t[:limit_t]
+        if active and active in deduped_t and active not in shown_t and shown_t:
+            shown_t[-1] = active
+        return shown_t, len(deduped_t) - len(shown_t), False
+
     base_session_id = _feishu_base_session_id(client)
     source = _string_attr(client, "source")
     should_scope = bool(base_session_id) or source == "feishu"
@@ -243,7 +259,9 @@ def _help_text() -> str:
 /session switch <id> - 切换到指定会话
 /session new [id] - 创建并切换到新会话
 /session delete <id> - 删除会话记录
-/new [id] - 快速新开 core 对话（等价 /session new [id]）
+/thread - 列出当前身份的 Thread（/thread switch <id> | /thread new [title] | /thread follow | /thread delete <id>）
+/bind <6位绑定码> - 在飞书私聊中绑定 CLI 签发的 Principal 身份
+/new [id] - 快速新开对话（等价 /thread new [title]）
 /schedule - 列出当前会话定时唤醒和全部定时任务
 /wake - 只列出当前会话的 schedule_wake
 /jobs 或 /cron - 只列出定时任务
@@ -353,6 +371,8 @@ async def _handle_permission_mode_command(
 
 def _can_toggle_dangerous_mode(client: Any) -> bool:
     if getattr(client, "allow_dangerous_toggle", False) is True:
+        return True
+    if _string_attr(client, "_auth_role") == "admin":
         return True
     cfg = get_config().feishu
 
@@ -771,7 +791,7 @@ async def _render_status(client: Any) -> str:
     try:
         queue = await client.terminal_queue()
         inflight = queue.get("inflight_sessions") if isinstance(queue, dict) else {}
-        running = isinstance(inflight, dict) and int(inflight.get(sid, 0) or 0) > 0
+        running = session_is_inflight(inflight, sid)
         lines.append("执行: 进行中，/stop 可中断" if running else "执行: 空闲")
     except Exception as exc:
         lines.append(f"执行: 读取失败 ({exc})")
@@ -874,6 +894,19 @@ CONTINUE_AFTER_PAUSE_TEXT = (
 )
 
 
+def session_is_inflight(inflight: Any, sid: str) -> bool:
+    """裸 thread id 和 thread:{owner}:{id} 都算当前会话还在跑。"""
+    if not sid or not isinstance(inflight, dict):
+        return False
+    if int(inflight.get(sid, 0) or 0) > 0:
+        return True
+    suffix = f":{sid}"
+    return any(
+        str(key).endswith(suffix) and int(count or 0) > 0
+        for key, count in inflight.items()
+    )
+
+
 async def _session_is_running(client: Any) -> bool:
     sid = str(getattr(client, "active_session_id", "") or "").strip()
     if not sid:
@@ -883,7 +916,7 @@ async def _session_is_running(client: Any) -> bool:
     except Exception:
         return False
     inflight = queue.get("inflight_sessions") if isinstance(queue, dict) else {}
-    return isinstance(inflight, dict) and int(inflight.get(sid, 0) or 0) > 0
+    return session_is_inflight(inflight, sid)
 
 
 async def prepare_resume_input(client: Any, text: str) -> Tuple[str, Optional[str]]:
@@ -924,6 +957,78 @@ async def try_handle_slash_command(
 
     parts = cmd_text.split()
     cmd_lower = parts[0].lower()
+
+    if cmd_lower == "bind":
+        if len(parts) != 2 or not parts[1].isdigit() or len(parts[1]) != 6:
+            return True, "用法: /bind <6位绑定码>"
+        try:
+            await client.thread_redeem_feishu(
+                parts[1],
+                external_id=str(getattr(client, "feishu_open_id", "") or ""),
+            )
+        except Exception as exc:
+            return True, f"飞书绑定失败: {exc}"
+        return True, "飞书绑定成功。现在可以继续发送普通消息。"
+
+    if cmd_lower == "thread":
+        sub_t = parts[1].lower() if len(parts) > 1 else "list"
+        try:
+            if sub_t in ("list", "ls"):
+                payload = await client.thread_list()
+                threads = (
+                    (payload or {}).get("threads", [])
+                    if isinstance(payload, dict)
+                    else []
+                )
+                if not threads:
+                    return True, "当前没有 Thread。"
+                lines = ["当前身份的 Thread："]
+                for item in threads:
+                    mark = "★" if item.get("current") else " "
+                    tid = str(item.get("thread_id") or "")
+                    title = str(item.get("title") or "").strip()
+                    lines.append(f"  {mark} {tid}" + (f"  {title}" if title else ""))
+                return True, "\n".join(lines)
+            if sub_t == "switch":
+                if len(parts) < 3 or not parts[2].strip():
+                    return True, "用法: /thread switch <id>"
+                target_t = parts[2].strip()
+                await client.thread_switch(target_t)
+                client.active_session_id = target_t
+                return True, f"已切换到 Thread: {target_t}"
+            if sub_t == "new":
+                title_t = " ".join(parts[2:]).strip() if len(parts) > 2 else None
+                created_t = await client.thread_new(title_t or None)
+                tid = str((created_t or {}).get("thread_id") or "")
+                if tid:
+                    client.active_session_id = tid
+                return True, f"已创建并切换到新 Thread: {tid}"
+            if sub_t == "follow":
+                followed = await client.thread_follow()
+                tid = (
+                    str(followed.get("thread_id") or "").strip()
+                    if isinstance(followed, dict)
+                    else str(followed or "").strip()
+                )
+                if not tid:
+                    return True, "当前没有可跟随的 Thread。"
+                client.active_session_id = tid
+                return True, f"已跟随 Principal 最近使用的 Thread: {tid}"
+            if sub_t in ("delete", "archive"):
+                if len(parts) < 3 or not parts[2].strip():
+                    return True, "用法: /thread delete <id>"
+                target_t = parts[2].strip()
+                res_del = await client.thread_delete(target_t)
+                ok = bool((res_del or {}).get("deleted", False))
+                if ok:
+                    return True, f"已归档 Thread: {target_t}"
+                return True, f"无法归档 Thread: {target_t}（可能是当前活跃 Thread 或不存在）"
+        except Exception as exc:
+            return True, f"Thread 命令失败: {exc}"
+        return (
+            True,
+            "用法: /thread | /thread list | /thread switch <id> | /thread new [title] | /thread follow | /thread delete <id>",
+        )
 
     # /clear
     if cmd_lower == "clear":
@@ -1246,6 +1351,12 @@ async def try_handle_slash_command(
 
     # /new [id] -> /session new [id]
     if cmd_lower == "new":
+        if getattr(client, "_thread_endpoint_ready", False) is True:
+            title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+            created = await client.thread_new(title)
+            thread_id = str(created.get("thread_id") or "")
+            client.active_session_id = thread_id
+            return True, f"已创建并切换到新 Thread: {thread_id}"
         session_id = (
             parts[1].strip()
             if len(parts) > 1 and parts[1].strip()
@@ -1295,6 +1406,10 @@ async def try_handle_slash_command(
         if len(parts) < 3 or not parts[2].strip():
             return True, "用法: /session switch <id>"
         target = parts[2].strip()
+        if getattr(client, "_thread_endpoint_ready", False) is True:
+            await client.thread_switch(target)
+            client.active_session_id = target
+            return True, f"已切换到 Thread: {target}"
         sessions = await client.list_sessions()
         if target not in sessions:
             return (
@@ -1305,6 +1420,12 @@ async def try_handle_slash_command(
         return True, f"已切换到会话: {target}"
 
     if sub == "new":
+        if getattr(client, "_thread_endpoint_ready", False) is True:
+            title = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
+            created = await client.thread_new(title)
+            thread_id = str(created.get("thread_id") or "")
+            client.active_session_id = thread_id
+            return True, f"已创建并切换到新 Thread: {thread_id}"
         session_id = (
             parts[2].strip()
             if len(parts) > 2 and parts[2].strip()

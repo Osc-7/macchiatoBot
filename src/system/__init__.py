@@ -24,7 +24,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AutomationScheduler": (".automation", "AutomationScheduler"),
     "IPCServerPolicy": (".automation", "IPCServerPolicy"),
     "SessionCutPolicy": (".automation", "SessionCutPolicy"),
-    "SessionManager": (".automation", "SessionManager"),
     "SessionRegistry": (".automation", "SessionRegistry"),
     "UsageStatsDB": (".automation", "UsageStatsDB"),
     "default_socket_path": (".automation", "default_socket_path"),

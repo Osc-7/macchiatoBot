@@ -147,7 +147,6 @@ class AutomationIPCServer:
         self._policy = policy or IPCServerPolicy()
         self._terminal = terminal
         self._server: Optional[asyncio.base_events.Server] = None
-        self._expire_task: Optional[asyncio.Task[Any]] = None
         self._stopped = asyncio.Event()
         self._client_active_session: Dict[str, str] = {}
         # Per IPC client_id: stream disconnect recoveries must not leak across users.
@@ -177,16 +176,10 @@ class AutomationIPCServer:
         # frontends such as Feishu run as the deploy user, so the Unix socket
         # must be connectable across service users.
         path.chmod(0o666)
-        self._expire_task = asyncio.create_task(
-            self._expire_loop(), name="automation-ipc-expire"
-        )
+        self._stopped.clear()
 
     async def stop(self) -> None:
         self._stopped.set()
-        if self._expire_task is not None:
-            self._expire_task.cancel()
-            await asyncio.gather(self._expire_task, return_exceptions=True)
-            self._expire_task = None
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -213,27 +206,6 @@ class AutomationIPCServer:
         path = Path(self._socket_path)
         if path.exists():
             path.unlink()
-
-    async def _expire_loop(self) -> None:
-        interval = max(5, int(self._policy.expire_check_interval_seconds))
-        while not self._stopped.is_set():
-            try:
-                await asyncio.wait_for(self._stopped.wait(), timeout=interval)
-                break
-            except asyncio.TimeoutError:
-                pass
-            # scheduler 模式下，session 生命周期由 KernelScheduler._ttl_loop() 统一管理，
-            # IPC 层不重复执行过期检查，避免两个循环同时 evict 同一 session 产生竞争。
-            if self._gateway.has_scheduler:
-                continue
-            try:
-                for sid in await self._gateway.list_sessions():
-                    if await self._gateway.should_expire_session(session_id=sid):
-                        await self._gateway.expire_session(
-                            reason="timer", session_id=sid
-                        )
-            except Exception as exc:
-                logger.warning("automation ipc expire loop failed: %s", exc)
 
     # 空闲连接超时：客户端建立连接后若超过此时长无数据，服务端关闭连接释放协程。
     _READ_IDLE_TIMEOUT: float = 1800.0  # 30 分钟
@@ -1861,6 +1833,8 @@ class AutomationIPCClient:
         self._turn_count_cache = 0
         self._client_id = client_id or f"{os.getpid()}-{id(self)}"
         self._thread_endpoint_ready = False
+        self._auth_role: str = ""
+        self._owner_ref: str = ""
 
     @property
     def config(self) -> Any:
@@ -1899,19 +1873,54 @@ class AutomationIPCClient:
         await self._require_thread_endpoint()
         return await self._thread_request("thread_list", {})
 
+    async def hello_channel(self, channel_token: Optional[str] = None) -> Dict[str, Any]:
+        """Authenticate a channel-level IPC session (e.g., FeishuPushForwarder)."""
+        channel = self.source or "cli"
+        token = channel_token
+        if channel == "feishu" and not token:
+            token = os.environ.get("FEISHU_VERIFICATION_TOKEN")
+            if not token:
+                try:
+                    from agent_core.config import get_config
+
+                    token = getattr(get_config().feishu, "verification_token", None)
+                except Exception:
+                    token = None
+        return await self._request(
+            "hello",
+            {
+                "channel_id": channel,
+                "channel_token": token,
+                "host_id": os.environ.get("MACCHIATO_HOST_ID", "local"),
+                "endpoint_id": self._client_id,
+            },
+        )
+
     async def thread_switch(self, thread_id: str) -> Dict[str, Any]:
         await self._require_thread_endpoint()
-        return await self._thread_request(
+        res = await self._thread_request(
             "thread_switch", {"thread_id": thread_id}
         )
+        tid = str(res.get("thread_id") or thread_id).strip()
+        if tid:
+            self.active_session_id = tid
+        return res
 
     async def thread_new(self, title: Optional[str] = None) -> Dict[str, Any]:
         await self._require_thread_endpoint()
-        return await self._thread_request("thread_new", {"title": title})
+        res = await self._thread_request("thread_new", {"title": title})
+        tid = str(res.get("thread_id") or "").strip()
+        if tid:
+            self.active_session_id = tid
+        return res
 
     async def thread_follow(self) -> Dict[str, Any]:
         await self._require_thread_endpoint()
-        return await self._thread_request("thread_follow", {})
+        res = await self._thread_request("thread_follow", {})
+        tid = str(res.get("thread_id") or "").strip()
+        if tid:
+            self.active_session_id = tid
+        return res
 
     async def thread_delete(self, thread_id: str) -> Dict[str, Any]:
         await self._require_thread_endpoint()
@@ -2030,7 +2039,10 @@ class AutomationIPCClient:
                     "chat_id": chat_id or None,
                     "chat_type": chat_type,
                 }
-            await self._request("thread_login", login_params)
+            login_info = await self._request("thread_login", login_params)
+            if isinstance(login_info, dict):
+                self._auth_role = str(login_info.get("role") or "")
+                self._owner_ref = str(login_info.get("owner_ref") or "")
             self._thread_endpoint_ready = True
             return True
         except Exception as exc:

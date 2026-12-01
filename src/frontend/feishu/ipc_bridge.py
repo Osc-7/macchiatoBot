@@ -15,7 +15,6 @@ from system.automation import AutomationIPCClient, default_socket_path
 from .client import FeishuClient
 from .feishu_turn_hooks import FeishuTurnHooksController
 from .reply_dispatch import send_feishu_agent_final_reply
-from .session_override import resolve_session_override, set_session_override
 from .slash_commands import prepare_resume_input, try_handle_slash_command
 
 """
@@ -212,47 +211,68 @@ async def try_handle_slash_command_via_ipc(
         open_id=feishu_open_id,
         user_id=feishu_user_id,
     )
-    effective_session = (
-        resolve_session_override(
-            chat_type=feishu_chat_type,
-            chat_id=feishu_chat_id,
-            open_id=feishu_open_id,
-            user_id=feishu_user_id,
-        )
-        or session_id
-    )
+    effective_session = session_id
     setattr(client, "feishu_base_session_id", base_session or session_id)
     setattr(client, "feishu_open_id", (feishu_open_id or "").strip())
     setattr(client, "feishu_user_id", (feishu_user_id or "").strip())
     setattr(client, "feishu_chat_id", (feishu_chat_id or "").strip())
+    setattr(client, "feishu_chat_type", (feishu_chat_type or "p2p").strip())
     setattr(client, "session_list_limit", 30)
-    await client.switch_session(effective_session, create_if_missing=True)
+
+    # /bind 必须在 _ensure_thread_endpoint 之前处理，否则未绑定用户永远无法兑换绑定码！
+    stripped_cmd = (text or "").strip()
+    is_bind_cmd = bool(
+        stripped_cmd.startswith("/")
+        and stripped_cmd.lstrip("/").split()[:1]
+        and stripped_cmd.lstrip("/").split()[0].lower() == "bind"
+    )
+    if (source or "").strip() == "feishu" and is_bind_cmd:
+        if (feishu_chat_type or "p2p").strip() != "p2p":
+            return "请在与机器人的私聊中发送 /bind <6位绑定码>，不要在群聊中暴露绑定码。"
+        handled, reply = await try_handle_slash_command(client, text)
+        return reply if handled else None
+
+    if (source or "").strip() == "feishu":
+        try:
+            ready = await client._ensure_thread_endpoint(
+                {
+                    "feishu_open_id": (feishu_open_id or "").strip(),
+                    "feishu_user_id": (feishu_user_id or "").strip(),
+                    "feishu_chat_id": (feishu_chat_id or "").strip(),
+                    "feishu_chat_type": feishu_chat_type,
+                }
+            )
+        except RuntimeError as exc:
+            if "飞书尚未绑定" in str(exc) or "未登录" in str(exc):
+                return (
+                    "飞书尚未绑定。请先在 CLI 执行 /bind feishu 获取绑定码，"
+                    "再在飞书私聊发送 /bind <6位绑定码>。"
+                )
+            raise
+        if not ready:
+            return (
+                "飞书尚未绑定。请先在 CLI 执行 /bind feishu 获取绑定码，"
+                "再在飞书私聊发送 /bind <6位绑定码>。"
+            )
+        try:
+            current = await client._request("session_get", {})
+            active = str(current.get("active_session_id") or "").strip()
+            if active:
+                client.active_session_id = active
+        except Exception:
+            logger.debug("feishu slash session_get failed", exc_info=True)
+    else:
+        await client.switch_session(effective_session, create_if_missing=True)
     handled, reply = await try_handle_slash_command(client, text)
     if handled:
-        target, needs_active_fallback = _extract_override_session_target(text)
-        if target:
-            set_session_override(
-                chat_type=feishu_chat_type,
-                chat_id=feishu_chat_id,
-                open_id=feishu_open_id,
-                user_id=feishu_user_id,
-                session_id=target,
-            )
-        elif needs_active_fallback:
-            active = getattr(client, "active_session_id", "")
-            if isinstance(active, str) and active.strip():
-                set_session_override(
-                    chat_type=feishu_chat_type,
-                    chat_id=feishu_chat_id,
-                    open_id=feishu_open_id,
-                    user_id=feishu_user_id,
-                    session_id=active.strip(),
-                )
         # /goal 等斜杠命令会 inject_turn 异步执行；须注册 push 转发，否则结果不会回到飞书。
         chat_id = (feishu_chat_id or "").strip()
         active_sid = str(
             getattr(client, "active_session_id", "") or effective_session
         ).strip()
+        owner_ref = str(getattr(client, "_owner_ref", "") or "").strip()
+        if owner_ref and active_sid and not active_sid.startswith("thread:"):
+            active_sid = f"thread:{owner_ref}:{active_sid}"
         if chat_id and active_sid:
             get_feishu_push_forwarder().start()
             # Goal 可能长时间运行；与 agent_wake 一致保持 push 转发注册
@@ -317,14 +337,37 @@ class FeishuIPCBridge:
                 f"automation daemon is not reachable via IPC socket: {self._socket_path}"
             )
 
-        # 切换/创建对应会话
-        await client.switch_session(session_id, create_if_missing=True)
+        meta_dict: Dict[str, Any] = dict(metadata or {})
+        # 已绑定的飞书用户只走 Thread。未绑定时直接返回友好绑定指引，不再回落到旧会话。
+        if (source or "").strip() == "feishu":
+            setattr(client, "feishu_open_id", str(meta_dict.get("feishu_open_id") or ""))
+            setattr(client, "feishu_user_id", str(meta_dict.get("feishu_user_id") or ""))
+            setattr(client, "feishu_chat_id", str(meta_dict.get("feishu_chat_id") or ""))
+            try:
+                ready = await client._ensure_thread_endpoint(meta_dict)
+            except RuntimeError as exc:
+                if "飞书尚未绑定" in str(exc) or "未登录" in str(exc):
+                    return AgentRunResult(
+                        output_text=(
+                            "飞书尚未绑定。请先在 CLI 执行 /bind feishu 获取绑定码，"
+                            "再在飞书私聊发送 /bind <6位绑定码>。"
+                        )
+                    )
+                raise
+            if not ready:
+                return AgentRunResult(
+                    output_text=(
+                        "飞书尚未绑定。请先在 CLI 执行 /bind feishu 获取绑定码，"
+                        "再在飞书私聊发送 /bind <6位绑定码>。"
+                    )
+                )
+        else:
+            await client.switch_session(session_id, create_if_missing=True)
 
         text, resume_error = await prepare_resume_input(client, text)
         if resume_error:
             return AgentRunResult(output_text=resume_error)
 
-        meta_dict: Dict[str, Any] = dict(metadata or {})
         chat_id = str(meta_dict.get("feishu_chat_id") or "").strip()
         if not chat_id:
             agent_input = AgentRunInput(text=text, metadata=meta_dict)
@@ -339,6 +382,17 @@ class FeishuIPCBridge:
         )
         agent_input = AgentRunInput(text=text, metadata=meta_dict)
         result = await client.run_turn(agent_input, hooks=ctrl.hooks)
+        try:
+            owner_ref = str(getattr(client, "_owner_ref", "") or "").strip()
+            res_meta = result.metadata if isinstance(result.metadata, dict) else {}
+            tid = str(res_meta.get("thread_id") or "").strip()
+            if owner_ref and tid and chat_id:
+                register_feishu_push_session(
+                    session_id=f"thread:{owner_ref}:{tid}",
+                    chat_id=chat_id,
+                )
+        except Exception:
+            logger.debug("feishu push thread chat register skipped", exc_info=True)
         return await ctrl.finalize_after_run(result)
 
 
@@ -486,6 +540,11 @@ class FeishuPushForwarder:
             )
             if not await client.ping():
                 return
+            try:
+                if hasattr(client, "hello_channel"):
+                    await client.hello_channel()
+            except Exception as exc:
+                logger.debug("FeishuPushForwarder hello_channel skipped: %s", exc)
             try:
                 from agent_core.tools.agent_wake import (
                     load_feishu_push_watch_targets_from_file,

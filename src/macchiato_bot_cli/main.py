@@ -78,6 +78,11 @@ async def main_async(args: Optional[List[str]] = None):
         raw_args = ["main.py"]
     remaining, use_kernel_shell = _parse_args(raw_args)
 
+    if len(remaining) > 1 and remaining[1] in {"migrate", "principal"}:
+        from macchiato_bot_cli.thread_admin import main_thread_admin
+
+        raise SystemExit(main_thread_admin(remaining[1:]))
+
     _load_config()
 
     user_id = os.getenv("SCHEDULE_USER_ID", "root").strip() or "root"

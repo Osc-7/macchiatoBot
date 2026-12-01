@@ -16,7 +16,7 @@ def _make_pool():
     pool = CorePool()
     scheduler = MagicMock()
     scheduler.inject_turn = MagicMock()
-    scheduler.cancel_session_tasks = MagicMock(return_value=True)
+    scheduler.cancel_session_tasks = AsyncMock(return_value=True)
     scheduler.notify_subagent_terminal_waiter = MagicMock(return_value=False)
     scheduler.session_inflight_request_count = MagicMock(return_value=0)
     pool.set_scheduler(scheduler)
@@ -360,7 +360,8 @@ class TestCorePoolSubagentLifecycle:
         request = scheduler.inject_turn.call_args[0][0]
         assert "连接超时" in request.text
 
-    def test_cancel_running(self):
+    @pytest.mark.asyncio
+    async def test_cancel_running(self):
         pool, scheduler = _make_pool()
         entry = pool.register_sub(
             sub_session_id="sub:sub-003",
@@ -369,10 +370,10 @@ class TestCorePoolSubagentLifecycle:
         )
         entry.bg_task = MagicMock()
         entry.bg_task.done.return_value = False
-        assert pool.cancel_sub("sub:sub-003") is True
+        assert await pool.cancel_sub("sub:sub-003") is True
         assert entry.sub_status == "cancelled"
         entry.bg_task.cancel.assert_called_once()
-        scheduler.cancel_session_tasks.assert_called_once_with("sub:sub-003")
+        scheduler.cancel_session_tasks.assert_awaited_once_with("sub:sub-003")
 
     def test_on_complete_ignored_after_cancel(self):
         pool, scheduler = _make_pool()

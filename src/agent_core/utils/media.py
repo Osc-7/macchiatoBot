@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import mimetypes
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -234,11 +235,16 @@ def _safe_session_cache_key(session_id: str) -> str:
 
 
 def _remote_media_cache_dir(session_id: str) -> Path:
-    root = (
-        Path(tempfile.gettempdir())
-        / "macchiato_remote_media"
-        / _safe_session_cache_key(session_id)
-    )
+    custom = os.environ.get("MACCHIATO_REMOTE_MEDIA_DIR", "").strip()
+    test_dir = os.environ.get("SCHEDULE_AGENT_TEST_DATA_DIR", "").strip()
+    if custom:
+        base = Path(custom)
+    elif test_dir:
+        base = Path(test_dir) / "remote_media"
+    else:
+        uid = getattr(os, "getuid", lambda: 0)()
+        base = Path(tempfile.gettempdir()) / f"macchiato_remote_media_{uid}"
+    root = base / _safe_session_cache_key(session_id)
     root.mkdir(parents=True, exist_ok=True)
     return root
 

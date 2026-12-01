@@ -131,15 +131,15 @@ class TestAgentCoreInit:
         assert agent._config is mock_config
         assert agent._max_iterations == 10
         assert agent._timezone == "America/New_York"
-        # 2 custom + 3 chat + search_tools + call_tool + request_permission + ask_user（meta 全 Core 注册）
-        assert len(agent.tool_registry) == 9
+        # 2 custom + 3 chat + 5 goal + search_tools + call_tool + request_permission + ask_user（meta 全 Core 注册）
+        assert len(agent.tool_registry) == 14
 
     def test_init_without_tools(self, mock_config):
         """测试不传入工具时初始化"""
         agent = AgentCore(config=mock_config)
 
-        # 3 chat + search_tools + call_tool + request_permission + ask_user
-        assert len(agent.tool_registry) == 7
+        # 3 chat + 5 goal + search_tools + call_tool + request_permission + ask_user
+        assert len(agent.tool_registry) == 12
         assert isinstance(agent.context, ConversationContext)
 
     def test_tool_registry_property(self, agent):
@@ -166,8 +166,8 @@ class TestToolRegistration:
         agent.register_tool(new_tool)
 
         assert agent.tool_registry.has("tool_c")
-        # 2 original + 1 new + 3 chat + meta（含 request_permission、ask_user）
-        assert len(agent.tool_registry) == 10
+        # 2 original + 1 new + 3 chat + 5 goal + meta（含 request_permission、ask_user）
+        assert len(agent.tool_registry) == 15
 
     def test_unregister_tool(self, agent):
         """测试注销工具"""
@@ -175,8 +175,8 @@ class TestToolRegistration:
 
         assert result is True
         assert not agent.tool_registry.has("tool_a")
-        # 2 original - 1 removed + 3 chat + meta
-        assert len(agent.tool_registry) == 8
+        # 2 original - 1 removed + 3 chat + 5 goal + meta
+        assert len(agent.tool_registry) == 13
 
     def test_unregister_nonexistent_tool(self, agent):
         """测试注销不存在的工具"""
@@ -665,15 +665,17 @@ class TestProcessInput:
 
     @pytest.mark.asyncio
     async def test_process_input_injects_media_next_call_when_flagged(
-        self, mock_config
+        self, mock_config, tmp_path
     ):
         """当工具结果声明 embed_in_next_call 时，下一轮请求应携带多模态内容。"""
+        img = tmp_path / "page_1.png"
+        img.write_bytes(b"\x89PNG\r\n\x1a\n")
         media_tool = MockTool(
             name="tool_a",
             execute_result=ToolResult(
                 success=True,
                 message="媒体已就绪",
-                data={"path": "user_file/page_1.png"},
+                data={"path": str(img)},
                 metadata={"embed_in_next_call": True},
             ),
         )
@@ -699,8 +701,11 @@ class TestProcessInput:
                 "agent_core.agent.agent.resolve_media_to_content_item",
                 return_value=(
                     {
-                        "type": "image_url",
-                        "image_url": {"url": "data:image/png;base64,AAA"},
+                        "type": "media_ref",
+                        "media_type": "image",
+                        "path": str(img),
+                        "name": "page_1.png",
+                        "mime_type": "image/png",
                     },
                     None,
                 ),
@@ -896,7 +901,8 @@ class TestProcessInput:
         assert result == "目标检查后的续写"
         assert "最大迭代次数" not in result
         assert llm_mock.await_count == 2
-        wake_mock.assert_not_called()
+        # 目标尚未完成，_finalize_turn 应登记跨轮唤醒以便下一轮续推
+        wake_mock.assert_called_once()
         msgs = agent.context.get_messages()
         assert any(
             m.get("role") == "user" and "目标" in str(m.get("content") or "")

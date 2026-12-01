@@ -4,6 +4,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from frontend.dashboard.auth import DashboardAuth, DashboardAuthConfig, DashboardUser
 from frontend.dashboard.server import (
     DashboardBackend,
     _format_console_inspect,
@@ -12,6 +13,39 @@ from frontend.dashboard.server import (
     _format_console_usage,
     create_dashboard_app,
 )
+
+
+def _disabled_auth() -> DashboardAuth:
+    return DashboardAuth(
+        DashboardAuthConfig(
+            enabled=False,
+            users=(),
+            auth_token="",
+            secret="test-disabled-secret",
+            session_ttl_seconds=3600,
+            secure_cookies=False,
+        )
+    )
+
+
+def _admin_client(backend: DashboardBackend) -> TestClient:
+    auth = DashboardAuth(
+        DashboardAuthConfig(
+            enabled=True,
+            users=(DashboardUser(username="admin", password="pass"),),
+            auth_token="",
+            secret="test-admin-secret",
+            session_ttl_seconds=3600,
+            secure_cookies=False,
+        )
+    )
+    app = create_dashboard_app(backend=backend, auth=auth)
+    client = TestClient(app)
+    resp = client.post(
+        "/console/api/auth/login", json={"username": "admin", "password": "pass"}
+    )
+    assert resp.status_code == 200
+    return client
 
 
 class FakeBackend(DashboardBackend):
@@ -44,18 +78,20 @@ class FakeBackend(DashboardBackend):
         assert session_id
         return {"session_id": session_id, "status": "running"}
 
-    async def switch_session(self, session_id: str):
+    async def switch_session(self, session_id: str, *, username: str = ""):
         assert session_id
         return {"active_session_id": session_id, "created": False}
 
-    async def clear_context(self) -> None:
+    async def clear_context(self, *, username: str = "") -> None:
         return
 
-    async def switch_model(self, name: str):
+    async def switch_model(self, name: str, *, username: str = ""):
         assert name
         return {"active_session_id": "dashboard:root", "info": {"active_provider": name}}
 
-    async def chat(self, text: str, *, session_id: str | None = None):
+    async def chat(
+        self, text: str, *, session_id: str | None = None, username: str = ""
+    ):
         assert text
         return {
             "output_text": f"echo: {text}",
@@ -66,7 +102,9 @@ class FakeBackend(DashboardBackend):
             "turn_count": 9,
         }
 
-    async def chat_stream(self, text: str, *, session_id: str | None = None):
+    async def chat_stream(
+        self, text: str, *, session_id: str | None = None, username: str = ""
+    ):
         yield {"type": "assistant_delta", "delta": "Hel"}
         yield {"type": "assistant_delta", "delta": "lo"}
         yield {"type": "reasoning_delta", "delta": "thinking…"}
@@ -147,7 +185,9 @@ def _write_yaml(path: Path, text: str) -> None:
 def test_dashboard_config_roundtrip(tmp_path: Path) -> None:
     cfg = tmp_path / "config" / "config.yaml"
     _write_yaml(cfg, "llm:\n  active: default\n")
-    app = create_dashboard_app(backend=DashboardBackend(config_path=cfg))
+    app = create_dashboard_app(
+        backend=DashboardBackend(config_path=cfg), auth=_disabled_auth()
+    )
     client = TestClient(app)
 
     resp = client.get("/console/api/config")
@@ -177,7 +217,7 @@ def test_dashboard_config_roundtrip(tmp_path: Path) -> None:
 
 
 def test_dashboard_kernel_snapshot() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
+    app = create_dashboard_app(backend=FakeBackend(), auth=_disabled_auth())
     client = TestClient(app)
     resp = client.get("/console/api/kernel")
     assert resp.status_code == 200
@@ -191,7 +231,7 @@ def test_dashboard_kernel_snapshot() -> None:
 
 
 def test_dashboard_kernel_error_fallback() -> None:
-    app = create_dashboard_app(backend=BrokenKernelBackend())
+    app = create_dashboard_app(backend=BrokenKernelBackend(), auth=_disabled_auth())
     client = TestClient(app)
     resp = client.get("/console/api/kernel")
     assert resp.status_code == 200
@@ -203,8 +243,7 @@ def test_dashboard_kernel_error_fallback() -> None:
 
 
 def test_dashboard_kernel_actions() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
-    client = TestClient(app)
+    client = _admin_client(FakeBackend())
 
     resp_spawn = client.post("/console/api/kernel/spawn", json={"session_id": "cli:new"})
     assert resp_spawn.status_code == 200
@@ -238,8 +277,7 @@ def test_dashboard_kernel_actions() -> None:
 
 
 def test_dashboard_chat_endpoint() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
-    client = TestClient(app)
+    client = _admin_client(FakeBackend())
 
     bad = client.post("/console/api/chat", json={"text": "   "})
     assert bad.status_code == 400
@@ -255,7 +293,7 @@ def test_dashboard_chat_endpoint() -> None:
 
 
 def test_dashboard_health_endpoint() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
+    app = create_dashboard_app(backend=FakeBackend(), auth=_disabled_auth())
     client = TestClient(app)
     resp = client.get("/console/api/health")
     assert resp.status_code == 200
@@ -324,8 +362,7 @@ def test_dashboard_console_formatters() -> None:
 
 
 def test_dashboard_kernel_exec() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
-    client = TestClient(app)
+    client = _admin_client(FakeBackend())
 
     resp = client.post("/console/api/kernel/exec", json={"command": "help"})
     assert resp.status_code == 200
@@ -351,7 +388,7 @@ def test_dashboard_kernel_exec() -> None:
 
 
 def test_dashboard_permission_resolve() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
+    app = create_dashboard_app(backend=FakeBackend(), auth=_disabled_auth())
     client = TestClient(app)
 
     bad = client.post("/console/api/permission/resolve", json={"permission_id": "  "})
@@ -370,7 +407,7 @@ def test_dashboard_permission_resolve() -> None:
 
 
 def test_dashboard_ask_user_resolve() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
+    app = create_dashboard_app(backend=FakeBackend(), auth=_disabled_auth())
     client = TestClient(app)
 
     bad = client.post("/console/api/ask-user/resolve", json={"batch_id": "", "answers": []})
@@ -388,7 +425,7 @@ def test_dashboard_ask_user_resolve() -> None:
 
 
 def test_dashboard_serves_index() -> None:
-    app = create_dashboard_app(backend=FakeBackend())
+    app = create_dashboard_app(backend=FakeBackend(), auth=_disabled_auth())
     client = TestClient(app)
     resp = client.get("/console/")
     assert resp.status_code == 200
@@ -396,7 +433,7 @@ def test_dashboard_serves_index() -> None:
 
 
 class SlashBackend(DashboardBackend):
-    async def chat(self, text: str, *, session_id=None):
+    async def chat(self, text: str, *, session_id=None, username: str = ""):
         return {
             "output_text": "(should not be called)",
             "attachments": [],
@@ -406,7 +443,7 @@ class SlashBackend(DashboardBackend):
             "turn_count": 0,
         }
 
-    async def chat_stream(self, text: str, *, session_id=None):
+    async def chat_stream(self, text: str, *, session_id=None, username: str = ""):
         assert text.startswith("/")
         yield {"type": "system", "message": "help: ..."}
         yield {
@@ -424,8 +461,7 @@ class SlashBackend(DashboardBackend):
 def test_dashboard_chat_stream_slash() -> None:
     import json as _json
 
-    app = create_dashboard_app(backend=SlashBackend())
-    client = TestClient(app)
+    client = _admin_client(SlashBackend())
     with client.stream(
         "POST",
         "/console/api/chat/stream",
@@ -443,8 +479,7 @@ def test_dashboard_chat_stream_slash() -> None:
 def test_dashboard_chat_stream() -> None:
     import json as _json
 
-    app = create_dashboard_app(backend=FakeBackend())
-    client = TestClient(app)
+    client = _admin_client(FakeBackend())
 
     bad = client.post("/console/api/chat/stream", json={"text": " "})
     assert bad.status_code == 400

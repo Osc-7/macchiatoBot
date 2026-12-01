@@ -140,7 +140,7 @@ async def test_gateway_expire_flow_calls_evict(tmp_path):
     changed = await gateway.expire_session_if_needed(reason="idle_timeout")
 
     assert changed is True
-    scheduler.core_pool.evict.assert_awaited_once_with("cli:root")
+    scheduler.core_pool.evict.assert_awaited_once_with("cli:root", release_remote=True)
     assert registry.is_expired("root", "cli", "cli:root") is True
 
 
@@ -153,7 +153,7 @@ async def test_gateway_expire_session_calls_evict(tmp_path):
     gateway = _make_gateway(tmp_path, core, kernel_scheduler=scheduler)
     await gateway.expire_session(reason="manual")
 
-    scheduler.core_pool.evict.assert_awaited_once_with("cli:root")
+    scheduler.core_pool.evict.assert_awaited_once_with("cli:root", release_remote=True)
 
 
 @pytest.mark.asyncio
@@ -368,7 +368,7 @@ async def test_gateway_expire_unloaded_session_marks_only(tmp_path):
     )
     await gateway.expire_session(reason="timer", session_id="cli:cold")
 
-    scheduler.core_pool.evict.assert_awaited_once_with("cli:cold")
+    scheduler.core_pool.evict.assert_awaited_once_with("cli:cold", release_remote=True)
     assert registry.is_expired("root", "cli", "cli:cold") is True
     await gateway.close()
 

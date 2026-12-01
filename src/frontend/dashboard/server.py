@@ -1578,11 +1578,13 @@ def create_dashboard_app(
     async def post_kernel_cancel(
         payload: SessionActionRequest, request: Request
     ) -> Dict[str, Any]:
+        username = getattr(request.state, "dashboard_user", "")
+        service._assert_session_access(payload.session_id.strip(), username)
         try:
-            username = getattr(request.state, "dashboard_user", "")
-            service._assert_session_access(payload.session_id.strip(), username)
             cancelled = await service.kernel_cancel(payload.session_id.strip())
             return {"ok": True, "cancelled": cancelled}
+        except HTTPException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1590,11 +1592,13 @@ def create_dashboard_app(
     async def post_kernel_spawn(
         payload: SessionActionRequest, request: Request
     ) -> Dict[str, Any]:
+        username = getattr(request.state, "dashboard_user", "")
+        service._assert_session_access(payload.session_id.strip(), username)
         try:
-            username = getattr(request.state, "dashboard_user", "")
-            service._assert_session_access(payload.session_id.strip(), username)
             core = await service.kernel_spawn(payload.session_id.strip())
             return {"ok": True, "core": core}
+        except HTTPException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1602,12 +1606,14 @@ def create_dashboard_app(
     async def post_kernel_session_switch(
         payload: SessionActionRequest, request: Request
     ) -> Dict[str, Any]:
+        username = getattr(request.state, "dashboard_user", "")
+        service._assert_session_access(payload.session_id.strip(), username)
         try:
-            username = getattr(request.state, "dashboard_user", "")
-            service._assert_session_access(payload.session_id.strip(), username)
             return await service.switch_session(
                 payload.session_id.strip(), username=username
             )
+        except HTTPException:
+            raise
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 

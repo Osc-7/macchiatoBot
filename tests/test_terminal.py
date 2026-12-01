@@ -325,18 +325,18 @@ async def test_terminal_kill() -> None:
     sched = _make_mock_scheduler()
     terminal = KernelTerminal(scheduler=sched, core_pool=pool)
     await terminal.kill("cli:root")
-    pool.evict.assert_awaited_once_with("cli:root", shutdown=False)
+    pool.evict.assert_awaited_once_with("cli:root", shutdown=False, release_remote=True)
 
 
 @pytest.mark.asyncio
 async def test_terminal_cancel() -> None:
     pool = _make_mock_pool()
     sched = _make_mock_scheduler()
-    sched.cancel_session_tasks = MagicMock(return_value=True)
+    sched.cancel_session_tasks = AsyncMock(return_value=True)
     terminal = KernelTerminal(scheduler=sched, core_pool=pool)
     out = await terminal.cancel("cli:root")
     assert out is True
-    sched.cancel_session_tasks.assert_called_once_with("cli:root")
+    sched.cancel_session_tasks.assert_awaited_once_with("cli:root")
 
 
 @pytest.mark.asyncio

@@ -50,5 +50,6 @@ async def test_resolve_local_content_ref_existent(tmp_path):
     refs = [CR(source="local", ref_type="image", key=str(img))]
     items = await resolve_content_refs(refs)
     assert len(items) == 1
-    assert items[0]["type"] == "image_url"
-    assert "data:image/png;base64," in items[0]["image_url"]["url"]
+    assert items[0]["type"] == "media_ref"
+    assert items[0]["media_type"] == "image"
+    assert items[0]["path"] == str(img.resolve())

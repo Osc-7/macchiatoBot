@@ -7,43 +7,23 @@
  *
  * 只依赖 node 内置模块，所以 WS 桥（独立进程）也能直接 import。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { homedir } from "node:os";
 
 const HOME = process.env.DSH_HOME || join(homedir(), ".dsh");
 const MACHINES_PATH = join(HOME, "lab-mbot-machines.json");
 const BINDINGS_PATH = join(HOME, "lab-mbot-workspaces.json");
+/** 远端 proj 在本机的工作区目录：`~/mnt/<机器>/<proj>`（有 FUSE 挂载就是挂载点）。 */
+const MNT = join(process.env.HOME || homedir(), "mnt");
 
-/** 首次运行写进去的模板。 */
+/**
+ * 首次运行写进去的模板：只有本机。远端机器的 login 必须是 daemon 里
+ * macchiato-remote worker 的 login，按实际部署用 `/proj add` 或直接改文件补上。
+ */
 const DEFAULT_MACHINES = {
-	default_machine: "sii2",
+	default_machine: "local",
 	machines: {
-		sii2: {
-			label: "SII 二号机",
-			login: "sii2",
-			default_proj: "root",
-			projs: {
-				root: { path: "/root", default_dir: "." },
-				tmp: { path: "/tmp" },
-			},
-		},
-		g1: {
-			label: "g1",
-			login: "g1",
-			default_proj: "home",
-			projs: {
-				home: { path: "/home/jyj", default_dir: "." },
-			},
-		},
-		a100: {
-			label: "a100",
-			login: "a100",
-			default_proj: "root",
-			projs: {
-				root: { path: "/root", default_dir: "." },
-			},
-		},
 		local: {
 			label: "daemon 本机",
 			login: "",
@@ -209,13 +189,52 @@ export function getBinding(sessionId) {
 
 // ---------------------------------------------------------------- 解析
 
+/** 一条机器/proj 对应的 DSH 工作区路径（远端 → `~/mnt/<机器>/<proj>`，本机 → proj 真实路径）。 */
+export function workspacePathOf(machine, proj) {
+	return machine.login ? join(MNT, machine.name, proj.name) : String(proj.path ?? "");
+}
+
 /**
- * 会话 → 实际工作区。
+ * DSH 工作区目录 → 机器/proj/子目录：取路径前缀最长的那条 proj。
+ * `~/mnt/sii/lyx/exp` → sii 上 lyx 的 `exp` 子目录；本机路径按 proj.path 匹配。
+ * @returns {{machine, proj, dir, root, login, label, source}} | null
+ */
+export function resolveCwdWorkspace(cwd) {
+	const target = posix.normalize(String(cwd ?? "").trim() || "/");
+	if (!target.startsWith("/")) return null;
+	let best = null;
+	for (const machine of listMachines().machines) {
+		for (const proj of machine.projs) {
+			const base = workspacePathOf(machine, proj);
+			if (!base || !base.startsWith("/")) continue;
+			if (!isInsideRoot(base, target)) continue;
+			if (best && best.base.length >= base.length) continue;
+			best = { machine, proj, base };
+		}
+	}
+	if (!best) return null;
+	const { machine, proj, base } = best;
+	const sub = posix.relative(posix.normalize(base), target);
+	const dir = sub ? normalizeDir(sub) : proj.default_dir || ".";
+	return {
+		machine: machine.name,
+		proj: proj.name,
+		dir,
+		root: joinRoot(proj.path || "/", dir),
+		login: machine.login,
+		label: machine.label,
+		source: "cwd",
+	};
+}
+
+/**
+ * 会话 → 实际工作区。优先级：`/machine`、`/proj` 写下的显式绑定 → 会话所在 DSH 工作区目录。
+ * @param cwd - 会话头里的工作区目录（`session.header.cwd`）；不传就只看显式绑定。
  * @returns {{machine, proj, dir, root, login, label, legacyPath?, source}} | null
  */
-export function resolveSessionWorkspace(sessionId) {
+export function resolveSessionWorkspace(sessionId, cwd) {
 	const binding = getBinding(sessionId);
-	if (!binding) return null;
+	if (!binding) return cwd ? resolveCwdWorkspace(cwd) : null;
 	const machines = loadMachines();
 	const machineName = binding.machine || machines.default_machine || "local";
 	const machine = machines.machines?.[machineName] ?? null;

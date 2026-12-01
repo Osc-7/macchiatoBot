@@ -57,22 +57,26 @@ async function stepOnce(agent, decision, rt) {
 		throw asError(error);
 	}
 
-	const live = new rt.AssistantStreamAttempt(
-		agent.session.id,
-		++agent.assistantAttemptCounter,
-		() => ++agent.assistantStreamRevision,
-		turn,
-		step,
-		(frame) => {
-			agent.dispatch.emit("agent/assistant-stream", { frame });
-		},
-	);
+	const makeAttempt = () =>
+		new rt.AssistantStreamAttempt(
+			agent.session.id,
+			++agent.assistantAttemptCounter,
+			() => ++agent.assistantStreamRevision,
+			turn,
+			step,
+			(frame) => {
+				agent.dispatch.emit("agent/assistant-stream", { frame });
+			},
+		);
+
+	let live = makeAttempt();
 
 	/*
 	 * 正文必须比工具卡片先落库（前端顺序才是「正文 → 卡片」）。
 	 * 但**时间戳**又必须在事件真正发生时落，否则 tool/call 与 tool/result 几乎同一时刻，
 	 * 前端算出来的「工具调用用时」永远是 0 秒。
-	 * 折中：一遇到第一个工具事件就先把手里的正文落成 assistant/message，随后立刻落工具事件。
+	 * 折中：一遇到工具事件就先把手里的正文落成 assistant/message，随后立刻落工具事件；
+	 * 若同一 step 内后续还有并行 tool-call、notice 或 final 补发正文，重新开一条 live attempt。
 	 */
 	let settled = false;
 	const settleAssistant = () => {
@@ -103,6 +107,19 @@ async function stepOnce(agent, decision, rt) {
 			if (!live.ended) live.abandon();
 			throw error;
 		}
+	};
+
+	const stream = {
+		ensureOpen() {
+			if (!settled) return false;
+			live = makeAttempt();
+			live.start();
+			settled = false;
+			return true;
+		},
+		push(frame) {
+			live.push(frame);
+		},
 	};
 
 	/** 已落库的工具调用：callId → 事件 seq（result 要引用它）。 */
@@ -148,7 +165,7 @@ async function stepOnce(agent, decision, rt) {
 	try {
 		live.start();
 		started = true;
-		continueTurn = await pump({ lab, live, tools, signal });
+		continueTurn = await pump({ lab, stream, tools, signal });
 		signal.throwIfAborted();
 	} catch (error) {
 		if (!started) throw asError(error);
@@ -208,18 +225,27 @@ async function stepOnce(agent, decision, rt) {
  * 把 mbot 事件摊进当前 step：正文/思考进流，工具事件排队，遇到下一步的
  * `llm_request` 就停。返回 true 表示「后面还有步骤」。
  */
-async function pump({ lab, live, tools, signal }) {
+async function pump({ lab, stream, tools, signal }) {
 	let nextIndex = 0;
 	let reasoningIndex;
 	let textIndex;
 	let sawContent = false;
-	/** toolCallId → { index, name, arguments } */
-	const toolBlocks = new Map();
+	let sawText = false;
+	let toolSeq = 0;
 	const calls = new Set();
 
+	const ensureStream = () => {
+		if (stream.ensureOpen()) {
+			nextIndex = 0;
+			reasoningIndex = undefined;
+			textIndex = undefined;
+		}
+	};
+
 	const openBlock = (blockType) => {
+		ensureStream();
 		const index = nextIndex++;
-		live.push({ type: "block-start", index, blockType });
+		stream.push({ type: "block-start", index, blockType });
 		return index;
 	};
 
@@ -250,23 +276,26 @@ async function pump({ lab, live, tools, signal }) {
 			}
 			case "reasoning": {
 				sawContent = true;
+				ensureStream();
 				if (reasoningIndex === undefined) reasoningIndex = openBlock("reasoning");
-				live.push({ type: "reasoning-delta", index: reasoningIndex, text: event.text });
+				stream.push({ type: "reasoning-delta", index: reasoningIndex, text: event.text });
 				break;
 			}
 			case "text": {
 				sawContent = true;
+				sawText = true;
+				ensureStream();
 				if (textIndex === undefined) textIndex = openBlock("text");
-				live.push({ type: "text-delta", index: textIndex, text: event.text });
+				stream.push({ type: "text-delta", index: textIndex, text: event.text });
 				break;
 			}
 			case "tool-call": {
 				sawContent = true;
-				const callId = event.callId || `mbot-call-${toolBlocks.size + 1}`;
+				toolSeq += 1;
+				const callId = event.callId || `mbot-call-${toolSeq}`;
 				const index = openBlock("tool-call");
-				toolBlocks.set(callId, { index, name: event.name, arguments: event.arguments });
 				calls.add(callId);
-				live.push({
+				stream.push({
 					type: "tool-call-delta",
 					index,
 					id: callId,
@@ -305,13 +334,24 @@ async function pump({ lab, live, tools, signal }) {
 			case "notice": {
 				/* 工作区切换之类的系统说明：当作一条独立正文 */
 				sawContent = true;
+				ensureStream();
 				if (textIndex === undefined) textIndex = openBlock("text");
-				live.push({ type: "text-delta", index: textIndex, text: `${event.text}\n\n` });
+				stream.push({ type: "text-delta", index: textIndex, text: `${event.text}\n\n` });
 				break;
 			}
 			case "final": {
-				if (lab.usage !== undefined) live.push({ type: "usage", usage: lab.usage });
-				live.push({ type: "finish", reason: { kind: "stop" } });
+				/*
+				 * daemon 在「思考模式 + 工具」下走非流式请求，正文不会有 assistant_delta，
+				 * 只在 final.result.output_text 里；这一步没流过正文时用它补上。
+				 */
+				const outputText = typeof event.result?.output_text === "string" ? event.result.output_text : "";
+				ensureStream();
+				if (!sawText && outputText.trim()) {
+					if (textIndex === undefined) textIndex = openBlock("text");
+					stream.push({ type: "text-delta", index: textIndex, text: outputText });
+				}
+				if (lab.usage !== undefined) stream.push({ type: "usage", usage: lab.usage });
+				stream.push({ type: "finish", reason: { kind: "stop" } });
 				return false;
 			}
 			default:

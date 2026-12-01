@@ -46,7 +46,12 @@ export class LabTurn {
 		if (current && current.turn === turn && !current.closed && !current.finished) return current;
 		if (current) current.close("回合结束/换代");
 		const next = new LabTurn(agent, turn, signal, decision);
-		await next.open();
+		try {
+			await next.open();
+		} catch (error) {
+			next.close("open 失败");
+			throw error;
+		}
 		ACTIVE.set(agent, next);
 		return next;
 	}
@@ -98,32 +103,41 @@ export class LabTurn {
 		this.iterator = toLabEvents(frames)[Symbol.asyncIterator]();
 	}
 
-	/** 工作区：daemon 侧已经在这个路径就跳过，否则 `remote_workspace_use`。 */
+	/**
+	 * 工作区：显式绑定 / 会话所在 DSH 工作区 → daemon 的远程绑定。
+	 * 已经绑在同一台机器同一路径就跳过；落在本机工作区时释放残留的远程绑定。
+	 */
 	async #ensureWorkspace() {
-		/* 会话级三层选择（机器/proj/目录）优先于环境变量里的默认值 */
 		let selection = null;
 		try {
-			selection = resolveSessionWorkspace(this.agent.session.id);
+			selection = resolveSessionWorkspace(this.agent.session.id, this.agent.session.header?.cwd);
 		} catch (error) {
 			throw new MbotError(`工作区配置有问题：${String(error?.message || error)}`, { code: "WORKSPACE_INVALID" });
 		}
 		const workspace = selection
 			? { login: selection.login, path: selection.root }
 			: this.config.workspace;
-		if (!workspace || !workspace.login) return;
+		if (!workspace) return;
+		if (!workspace.login) {
+			await this.#releaseRemoteWorkspace();
+			return;
+		}
 		try {
 			const status = await this.link.request(
 				"remote_workspace_status",
 				{ client_id: this.clientId },
 				{ timeoutMs: 20_000 },
 			);
+			const state = status?.state;
 			const active = status?.active === true && status?.worker_online === true;
-			const resolved = status?.state?.resolved_path;
-			if (active && resolved === workspace.path) return;
+			const samePath = state?.resolved_path === workspace.path || state?.requested_path === workspace.path;
+			if (active && state?.login === workspace.login && samePath) return;
+			/* 切换时 daemon 会给远端挂默认 MCP，单个 MCP 超时就要 30s+，整体实测 39s */
+			this.#log(`切换工作区 → ${workspace.login}:${workspace.path}`);
 			const used = await this.link.request(
 				"remote_workspace_use",
 				{ client_id: this.clientId, login: workspace.login, path: workspace.path, profile: "dev" },
-				{ timeoutMs: 30_000 },
+				{ timeoutMs: 180_000 },
 			);
 			if (used && used.ok === false) {
 				throw new MbotError(`${workspace.login} 拒绝了工作区 ${workspace.path}`, { code: "MBOT_WORKSPACE" });
@@ -131,9 +145,23 @@ export class LabTurn {
 		} catch (error) {
 			if (error instanceof MbotError && error.code === "MBOT_WORKSPACE") throw error;
 			throw new MbotError(
-				`${workspace.login} 离线或工作区不可用（${workspace.path}）`,
+				`${workspace.login} 离线或工作区不可用（${workspace.path}）：${String(error?.message || error)}`,
 				{ code: "MBOT_WORKER_OFFLINE", info: { cause: String(error?.message || error) } },
 			);
+		}
+	}
+
+	async #releaseRemoteWorkspace() {
+		try {
+			const status = await this.link.request(
+				"remote_workspace_status",
+				{ client_id: this.clientId },
+				{ timeoutMs: 20_000 },
+			);
+			if (status?.active !== true) return;
+			await this.link.request("remote_workspace_release", { client_id: this.clientId }, { timeoutMs: 30_000 });
+		} catch (error) {
+			throw new MbotError(`释放远程工作区失败：${String(error?.message || error)}`, { code: "MBOT_WORKSPACE" });
 		}
 	}
 
@@ -258,7 +286,13 @@ export function usageDelta(before, after) {
 		const base = Number(start[key]);
 		return Number.isFinite(base) ? Math.max(0, value - base) : Math.max(0, value);
 	};
-	const inputRaw = diff("prompt_cache_miss_tokens") ?? diff("prompt_tokens");
+	const miss = diff("prompt_cache_miss_tokens");
+	const cached = diff("prompt_cache_hit_tokens");
+	const prompt = diff("prompt_tokens");
+	const inputRaw =
+		miss !== null && (miss > 0 || (cached !== null && cached > 0))
+			? miss
+			: prompt;
 	const output = diff("completion_tokens");
 	if (inputRaw === null && output === null) return undefined;
 	if ((inputRaw ?? 0) + (output ?? 0) === 0) return undefined;
@@ -268,7 +302,6 @@ export function usageDelta(before, after) {
 	};
 	const total = diff("total_tokens");
 	if (total !== null) usage.totalTokens = total;
-	const cached = diff("prompt_cache_hit_tokens");
 	if (cached !== null) usage.cacheReadTokens = cached;
 	const reasoningRaw = after.completion_tokens_details?.reasoning_tokens;
 	if (Number.isFinite(reasoningRaw)) usage.reasoningTokens = Math.max(0, Number(reasoningRaw));

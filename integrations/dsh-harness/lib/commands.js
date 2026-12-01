@@ -141,11 +141,13 @@ export function apply(ctx) {
 			if (!proj) {
 				return { kind: "error", text: `机器 ${machine.name} 没有 proj ${projName}（已有：${machine.projs.map((p) => p.name).join(", ")}）` };
 			}
+			const prevBinding = getBinding(sessionId);
 			setBinding(sessionId, { machine: machine.name, proj: projName, dir, legacyPath: "" });
 			try {
 				const selection = resolveSessionWorkspace(sessionId);
 				return { kind: "success", text: `已切到 ${describeSelection(selection)}` };
 			} catch (error) {
+				if (prevBinding) setBinding(sessionId, prevBinding);
 				return { kind: "error", text: String(error?.message || error) };
 			}
 		},
@@ -157,17 +159,18 @@ export function apply(ctx) {
 		description: "查看当前会话的机器 / proj / 目录与解析出的绝对路径",
 		handler: ({ agent }) => {
 			const sessionId = agent.session.id;
+			const cwd = agent.session.header?.cwd;
 			const binding = getBinding(sessionId);
 			let selection = null;
 			let resolutionError = "";
 			try {
-				selection = resolveSessionWorkspace(sessionId);
+				selection = resolveSessionWorkspace(sessionId, cwd);
 			} catch (error) {
 				resolutionError = String(error?.message || error);
 			}
 			const lines = [`会话：${sessionId}`];
 			if (!binding) {
-				lines.push("绑定：未设置（回落到环境变量 LAB_MBOT_WORKSPACE / daemon 本机）");
+				lines.push(`绑定：未设置（按会话工作区目录 ${cwd || "?"} 解析；匹配不到就用 LAB_MBOT_WORKSPACE / daemon 本机）`);
 			} else {
 				lines.push(
 					`绑定：机器=${binding.machine || "?"} · proj=${binding.proj || "（默认）"} · 目录=${binding.dir || "（默认）"}` +

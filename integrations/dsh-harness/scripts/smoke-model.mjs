@@ -4,8 +4,8 @@
  *
  *   node scripts/smoke-model.mjs
  *
- * 用一个临时 DSH_HOME，跑一遍：模板生成、旧格式迁移、proj 解析、
- * 越界拦截、新增 proj。不依赖 daemon。
+ * 用一个临时 DSH_HOME / HOME，跑一遍：模板生成、旧格式迁移、proj 解析、
+ * 越界拦截、新增 proj、按 DSH 工作区目录解析。不依赖 daemon。
  */
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 const home = mkdtempSync(join(tmpdir(), "lab-model-"));
 process.env.DSH_HOME = home;
+process.env.HOME = home;
 
 const model = await import("../lib/lab/workspace-model.js");
 
@@ -23,10 +24,23 @@ function check(label, condition, extra) {
 	console.log(`${ok ? "✓" : "✗"} ${label}${extra ? ` · ${extra}` : ""}`);
 }
 
-/* 1. 首次运行写模板 */
+/* 1. 首次运行写模板：只有本机 */
 const initial = model.listMachines();
-check("首次运行生成机器模板", initial.machines.length >= 4, initial.machines.map((m) => m.name).join(","));
-check("默认机器存在", initial.machines.some((m) => m.name === initial.default_machine), initial.default_machine);
+check("首次运行生成本机模板", initial.machines.length === 1 && initial.machines[0].login === "", initial.machines.map((m) => m.name).join(","));
+check("默认机器是本机", initial.default_machine === "local", initial.default_machine);
+
+const localHome = join(home, "localhome");
+writeFileSync(
+	model.machinesPath(),
+	JSON.stringify({
+		default_machine: "local",
+		machines: {
+			sii2: { login: "sii2", default_proj: "root", projs: { root: { path: "/root" }, tmp: { path: "/tmp" } } },
+			macbook: { login: "macbook", default_proj: "home", projs: { home: { path: "~" } } },
+			local: { login: "", default_proj: "home", projs: { home: { path: localHome } } },
+		},
+	}),
+);
 
 /* 2. 显式三层 */
 model.setBinding("s-model", { machine: "sii2", proj: "root", dir: "train/exp1" });
@@ -39,7 +53,7 @@ model.setBinding("s-legacy", { machine: "sii2", proj: "", dir: "", legacyPath: "
 const legacy = model.resolveSessionWorkspace("s-legacy");
 check("legacy 绝对路径优先", legacy?.root === "/tmp" && legacy?.source === "legacy", `${legacy?.root}/${legacy?.source}`);
 
-/* 4. 更早的字符串格式迁移 */
+/* 4. 更早的字符串格式迁移（写的是绑定文件，后面的绑定会重新写回） */
 writeFileSync(join(home, "lab-mbot-workspaces.json"), JSON.stringify({ "s-string": "sii2:/somewhere/else" }));
 const migrated = model.resolveSessionWorkspace("s-string");
 check("字符串格式自动迁移", migrated?.root === "/somewhere/else", migrated?.root);
@@ -69,6 +83,31 @@ check("未知机器按 legacy 兜底", unknown?.root === "/data/x", unknown?.roo
 /* 8. 根路径越界判断 */
 check("isInsideRoot 正例", model.isInsideRoot("/root/train", "/root/train/a/b") === true);
 check("isInsideRoot 反例", model.isInsideRoot("/root/train", "/root/train2/a") === false);
+
+/* 9. 按 DSH 工作区目录解析 */
+const mnt = join(home, "mnt");
+check("远端工作区路径", model.workspacePathOf({ name: "sii2", login: "sii2" }, { name: "root", path: "/root" }) === join(mnt, "sii2", "root"));
+
+const remoteRoot = model.resolveCwdWorkspace(join(mnt, "sii2", "root"));
+check("远端 proj 根目录 → login + proj.path", remoteRoot?.login === "sii2" && remoteRoot?.root === "/root", `${remoteRoot?.login} ${remoteRoot?.root}`);
+
+const remoteSub = model.resolveCwdWorkspace(join(mnt, "sii2", "root", "train", "a"));
+check("远端子目录拼到 proj.path 下", remoteSub?.root === "/root/train/a", remoteSub?.root);
+
+const tilde = model.resolveCwdWorkspace(join(mnt, "macbook", "home", "code"));
+check("~ 路径的 proj 也能拼子目录", tilde?.login === "macbook" && tilde?.root === "~/code", `${tilde?.login} ${tilde?.root}`);
+
+const local = model.resolveCwdWorkspace(join(localHome, "proj"));
+check("本机工作区 → 空 login", local?.login === "" && local?.root === join(localHome, "proj"), `${local?.login} ${local?.root}`);
+
+check("不匹配任何 proj → null", model.resolveCwdWorkspace("/elsewhere/x") === null);
+check("同前缀不同目录不误判", model.resolveCwdWorkspace(join(mnt, "sii2", "rootx")) === null);
+
+const viaCwd = model.resolveSessionWorkspace("s-no-binding", join(mnt, "sii2", "tmp"));
+check("无绑定时用会话工作区目录", viaCwd?.root === "/tmp" && viaCwd?.source === "cwd", `${viaCwd?.root}/${viaCwd?.source}`);
+
+const bindingWins = model.resolveSessionWorkspace("s-new", join(mnt, "sii2", "tmp"));
+check("显式绑定优先于工作区目录", bindingWins?.root === "/root/exp/0712", bindingWins?.root);
 
 rmSync(home, { recursive: true, force: true });
 console.log(failures === 0 ? "\n全部通过" : `\n${failures} 项失败`);

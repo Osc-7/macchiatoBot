@@ -127,6 +127,10 @@ def _workspace_frontend_user_for_automation_task(
     ensure_workspace_owner_layout 校验失败）。此时工作区固定为 ``cron/_automation``，不按 job 名分目录。
     """
     ro = (raw_owner or "").strip()
+    if ro.startswith("p_"):
+        return "principal", ro
+    if ro.startswith("s_"):
+        return "space", ro
     if ro and ":" in ro:
         ms, mu = ro.split(":", 1)
         ms, mu = ms.strip(), mu.strip()
@@ -464,20 +468,38 @@ async def _consume_loop(
                 mo = str(task.metadata.get("memory_owner") or "").strip()
                 if mo:
                     req_meta["memory_owner"] = mo
-                    # Prefer Principal.memory_dir so cron writes the same tree as chat Threads.
+                    # Prefer Principal/Space memory_dir + os_user so cron uses the exact same tree & Linux user as chat Threads.
                     try:
+                        from system.automation.auth.store import (
+                            AuthStore,
+                            default_auth_db_path,
+                        )
                         from system.automation.cron_thread_notify import (
                             resolve_principal_for_memory_owner,
                         )
 
                         principal = resolve_principal_for_memory_owner(mo)
-                        if principal is not None and (principal.memory_dir or "").strip():
-                            req_meta["_memory_owner_dir"] = str(
-                                principal.memory_dir
+                        if principal is not None:
+                            if (principal.memory_dir or "").strip():
+                                req_meta["_memory_owner_dir"] = str(
+                                    principal.memory_dir
+                                ).strip()
+                            owner_os_user = str(
+                                getattr(principal, "os_user", "") or ""
                             ).strip()
+                            if not owner_os_user and hasattr(principal, "principal_id"):
+                                auth_s = AuthStore(default_auth_db_path())
+                                try:
+                                    owner_os_user = auth_s.resolve_principal_os_user(
+                                        principal
+                                    )
+                                finally:
+                                    auth_s.close()
+                            if owner_os_user:
+                                req_meta["_principal_os_user"] = owner_os_user
                     except Exception:
                         logger.debug(
-                            "consume: principal memory_dir resolve skipped task_id=%s",
+                            "consume: principal identity resolve skipped task_id=%s",
                             task.task_id,
                             exc_info=True,
                         )
@@ -497,21 +519,102 @@ async def _consume_loop(
                 )
                 if resolved_chat_id:
                     req_meta["feishu_chat_id"] = resolved_chat_id
-            request = KernelRequest.create(
-                text=task.instruction,
-                session_id=task.session_id,
-                frontend_id=frontend_id,
-                metadata=req_meta,
-                profile=profile,
+            # If this cron task opened a child Thread (thread:<owner>:<tid>), execute via
+            # ThreadCoordinator so its turn events & checkpoint commit atomically to threads.db.
+            run_result = None
+            from system.automation.thread_session import (
+                get_thread_coordinator,
+                get_thread_store_for,
+                parse_thread_session_id,
             )
-            handle = await scheduler.submit(request)
-            logger.info(
-                "consume: awaiting kernel task_id=%s request_id=%s session_id=%s",
-                task.task_id,
-                handle.request_id,
-                task.session_id,
-            )
-            run_result = await handle
+
+            parsed_cron_thread = parse_thread_session_id(task.session_id)
+            if parsed_cron_thread is not None:
+                c_owner, c_tid = parsed_cron_thread
+                c_coord = get_thread_coordinator()
+                c_store_for = get_thread_store_for()
+                c_store = None
+                if c_coord is not None and c_store_for is not None:
+                    try:
+                        c_store = c_store_for(c_owner)
+                    except Exception:
+                        c_store = None
+                if c_coord is not None and c_store is not None:
+                    from agent_core.thread.models import TurnInput
+                    from system.automation.thread_coordinator import CommitPayload
+
+                    run_result_holder: list[Any] = []
+
+                    async def _cron_thread_runner(record: Any, base_seq: int) -> CommitPayload:
+                        commit_sink: list[CommitPayload] = []
+                        t_meta = {
+                            **req_meta,
+                            "_thread_store": c_store,
+                            "_thread_id": c_tid,
+                            "_thread_owner_ref": c_owner,
+                            "_thread_turn_id": record.turn_id,
+                            "_thread_base_seq": base_seq,
+                            "_thread_channel_id": "cron",
+                            "_thread_commit_sink": commit_sink,
+                        }
+                        req = KernelRequest.create(
+                            text=task.instruction,
+                            session_id=task.session_id,
+                            frontend_id=frontend_id,
+                            metadata=t_meta,
+                            profile=profile,
+                        )
+                        h = await scheduler.submit(req)
+                        logger.info(
+                            "consume: awaiting kernel (thread) task_id=%s request_id=%s session_id=%s",
+                            task.task_id,
+                            h.request_id,
+                            task.session_id,
+                        )
+                        res = await h
+                        run_result_holder.append(res)
+                        payload = commit_sink[-1] if commit_sink else None
+                        if not isinstance(payload, CommitPayload):
+                            from agent_core.thread.models import ThreadCheckpoint
+
+                            payload = CommitPayload(
+                                events=[],
+                                checkpoint=ThreadCheckpoint(
+                                    thread_id=c_tid, upto_seq=base_seq
+                                ),
+                                output_text=getattr(res, "output_text", "") or "",
+                            )
+                        return payload
+
+                    await c_coord.submit(
+                        c_store,
+                        c_tid,
+                        TurnInput(text=task.instruction, metadata={"cron_job": task.source}),
+                        _cron_thread_runner,
+                        kind="system",
+                        channel_id="cron",
+                        endpoint_id=task.source,
+                        author_ref=c_owner,
+                    )
+                    if run_result_holder:
+                        run_result = run_result_holder[-1]
+
+            if run_result is None:
+                request = KernelRequest.create(
+                    text=task.instruction,
+                    session_id=task.session_id,
+                    frontend_id=frontend_id,
+                    metadata=req_meta,
+                    profile=profile,
+                )
+                handle = await scheduler.submit(request)
+                logger.info(
+                    "consume: awaiting kernel task_id=%s request_id=%s session_id=%s",
+                    task.task_id,
+                    handle.request_id,
+                    task.session_id,
+                )
+                run_result = await handle
             result = run_result.output_text
             op_ok, op_problems = task_logger.evaluate_required_operations()
             if op_ok:

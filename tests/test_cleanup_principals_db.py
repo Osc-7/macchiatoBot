@@ -18,11 +18,16 @@ def _seed_polluted_auth_db(tmp_path: Path) -> tuple[Path, Path, str, str]:
     db_path = tmp_path / "principals.db"
     auth = AuthStore(str(db_path))
 
-    # 1. Noise principals
+    # 1. Noise principals (cron + subagent + cli flag; shuiyuan users are real Principals and preserved)
     auth.ensure_principal(
         display_name="sub",
         memory_dir=str(tmp_path / "sub"),
         legacy_key="subagent:abc",
+    )
+    auth.ensure_principal(
+        display_name="cron",
+        memory_dir=str(tmp_path / "cron"),
+        legacy_key="cron:daily",
     )
     auth.ensure_principal(
         display_name="sy",
@@ -111,7 +116,8 @@ def test_cleanup_principals_db_dry_run_and_apply(tmp_path: Path) -> None:
     check = AuthStore(str(db_path))
     try:
         assert check.get_principal_by_legacy("subagent:abc") is None
-        assert check.get_principal_by_legacy("shuiyuan:u1") is None
+        assert check.get_principal_by_legacy("cron:daily") is None
+        assert check.get_principal_by_legacy("shuiyuan:u1") is not None
         assert check.get_principal_by_legacy("cli:--help") is None
         assert check.get_principal_by_legacy("feishu:oc_grp1") is None
 

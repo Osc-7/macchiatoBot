@@ -33,6 +33,8 @@ _CHANNEL_HOME_TITLE = {
     "cli": "CLI",
     "feishu": "飞书",
     "dsh": "DSH",
+    "shuiyuan": "水源",
+    "web": "Web",
 }
 
 
@@ -71,7 +73,24 @@ class AgentEndpoint:
         self._runner = runner
         self.core_acquires = 0
 
+    @staticmethod
+    def _default_memory_base_dir() -> str:
+        import os
+        from pathlib import Path
+
+        test_dir = os.environ.get("SCHEDULE_AGENT_TEST_DATA_DIR", "").strip()
+        if test_dir:
+            return str(Path(test_dir) / "memory")
+        try:
+            from agent_core.config import get_config
+
+            return get_config().memory.memory_base_dir or "data/memory"
+        except Exception:
+            return "data/memory"
+
     def _ensure_group_space(self, channel_id: str, chat_id: str):
+        from pathlib import Path
+
         from agent_core.agent.memory_paths import validate_logic_namespace_segment
 
         ch = (channel_id or "").strip()
@@ -84,21 +103,7 @@ class AgentEndpoint:
         space = self._auth.get_space_by_external(ch, cid)
         if space is not None:
             return space
-        import os
-        from pathlib import Path
-
-        test_dir = os.environ.get("SCHEDULE_AGENT_TEST_DATA_DIR", "").strip()
-        if test_dir:
-            base_dir = str(Path(test_dir) / "memory")
-        else:
-            try:
-                from agent_core.config import get_config
-
-                base_dir = get_config().memory.memory_base_dir or "data/memory"
-            except Exception:
-                base_dir = "data/memory"
-
-        memory_dir = Path(base_dir) / ch / cid
+        memory_dir = Path(self._default_memory_base_dir()) / ch / cid
         memory_dir.mkdir(parents=True, exist_ok=True)
         return self._auth.ensure_space(
             channel_id=ch,
@@ -106,11 +111,132 @@ class AgentEndpoint:
             memory_dir=str(memory_dir),
         )
 
+    def _ensure_shuiyuan_principal(self, username: str):
+        """Provision or fetch an isolated ``role='user'`` Principal for a Shuiyuan user."""
+        from pathlib import Path
+
+        from agent_core.agent.memory_paths import validate_logic_namespace_segment
+        from agent_core.bash_os_user import canonical_principal_os_user
+
+        uname = (username or "").strip()
+        try:
+            validate_logic_namespace_segment(uname, what="shuiyuan_username")
+        except ValueError as exc:
+            raise AuthError(f"非法水源用户名: {uname}") from exc
+        binding = self._auth.find_binding("shuiyuan", uname)
+        if binding is not None:
+            return self._require_principal(binding.principal_id), binding
+
+        legacy_key = f"shuiyuan:{uname}"
+        existing = self._auth.get_principal_by_legacy(legacy_key)
+        if existing is not None and existing.status == "active":
+            os_user = self._auth.resolve_principal_os_user(existing)
+            if not existing.os_user:
+                existing = self._auth.set_principal_os_user(
+                    existing.principal_id, os_user
+                ) or existing
+            binding = self._auth.bind_login(
+                principal_id=existing.principal_id,
+                channel_id="shuiyuan",
+                external_id=uname,
+            )
+            return existing, binding
+
+        memory_dir = Path(self._default_memory_base_dir()) / "shuiyuan" / uname
+        memory_dir.mkdir(parents=True, exist_ok=True)
+        principal = self._auth.ensure_principal(
+            display_name=f"shuiyuan:{uname}",
+            memory_dir=str(memory_dir),
+            os_user=None,
+            role="user",
+            legacy_key=legacy_key,
+        )
+        os_user = canonical_principal_os_user(principal.principal_id)
+        principal = (
+            self._auth.set_principal_os_user(principal.principal_id, os_user)
+            or principal
+        )
+        binding = self._auth.bind_login(
+            principal_id=principal.principal_id,
+            channel_id="shuiyuan",
+            external_id=uname,
+        )
+        return principal, binding
+
+    def _ensure_web_principal(
+        self,
+        username: str,
+        *,
+        is_admin_hint: bool = False,
+        peer_uid: int | None = None,
+        host_id: str = "local",
+    ):
+        """Provision or fetch a Principal for an authenticated Dashboard web user."""
+        from pathlib import Path
+
+        from agent_core.agent.memory_paths import validate_logic_namespace_segment
+        from agent_core.bash_os_user import canonical_principal_os_user
+
+        uname = (username or "").strip()
+        try:
+            validate_logic_namespace_segment(uname, what="web_username")
+        except ValueError as exc:
+            raise AuthError(f"非法 Dashboard 用户名: {uname}") from exc
+
+        binding = self._auth.find_binding("web", uname)
+        if binding is not None:
+            return self._require_principal(binding.principal_id), binding
+
+        if is_admin_hint:
+            # Prefer binding web admin to the existing active admin Principal (shared Threads/memory).
+            admin_principal = None
+            if peer_uid is not None:
+                cli_binding = self._auth.find_binding("cli", f"{host_id}:{peer_uid}")
+                if cli_binding is not None:
+                    cand = self._auth.get_principal(cli_binding.principal_id)
+                    if cand is not None and cand.status == "active" and cand.role == "admin":
+                        admin_principal = cand
+            if admin_principal is None:
+                row = self._auth._conn.execute(
+                    "SELECT principal_id FROM principals WHERE status='active' AND role='admin' ORDER BY created_at ASC LIMIT 1"
+                ).fetchone()
+                if row is not None:
+                    admin_principal = self._auth.get_principal(str(row["principal_id"]))
+            if admin_principal is not None:
+                binding = self._auth.bind_login(
+                    principal_id=admin_principal.principal_id,
+                    channel_id="web",
+                    external_id=uname,
+                )
+                return admin_principal, binding
+
+        memory_dir = Path(self._default_memory_base_dir()) / "web" / uname
+        memory_dir.mkdir(parents=True, exist_ok=True)
+        role = "admin" if is_admin_hint else "user"
+        principal = self._auth.ensure_principal(
+            display_name=f"web:{uname}",
+            memory_dir=str(memory_dir),
+            os_user=None,
+            role=role,
+            legacy_key=f"web:{uname}",
+        )
+        os_user = canonical_principal_os_user(principal.principal_id)
+        principal = (
+            self._auth.set_principal_os_user(principal.principal_id, os_user)
+            or principal
+        )
+        binding = self._auth.bind_login(
+            principal_id=principal.principal_id,
+            channel_id="web",
+            external_id=uname,
+        )
+        return principal, binding
+
     def hello(self, hello: ChannelHello) -> ChannelSession:
         import os
 
         channel = (hello.channel_id or "").strip()
-        if channel in {"feishu", "dsh"}:
+        if channel in {"feishu", "dsh", "shuiyuan", "web"}:
             trusted_peer = hello.peer_uid is None or hello.peer_uid in {
                 0,
                 os.getuid(),
@@ -155,6 +281,91 @@ class AgentEndpoint:
                 os_user=self._auth.resolve_principal_os_user(principal),
                 memory_dir=principal.memory_dir,
                 thread_scope_id=external_id,
+            )
+        if session.channel_id == "shuiyuan":
+            if identity is None or not (identity.external_id or "").strip():
+                raise AuthRequired("缺少水源用户名")
+            if (identity.channel_id or "").strip() != "shuiyuan":
+                raise AuthError("身份频道与连接频道不匹配")
+            uname = identity.external_id.strip()
+            principal, binding = self._ensure_shuiyuan_principal(uname)
+            live_endpoint = (identity.endpoint_id or "").strip() or uname
+            return AuthContext(
+                principal_id=principal.principal_id,
+                owner_ref=principal.principal_id,
+                channel_id="shuiyuan",
+                endpoint_id=live_endpoint,
+                binding_id=binding.binding_id,
+                role="user",
+                author_ref=principal.principal_id,
+                os_user=self._auth.resolve_principal_os_user(principal),
+                memory_dir=principal.memory_dir,
+                thread_scope_id=uname,
+            )
+        if session.channel_id == "dsh":
+            ext = (identity.external_id if identity is not None else "").strip()
+            if identity is not None and (identity.channel_id or "").strip() != "dsh":
+                raise AuthError("身份频道与连接频道不匹配")
+            binding = self._auth.find_binding("dsh", ext) if ext else None
+            if binding is None and session.peer_uid is not None:
+                cli_ext = f"{session.host_id}:{session.peer_uid}"
+                binding = self._auth.find_binding("cli", cli_ext)
+                if not ext:
+                    ext = cli_ext
+            if binding is None:
+                raise AuthRequired("未登录")
+            principal = self._require_principal(binding.principal_id)
+            scope = ext or f"{session.host_id}:{session.peer_uid or 'local'}"
+            live_endpoint = (
+                (identity.endpoint_id if identity is not None else "").strip()
+                or (session.endpoint_id or "").strip()
+                or scope
+            )
+            return AuthContext(
+                principal_id=principal.principal_id,
+                owner_ref=principal.principal_id,
+                channel_id="dsh",
+                endpoint_id=live_endpoint,
+                binding_id=binding.binding_id,
+                role=principal.role,
+                author_ref=principal.principal_id,
+                os_user=self._auth.resolve_principal_os_user(principal),
+                memory_dir=principal.memory_dir,
+                thread_scope_id=scope,
+            )
+        if session.channel_id == "web":
+            if identity is None or not (identity.external_id or "").strip():
+                raise AuthRequired("未登录")
+            if (identity.channel_id or "").strip() != "web":
+                raise AuthError("身份频道与连接频道不匹配")
+            uname = identity.external_id.strip()
+            meta = dict(getattr(identity, "metadata", None) or {})
+            is_admin_hint = (
+                str(meta.get("dashboard_role") or "").strip().lower() == "admin"
+                or uname == "admin"
+            )
+            principal, binding = self._ensure_web_principal(
+                uname,
+                is_admin_hint=is_admin_hint,
+                peer_uid=session.peer_uid,
+                host_id=session.host_id,
+            )
+            live_endpoint = (
+                (identity.endpoint_id or "").strip()
+                or (session.endpoint_id or "").strip()
+                or uname
+            )
+            return AuthContext(
+                principal_id=principal.principal_id,
+                owner_ref=principal.principal_id,
+                channel_id="web",
+                endpoint_id=live_endpoint,
+                binding_id=binding.binding_id,
+                role=principal.role,
+                author_ref=principal.principal_id,
+                os_user=self._auth.resolve_principal_os_user(principal),
+                memory_dir=principal.memory_dir,
+                thread_scope_id=uname,
             )
         if identity is None:
             raise AuthRequired("未登录")
@@ -306,6 +517,43 @@ class AgentEndpoint:
             }
             for item in store.list_threads(limit=limit)
         ]
+
+    def list_messages(
+        self, auth: AuthContext, thread_id: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        """Return visible user/assistant chat messages from an owned Thread."""
+        store = self._store_for(auth.owner_ref)
+        tid = (thread_id or "").strip() or self.existing_chat_thread(auth) or ""
+        if not tid:
+            return []
+        meta = store.get_thread(tid)
+        if meta is None:
+            raise AuthError("THREAD_FORBIDDEN")
+        events = store.read_events(tid, after_seq=0)
+        rows: list[dict[str, Any]] = []
+        for ev in events:
+            if ev.kind == "user_message":
+                text = str(ev.payload.get("text") or "")
+                rows.append(
+                    {
+                        "seq": ev.seq,
+                        "role": "user",
+                        "content": text,
+                        "timestamp": ev.created_at,
+                    }
+                )
+            elif ev.kind == "assistant_message":
+                text = str(ev.payload.get("text") or "")
+                rows.append(
+                    {
+                        "seq": ev.seq,
+                        "role": "assistant",
+                        "content": text,
+                        "timestamp": ev.created_at,
+                    }
+                )
+        cap = max(1, min(1000, int(limit or 100)))
+        return rows[-cap:]
 
     def active_thread(self, auth: AuthContext) -> str | None:
         """Thread currently selected on this entry (override or entry home)."""

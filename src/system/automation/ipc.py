@@ -723,8 +723,6 @@ class AutomationIPCServer:
             if verification_token:
                 self._auth_store.set_channel_token("feishu", verification_token)
             else:
-                # 长连接模式可能不配置 verification_token。若数据库里还没有预置凭证，
-                # 自动生成仅 root 与部署用户可读的 0600 本地 IPC 渠道密钥，兼容 --automation-root。
                 local_tok = resolve_local_channel_ipc_token(
                     "feishu",
                     auth_db_path=auth_db_path,
@@ -732,8 +730,24 @@ class AutomationIPCServer:
                 )
                 if local_tok:
                     self._auth_store.set_channel_token("feishu", local_tok)
+
+            for local_channel in ("shuiyuan", "dsh", "web"):
+                env_key = f"MACCHIATO_{local_channel.upper()}_IPC_TOKEN"
+                env_tok = os.environ.get(env_key, "").strip()
+                if env_tok:
+                    self._auth_store.set_channel_token(local_channel, env_tok)
+                    continue
+                local_tok = resolve_local_channel_ipc_token(
+                    local_channel,
+                    auth_db_path=auth_db_path,
+                    create_if_missing=not self._auth_store.has_channel_token(
+                        local_channel
+                    ),
+                )
+                if local_tok:
+                    self._auth_store.set_channel_token(local_channel, local_tok)
         except Exception:
-            logger.debug("failed to initialize feishu channel token", exc_info=True)
+            logger.debug("failed to initialize local channel tokens", exc_info=True)
 
         def store_for(owner_ref: str) -> ThreadStore:
             ref = (owner_ref or "").strip()
@@ -1165,11 +1179,19 @@ class AutomationIPCServer:
         if method == "thread_login":
             identity = None
             if session.channel_id != "cli":
+                raw_meta = params.get("metadata")
+                ext_meta = (
+                    {str(k): str(v) for k, v in raw_meta.items() if v is not None}
+                    if isinstance(raw_meta, dict)
+                    else {}
+                )
                 identity = ExternalIdentity(
                     channel_id=session.channel_id,
                     external_id=str(params.get("external_id") or ""),
                     chat_id=params.get("chat_id"),
                     chat_type=str(params.get("chat_type") or "p2p"),
+                    endpoint_id=str(params.get("endpoint_id") or session.endpoint_id or ""),
+                    metadata=ext_meta,
                 )
             auth = endpoint.authenticate(session, identity)
             self._auth_contexts.pop(client_id, None)
@@ -1205,6 +1227,25 @@ class AutomationIPCServer:
                 except (TypeError, ValueError):
                     limit = 20
             return {"threads": endpoint.list_threads(auth, limit=limit)}
+        if method == "thread_history":
+            raw_limit = params.get("limit")
+            limit = 100
+            if raw_limit is not None:
+                try:
+                    limit = max(1, min(1000, int(raw_limit)))
+                except (TypeError, ValueError):
+                    limit = 100
+            raw_tid = params.get("thread_id")
+            tid = str(raw_tid).strip() if raw_tid is not None else None
+            if tid and tid.startswith("thread:"):
+                parts = tid.split(":", 2)
+                if len(parts) == 3:
+                    tid = parts[2]
+            return {
+                "messages": endpoint.list_messages(
+                    auth, thread_id=tid or None, limit=limit
+                )
+            }
         if method == "thread_switch":
             thread_id = endpoint.switch_thread(auth, str(params.get("thread_id") or ""))
             return {"thread_id": thread_id}
@@ -1277,6 +1318,7 @@ class AutomationIPCServer:
             "hello",
             "thread_login",
             "thread_list",
+            "thread_history",
             "thread_switch",
             "thread_new",
             "thread_follow",
@@ -2102,34 +2144,54 @@ class AutomationIPCClient:
         return None
 
     @staticmethod
-    def _resolve_feishu_channel_token(
+    def _resolve_channel_token(
+        channel: str,
+        *,
         explicit_token: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[str]:
+        ch = (channel or "").strip().lower()
         meta = metadata or {}
-        token = (
-            explicit_token
-            or meta.get("channel_token")
-            or meta.get("feishu_channel_token")
-            or os.environ.get("FEISHU_VERIFICATION_TOKEN")
-        )
-        if not token:
-            try:
-                from agent_core.config import get_config
+        if ch == "feishu":
+            token = (
+                explicit_token
+                or meta.get("channel_token")
+                or meta.get("feishu_channel_token")
+                or os.environ.get("FEISHU_VERIFICATION_TOKEN")
+            )
+            if not token:
+                try:
+                    from agent_core.config import get_config
 
-                token = getattr(get_config().feishu, "verification_token", None)
-            except Exception:
-                token = None
-        if not token:
+                    token = getattr(get_config().feishu, "verification_token", None)
+                except Exception:
+                    token = None
+        else:
+            env_key = f"MACCHIATO_{ch.upper()}_IPC_TOKEN"
+            token = (
+                explicit_token
+                or meta.get("channel_token")
+                or os.environ.get(env_key)
+            )
+        if not token and ch in {"feishu", "shuiyuan", "dsh", "web"}:
             try:
                 from system.automation.auth.store import (
                     resolve_local_channel_ipc_token,
                 )
 
-                token = resolve_local_channel_ipc_token("feishu")
+                token = resolve_local_channel_ipc_token(ch)
             except Exception:
                 token = None
         return str(token).strip() or None
+
+    @staticmethod
+    def _resolve_feishu_channel_token(
+        explicit_token: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        return AutomationIPCClient._resolve_channel_token(
+            "feishu", explicit_token=explicit_token, metadata=metadata
+        )
 
     async def connect(self) -> None:
         # Binding lives in AuthStore; hydrate the in-memory Endpoint session BEFORE
@@ -2166,18 +2228,25 @@ class AutomationIPCClient:
         self._thread_endpoint_ready = True
         return result
 
-    async def thread_list(self) -> Dict[str, Any]:
+    async def thread_list(self, *, limit: int = 20) -> Dict[str, Any]:
         await self._require_thread_endpoint()
-        return await self._thread_request("thread_list", {})
+        return await self._thread_request("thread_list", {"limit": limit})
+
+    async def thread_history(
+        self, thread_id: Optional[str] = None, *, limit: int = 100
+    ) -> list[Dict[str, Any]]:
+        await self._require_thread_endpoint()
+        params: Dict[str, Any] = {"limit": limit}
+        if thread_id:
+            params["thread_id"] = thread_id
+        data = await self._thread_request("thread_history", params)
+        msgs = data.get("messages")
+        return list(msgs) if isinstance(msgs, list) else []
 
     async def hello_channel(self, channel_token: Optional[str] = None) -> Dict[str, Any]:
-        """Authenticate a channel-level IPC session (e.g., FeishuPushForwarder)."""
+        """Authenticate a channel-level IPC session (e.g., Feishu / Shuiyuan / Web / DSH)."""
         channel = self.source or "cli"
-        token = (
-            self._resolve_feishu_channel_token(explicit_token=channel_token)
-            if channel == "feishu"
-            else channel_token
-        )
+        token = self._resolve_channel_token(channel, explicit_token=channel_token)
         return await self._request(
             "hello",
             {
@@ -2286,11 +2355,7 @@ class AutomationIPCClient:
             return True
         channel = self.source or "cli"
         try:
-            channel_token = (
-                self._resolve_feishu_channel_token(metadata=metadata)
-                if channel == "feishu"
-                else metadata.get("channel_token")
-            )
+            channel_token = self._resolve_channel_token(channel, metadata=metadata)
             await self._request(
                 "hello",
                 {
@@ -2302,6 +2367,37 @@ class AutomationIPCClient:
             )
             if channel == "cli":
                 login_params: Dict[str, Any] = {}
+            elif channel == "shuiyuan":
+                login_params = {
+                    "external_id": str(
+                        metadata.get("shuiyuan_username")
+                        or metadata.get("external_id")
+                        or self.owner_id
+                        or ""
+                    ).strip(),
+                    "chat_type": "p2p",
+                }
+            elif channel == "web":
+                web_meta: Dict[str, Any] = {}
+                if metadata.get("dashboard_role"):
+                    web_meta["dashboard_role"] = str(metadata.get("dashboard_role"))
+                login_params = {
+                    "external_id": str(
+                        metadata.get("web_username")
+                        or metadata.get("external_id")
+                        or self.owner_id
+                        or ""
+                    ).strip(),
+                    "chat_type": "p2p",
+                    "metadata": web_meta,
+                }
+            elif channel == "dsh":
+                login_params = {
+                    "external_id": str(
+                        metadata.get("external_id") or self.owner_id or ""
+                    ).strip(),
+                    "chat_type": "p2p",
+                }
             else:
                 chat_type = str(metadata.get("feishu_chat_type") or "p2p")
                 chat_id = str(metadata.get("feishu_chat_id") or "")
@@ -2331,6 +2427,8 @@ class AutomationIPCClient:
                         "飞书尚未绑定。请先在 CLI 执行 /bind feishu 获取绑定码，"
                         "再在飞书发送 /bind <6位绑定码>。"
                     ) from exc
+                raise
+            if channel in {"shuiyuan", "web", "dsh"}:
                 raise
             return False
 

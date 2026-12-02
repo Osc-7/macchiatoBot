@@ -468,12 +468,10 @@ async def _run_via_daemon(
     except Exception:
         return None
 
-    await ipc.switch_session(f"shuiyuan:{username}", create_if_missing=True)
-
-    # daemon 进程不一定注册了 ShuiyuanContentResolver，因此在 connector
-    # 进程侧就地 resolve content_refs → content_items（base64 data URL），
-    # 通过 metadata["content_items"] 直接传给 CoreSessionAdapter。
-    metadata: Dict[str, Any] = {}
+    # 走 AgentEndpoint（hello("shuiyuan") + thread_login），每位水源用户对应独立隔离 Principal。
+    metadata: Dict[str, Any] = {
+        "shuiyuan_username": username,
+    }
     # 供 kernel 侧错误上报卡片展示「哪条帖子、谁问的、问了什么」
     metadata["shuiyuan_meta"] = {
         "username": username,
@@ -760,7 +758,7 @@ async def run_shuiyuan_reply(
         user_message=effective_message,
     )
 
-    # 优先通过 daemon IPC（per-user 受限 Core），不可用时回退到本地 Agent
+    # Daemon-first：统一通过 daemon AgentEndpoint 运行，不再在 connector 进程内拉起私有 AgentCore。
     via_daemon = await _run_via_daemon(
         username=username,
         topic_id=topic_id,
@@ -776,70 +774,19 @@ async def run_shuiyuan_reply(
     if via_daemon is not None:
         return via_daemon
 
-    # 旧版水源前端 SessionLogger 已弃用，统一由 Kernel/CoreLifecycleLogger 记录。
-    session_logger = None
-    # 水源 Agent 保留：联网搜索、URL 解析、水源搜索、获取话题（发帖由 automation 层负责）
-    # web_search 和 extract_web_content 由 Agent 在 mcp.enabled 时自动注册
-    max_posts = getattr(cfg.shuiyuan.memory, "tool_max_posts", 50) or 50
-    tools: List[Any] = [
-        ShuiyuanSearchTool(config=cfg, max_results=max_posts),
-        ShuiyuanGetTopicTool(config=cfg, posts_limit=max_posts),
-        ShuiyuanBrowseTopicTool(config=cfg, posts_limit=max_posts),
-        ShuiyuanGetLatestTool(config=cfg, max_results=30),
-        ShuiyuanGetTopTool(config=cfg, max_results=30),
-        ShuiyuanGetCategoriesTool(config=cfg),
-        ShuiyuanGetCategoryTopicsTool(config=cfg, max_results=30),
-        ShuiyuanRetortTool(config=cfg),
-        AttachImageToReplyTool(config=cfg),
-    ]
-    if extra_tools:
-        tools.extend(extra_tools)
-
-    async with AgentCore(
+    logger.error(
+        "shuiyuan connector: automation daemon unavailable (user=%s topic=%s post=%s)",
+        username,
+        topic_id,
+        reply_to_post_number,
+    )
+    fallback = await post_public_fallback(
+        username=username,
+        topic_id=topic_id,
+        reply_to_post_number=reply_to_post_number,
+        db=db,
+        client=client,
+        exc=RuntimeError("macchiato automation daemon 未运行"),
         config=cfg,
-        tools=tools,
-        max_iterations=cfg.agent.max_iterations,
-        timezone=cfg.time.timezone,
-        user_id=username,
-        source="shuiyuan",
-        session_logger=session_logger,
-        core_profile=CoreProfile.for_shuiyuan(
-            dialog_window_id=username,
-            tools_config=cfg.tools,
-        ),
-    ) as agent:
-        # 若存在图片引用，解析为 content_items 注入本轮多模态输入
-        content_items: List[Dict[str, Any]] = []
-        if content_refs:
-            try:
-                from agent_core.content import resolve_content_refs
-
-                content_items = await resolve_content_refs(content_refs)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("resolve_content_refs failed: %s", exc)
-
-        # 本地 fallback：与 daemon 路径一样，直接使用前端拼装好的 ctx_user。
-        output = await agent.process_input(
-            ctx_user, content_items=content_items or None
-        )
-        reply_text = (output or "").strip()
-
-        # 处理 attach_image_to_reply 登记的附件：上传并拼接 Markdown
-        attach_md = await _upload_and_embed_attachments(
-            agent.get_outgoing_attachments(),
-            client=client,
-        )
-        final_text = reply_text + attach_md
-
-        if final_text:
-            success, msg, _created_post_id = post_reply(
-                username=username,
-                topic_id=topic_id,
-                raw=final_text,
-                reply_to_post_number=reply_to_post_number,
-                db=db,
-                client=client,
-            )
-            if not success:
-                logger.warning("发帖失败: %s", msg)
-        return final_text
+    )
+    return fallback or ""

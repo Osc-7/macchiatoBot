@@ -32,7 +32,7 @@ def _owner_id(owner: Any) -> str:
 
 
 def resolve_principal_for_memory_owner(memory_owner: str):
-    """Map job ``memory_owner`` (``feishu:ou_…`` / ``cli:root`` / ``p_…`` / ``s_…`` / ``feishu:p_…``) to Principal or Space."""
+    """Map job ``memory_owner`` (``feishu:ou_…`` / ``cli:root`` / ``p_…`` / ``s_…`` / ``shuiyuan:…``) to Principal or Space."""
     from system.automation.auth.store import AuthStore
 
     raw = (memory_owner or "").strip()
@@ -44,19 +44,32 @@ def resolve_principal_for_memory_owner(memory_owner: str):
             return store.get_owner(raw)
         if ":" in raw:
             prefix, rest = raw.split(":", 1)
+            prefix_clean = prefix.strip()
             rest_clean = rest.strip()
-            if prefix in {"principal", "cli", "feishu", "dsh", "space"} and rest_clean.startswith(
-                ("p_", "s_")
-            ):
+            if prefix_clean in {
+                "principal",
+                "cli",
+                "feishu",
+                "dsh",
+                "web",
+                "shuiyuan",
+                "space",
+            } and rest_clean.startswith(("p_", "s_")):
                 owner = store.get_owner(rest_clean)
                 if owner is not None:
                     return owner
-            if prefix == "feishu" and rest_clean.startswith(("oc_", "chat_")):
+            if prefix_clean == "feishu" and rest_clean.startswith(("oc_", "chat_")):
                 space = store.get_space_by_external("feishu", rest_clean)
                 if space is not None:
                     return space
+            if prefix_clean and rest_clean:
+                binding = store.find_binding(prefix_clean, rest_clean)
+                if binding is not None:
+                    principal = store.get_principal(binding.principal_id)
+                    if principal is not None and principal.status == "active":
+                        return principal
         by_legacy = store.get_principal_by_legacy(raw)
-        if by_legacy is not None:
+        if by_legacy is not None and by_legacy.status == "active":
             return by_legacy
         # feishu open_id / chat_id without prefix
         if ":" not in raw:
@@ -64,8 +77,34 @@ def resolve_principal_for_memory_owner(memory_owner: str):
                 space = store.get_space_by_external("feishu", raw)
                 if space is not None:
                     return space
-            return store.get_principal_by_legacy(f"feishu:{raw}")
+            binding = store.find_binding("feishu", raw)
+            if binding is not None:
+                principal = store.get_principal(binding.principal_id)
+                if principal is not None and principal.status == "active":
+                    return principal
+            by_feishu = store.get_principal_by_legacy(f"feishu:{raw}")
+            if by_feishu is not None and by_feishu.status == "active":
+                return by_feishu
         return None
+    finally:
+        store.close()
+
+
+def resolve_default_admin_principal():
+    """Return the first active ``role='admin'`` Principal if one exists."""
+    from system.automation.auth.store import AuthStore
+
+    path = Path(_auth_db_path())
+    if not path.is_file():
+        return None
+    store = AuthStore(str(path))
+    try:
+        row = store._conn.execute(
+            "SELECT principal_id FROM principals WHERE status='active' AND role='admin' ORDER BY created_at ASC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        return store.get_principal(str(row["principal_id"]))
     finally:
         store.close()
 

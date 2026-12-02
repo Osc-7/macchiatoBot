@@ -4,9 +4,10 @@ Default mode is DRY-RUN (read-only). Pass ``apply=True`` (or ``--apply`` via
 ``macchiato principal cleanup``) during a maintenance window (after stopping
 ``macchiato.target``) to create a consistent timestamped SQLite backup and apply fixes:
 
-1. Remove non-interactive noise principals (``subagent:*``, ``shuiyuan:*``, ``cron:*``,
+1. Remove non-interactive noise principals (``subagent:*``, ``cron:*``,
    flag-like ``cli:-*`` / ``cli:.*`` and any ``extra_drop_legacy`` keys) plus their
    orphaned bindings, overrides, presence, active_threads, and remote workspace rows.
+   (Shuiyuan users are first-class isolated ``role='user'`` Principals and are NOT noise.)
 2. Convert Feishu group chats (``feishu:oc_*`` / ``feishu:chat_*``) wrongly stored
    in ``principals`` into proper ``spaces`` rows, rewriting ``owner_ref`` inside
    their ``threads.db`` if present.
@@ -25,7 +26,7 @@ from typing import Iterable
 
 from system.automation.auth.store import AuthStore
 
-NOISE_LEGACY_PREFIXES = ("subagent:", "shuiyuan:", "cron:")
+NOISE_LEGACY_PREFIXES = ("subagent:", "cron:")
 DEFAULT_EXTRA_DROP_LEGACY = ("cli:--help",)
 
 

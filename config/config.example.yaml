@@ -309,3 +309,34 @@ ui:
   show_draft: summary  # off | summary | full
   draft_max_chars: 500
   dim_draft: true
+
+# ==============================================================================
+# 多 Agent 编排与外部 ACP / A2A 出站 Agent 配置（可选）
+# ==============================================================================
+multi_agent:
+  # 外部 Zed ACP (Agent Client Protocol) 本地 Coding Agent（JSON-RPC over stdio）
+  acp_agents: {}
+  # 示例：
+  # acp_agents:
+  #   claude-code:
+  #     command: ["npx", "-y", "@zed-industries/claude-code-acp"]
+  #     description: "Claude Code coding agent via Zed ACP"
+  #     permission_policy: "broker"   # broker | auto_approve | deny
+  #     idle_timeout_seconds: 300
+  #     timeout_seconds: 600
+  #     allowed_roles: ["admin"]
+  #     enabled: true
+
+  # 外部 Linux Foundation A2A (Agent2Agent) 远端网络 Agent（AgentCard + HTTP JSON-RPC/SSE）
+  a2a_agents: {}
+  # 示例：
+  # a2a_agents:
+  #   research-bot:
+  #     url: "https://research-agent.example.com"
+  #     description: "Remote research agent via A2A"
+  #     auth_type: "bearer"           # none | bearer | header
+  #     auth_token: "${RESEARCH_AGENT_TOKEN}"
+  #     streaming: true
+  #     timeout_seconds: 600
+  #     allowed_roles: ["admin"]
+  #     enabled: true

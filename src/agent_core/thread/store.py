@@ -248,6 +248,11 @@ class ThreadStore:
                 """)
             self._ensure_column(conn, "turns", "lease_owner", "TEXT")
             self._ensure_column(conn, "turns", "lease_expires_at", "TEXT")
+            self._ensure_column(conn, "threads", "meta_json", "TEXT NOT NULL DEFAULT '{}'")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_threads_parent "
+                "ON threads(owner_ref, parent_thread_id, updated_at DESC)"
+            )
             self._ensure_fts_trigram(conn)
             conn.commit()
 
@@ -272,17 +277,28 @@ class ThreadStore:
         parent_thread_id: str | None = None,
         legacy_session_id: str | None = None,
         thread_id: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> ThreadMeta:
         thread_id = str(thread_id or self._new_thread_id())
         now = _now()
+        meta_blob = _json(dict(meta or {}))
         with self._write() as cur:
             cur.execute(
                 """
                 INSERT INTO threads
-                    (thread_id, owner_ref, kind, parent_thread_id, title, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (thread_id, owner_ref, kind, parent_thread_id, title, meta_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (thread_id, self.owner_ref, kind, parent_thread_id, title, now, now),
+                (
+                    thread_id,
+                    self.owner_ref,
+                    kind,
+                    parent_thread_id,
+                    title,
+                    meta_blob,
+                    now,
+                    now,
+                ),
             )
             if legacy_session_id is not None:
                 cur.execute(
@@ -298,10 +314,12 @@ class ThreadStore:
         kind: str = "job",
         legacy_key: str,
         title: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> ThreadMeta:
         """Idempotently open a child Thread (subagent/job/cron) under ``parent_thread_id``."""
         legacy = str(legacy_key or "").strip()
         now = _now()
+        meta_blob = _json(dict(meta or {}))
         with self._write() as cur:
             if legacy:
                 row = cur.execute(
@@ -315,14 +333,15 @@ class ThreadStore:
                 """
                 INSERT INTO threads(
                     thread_id, owner_ref, kind, title, status, head_seq,
-                    created_at, updated_at, parent_thread_id, legacy_session_id
-                ) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?, ?)
+                    meta_json, created_at, updated_at, parent_thread_id, legacy_session_id
+                ) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?, ?, ?)
                 """,
                 (
                     thread_id,
                     self.owner_ref,
                     kind,
                     (title or legacy or kind).strip() or kind,
+                    meta_blob,
                     now,
                     now,
                     parent_thread_id,
@@ -333,6 +352,93 @@ class ThreadStore:
                 "SELECT * FROM threads WHERE thread_id=?", (thread_id,)
             ).fetchone()
             return self._thread(created_row)
+
+    def update_thread_meta(
+        self,
+        thread_id: str,
+        patch: dict[str, Any],
+        *,
+        replace: bool = False,
+    ) -> ThreadMeta:
+        """Atomically merge (or replace) ``meta_json`` on an owned Thread."""
+        now = _now()
+        with self._write() as cur:
+            row = self._thread_for_cursor(cur, thread_id)
+            if replace:
+                merged = dict(patch or {})
+            else:
+                merged = self._parse_meta_json(row)
+                merged.update(patch or {})
+            cur.execute(
+                "UPDATE threads SET meta_json=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
+                (_json(merged), now, thread_id, self.owner_ref),
+            )
+            updated = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+                (thread_id, self.owner_ref),
+            ).fetchone()
+            return self._thread(updated)
+
+    def list_child_threads(
+        self,
+        parent_thread_id: str,
+        *,
+        kinds: list[str] | None = None,
+        include_archived: bool = True,
+        limit: int = 50,
+    ) -> list[ThreadMeta]:
+        """List child threads whose ``parent_thread_id`` matches under this owner."""
+        where = "owner_ref=? AND parent_thread_id=?"
+        params: list[Any] = [self.owner_ref, str(parent_thread_id)]
+        if not include_archived:
+            where += " AND status <> 'archived'"
+        if kinds is not None:
+            wanted = [str(k).strip() for k in kinds if str(k).strip()]
+            if wanted:
+                marks = ",".join("?" for _ in wanted)
+                where += f" AND kind IN ({marks})"
+                params.extend(wanted)
+        with self._read() as cur:
+            cur.execute(
+                f"SELECT * FROM threads WHERE {where} ORDER BY updated_at DESC LIMIT ?",
+                (*params, max(0, int(limit))),
+            )
+            rows = cur.fetchall()
+        return [self._thread(row) for row in rows]
+
+    def append_external_turn(
+        self,
+        thread_id: str,
+        *,
+        input_text: str,
+        events: list[NewEvent],
+        checkpoint: ThreadCheckpoint | None = None,
+        kind: str = "subagent",
+        channel_id: str | None = None,
+        endpoint_id: str | None = None,
+        author_ref: str | None = None,
+    ) -> int:
+        """Atomically record a turn + events produced by an external runner (ACP/A2A)."""
+        turn = self.enqueue_turn(
+            thread_id,
+            TurnInput(text=input_text),
+            kind=kind,
+            channel_id=channel_id,
+            endpoint_id=endpoint_id,
+            author_ref=author_ref,
+        )
+        base_seq = self.start_turn(thread_id, turn.turn_id)
+        ckpt = checkpoint or ThreadCheckpoint(
+            thread_id=thread_id,
+            upto_seq=base_seq,
+        )
+        return self.commit_turn(
+            thread_id,
+            turn.turn_id,
+            base_seq=base_seq,
+            events=events,
+            checkpoint=ckpt,
+        )
 
     def get_thread_by_legacy(self, legacy_session_id: str) -> ThreadMeta | None:
         legacy = str(legacy_session_id or "").strip()
@@ -1226,7 +1332,21 @@ class ThreadStore:
         )
 
     @staticmethod
-    def _thread(row: sqlite3.Row) -> ThreadMeta:
+    def _parse_meta_json(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            raw = row["meta_json"]
+        except (KeyError, IndexError):
+            return {}
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw)
+            return dict(parsed) if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _thread(cls, row: sqlite3.Row) -> ThreadMeta:
         return ThreadMeta(
             thread_id=str(row["thread_id"]),
             owner_ref=str(row["owner_ref"]),
@@ -1239,10 +1359,11 @@ class ThreadStore:
             legacy_session_id=row["legacy_session_id"],
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            meta=cls._parse_meta_json(row),
         )
 
-    @staticmethod
-    def _summary(row: sqlite3.Row) -> ThreadSummary:
+    @classmethod
+    def _summary(cls, row: sqlite3.Row) -> ThreadSummary:
         return ThreadSummary(
             thread_id=str(row["thread_id"]),
             owner_ref=str(row["owner_ref"]),
@@ -1252,6 +1373,8 @@ class ThreadStore:
             last_turn_id=int(row["last_turn_id"]),
             status=str(row["status"]),
             updated_at=str(row["updated_at"]),
+            parent_thread_id=row["parent_thread_id"],
+            meta=cls._parse_meta_json(row),
         )
 
     @staticmethod

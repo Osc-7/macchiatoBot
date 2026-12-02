@@ -25,6 +25,7 @@ class ThreadMeta:
     legacy_session_id: str | None = None
     created_at: str = ""
     updated_at: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,8 @@ class ThreadSummary:
     last_turn_id: int
     status: str
     updated_at: str
+    parent_thread_id: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

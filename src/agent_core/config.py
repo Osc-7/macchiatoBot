@@ -1226,13 +1226,6 @@ class AgentConfig(BaseModel):
         ge=1,
         description="wait_subagent / wait_for_agent_message 默认最长阻塞等待秒数",
     )
-    subagent_zombie_ttl_seconds: Optional[float] = Field(
-        default=None,
-        description=(
-            "终态子会话 zombie 超过该秒数后由系统 reap_zombie 兜底回收（None 表示不启用）；"
-            "建议生产环境设较大值（如 7 天）或 None，避免与父侧多轮协作竞态"
-        ),
-    )
     list_agents_allow_namespace_for_subagent: bool = Field(
         default=False,
         description="mode=sub 时是否允许 list_agents(scope=namespace) 查看同命名空间会话；默认仅 my_children/siblings",
@@ -1650,6 +1643,107 @@ class PermissionsConfig(BaseModel):
     )
 
 
+class ACPAgentConfig(BaseModel):
+    """外部 Zed ACP (Agent Client Protocol) Coding Agent 出站配置。"""
+
+    command: List[str] = Field(
+        default_factory=list,
+        description="启动 ACP Agent 的可执行命令与参数，如 ['npx', '-y', '@zed-industries/claude-code-acp']",
+    )
+    description: str = Field(
+        default="",
+        description="供父 Agent 在 list_agents 中识别该外部 Agent 能力的描述",
+    )
+    default_cwd: Optional[str] = Field(
+        default=None,
+        description="默认工作目录；为空时沿用调用方 Owner 的工作区目录",
+    )
+    env: Dict[str, str] = Field(
+        default_factory=dict,
+        description="传给子进程的额外环境变量，支持 ${ENV_VAR} 占位符展开",
+    )
+    auth_method_id: Optional[str] = Field(
+        default=None,
+        description="可选：ACP initialize 返回需要认证时传给 authenticate 的 methodId",
+    )
+    permission_policy: Literal["broker", "auto_approve", "deny"] = Field(
+        default="broker",
+        description="收到 ACP session/request_permission 时的处理策略：broker（桥接人工审批）| auto_approve | deny",
+    )
+    idle_timeout_seconds: int = Field(
+        default=300,
+        ge=10,
+        description="ACP 会话多轮复用保活时间（秒），超时后优雅回收子进程",
+    )
+    timeout_seconds: int = Field(
+        default=600,
+        ge=5,
+        description="单次 session/prompt 最大等待秒数",
+    )
+    allowed_roles: List[str] = Field(
+        default_factory=lambda: ["admin"],
+        description="允许调用该 ACP Agent 的 Principal 角色列表（默认仅 admin）",
+    )
+    enabled: bool = Field(default=True, description="是否启用该 ACP Agent")
+
+
+class A2AAgentConfig(BaseModel):
+    """外部 Linux Foundation A2A (Agent2Agent) 远端 Agent 出站配置。"""
+
+    url: str = Field(
+        ...,
+        description="远端 A2A Agent 基础 URL（用于拉取 /.well-known/agent-card.json 及 JSON-RPC 调用）",
+    )
+    description: str = Field(
+        default="",
+        description="本地补充描述（若 AgentCard 已拉取，将与 AgentCard description/skills 合并展示）",
+    )
+    auth_type: Literal["none", "bearer", "header"] = Field(
+        default="none",
+        description="出站认证方式：none | bearer | header",
+    )
+    auth_token: Optional[str] = Field(
+        default=None,
+        description="出站认证凭据，支持 ${ENV_VAR} 展开",
+    )
+    auth_header: str = Field(
+        default="Authorization",
+        description="auth_type=header 时使用的 HTTP 请求头名称（如 X-API-Key）",
+    )
+    streaming: bool = Field(
+        default=True,
+        description="是否优先使用 message/stream（SSE）；若 AgentCard 不支持则自动回退 message/send + tasks/get 轮询",
+    )
+    timeout_seconds: int = Field(
+        default=600,
+        ge=5,
+        description="单次远端 A2A 任务最大等待秒数",
+    )
+    card_cache_seconds: int = Field(
+        default=300,
+        ge=0,
+        description="AgentCard 内存缓存 TTL（秒）",
+    )
+    allowed_roles: List[str] = Field(
+        default_factory=lambda: ["admin"],
+        description="允许调用该 A2A Agent 的 Principal 角色列表（默认仅 admin）",
+    )
+    enabled: bool = Field(default=True, description="是否启用该 A2A Agent")
+
+
+class MultiAgentConfig(BaseModel):
+    """多 Agent 编排与外部 ACP / A2A 出站 Agent 配置。"""
+
+    acp_agents: Dict[str, ACPAgentConfig] = Field(
+        default_factory=dict,
+        description="已注册的外部 Zed ACP Coding Agent 映射（agent_name -> ACPAgentConfig）",
+    )
+    a2a_agents: Dict[str, A2AAgentConfig] = Field(
+        default_factory=dict,
+        description="已注册的外部 Linux Foundation A2A 远端 Agent 映射（agent_name -> A2AAgentConfig）",
+    )
+
+
 class Config(BaseModel):
     """应用配置"""
 
@@ -1673,6 +1767,10 @@ class Config(BaseModel):
     )
     storage: StorageConfig = Field(default_factory=StorageConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
+    multi_agent: MultiAgentConfig = Field(
+        default_factory=MultiAgentConfig,
+        description="多 Agent 编排与外部 ACP / A2A 出站 Agent 配置",
+    )
     permissions: PermissionsConfig = Field(
         default_factory=PermissionsConfig,
         description="越界审批：人类确认或内核 auto-review",

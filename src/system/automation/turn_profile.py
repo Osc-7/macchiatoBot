@@ -143,8 +143,9 @@ def build_thread_core_profile(
     thread_id: str | None = None,
     thread_store: Any = None,
     auth_store: Any = None,
+    kind: str | None = None,
 ):
-    """已登录入口使用完整主对话权限（水源入口受 shuiyuan 模板约束）。
+    """已登录入口使用完整主对话权限（水源入口受 shuiyuan 模板约束；子 Agent Thread 用 sub 模式）。
 
     CoreProfile 的 ``frontend_id`` 按 Owner 归属规范化为 ``principal`` / ``space``
     （水源为 ``shuiyuan``），不随 CLI / 飞书 / DSH / Web 入口漂移。
@@ -156,6 +157,15 @@ def build_thread_core_profile(
     from agent_core.kernel_interface import CoreProfile
 
     cfg = config if config is not None else get_config()
+    resolved_kind = (kind or "").strip().lower()
+    if not resolved_kind and thread_store is not None and thread_id:
+        try:
+            meta = thread_store.get_thread(thread_id)
+            if meta is not None:
+                resolved_kind = (meta.kind or "").strip().lower()
+        except Exception:
+            pass
+
     channel = (auth.channel_id or "").strip().lower()
     if channel == "shuiyuan":
         profile = CoreProfile.for_shuiyuan(
@@ -182,6 +192,16 @@ def build_thread_core_profile(
         profile.allow_workspace_switch = bool(
             is_admin and auth.owner_ref == auth.principal_id
         )
+
+    if resolved_kind == "subagent":
+        # Subagent child Thread keeps mode="sub" (blocks recursive spawn + applies sub limits)
+        # while inheriting parent's effective permission_mode and OwnerContext boundaries.
+        parent_perm_mode = profile.effective_permission_mode()
+        profile.mode = "sub"
+        profile.permission_mode = parent_perm_mode
+        profile.max_total_tokens = getattr(cfg.agent, "subagent_max_tokens", None)
+        if getattr(cfg.agent, "subagent_max_context_tokens", None) is not None:
+            profile.max_context_tokens = cfg.agent.subagent_max_context_tokens
 
     reviewer, bypass = _thread_runtime_prefs(thread_store, thread_id)
     if reviewer:

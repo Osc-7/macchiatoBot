@@ -36,7 +36,6 @@ from agent_core.tools import (
     VersionedToolRegistry,
 )
 from agent_core.tools.base import ToolResult
-from agent_core.memory.chat_history_db import ChatHistoryDB
 
 from .parse_time import ParseTimeTool
 from .planner_tools import GetFreeSlotsTool, PlanTasksTool
@@ -54,11 +53,6 @@ from .memory_tools import (
     MemorySearchTool,
     MemoryStoreTool,
     MemoryUpdateTool,
-)
-from .chat_history_tools import (
-    ChatContextTool,
-    ChatScrollTool,
-    ChatSearchTool,
 )
 from .media_tools import AttachMediaTool, AttachImageToReplyTool, AttachFileToReplyTool
 from .canvas_tools import (
@@ -111,12 +105,10 @@ from .subagent_tools import (
     WaitForAgentMessageTool,
     WaitSubagentTool,
 )
-from .factory import get_default_tools
 
 __all__ = [
     "VersionedToolRegistry",
     "build_tool_registry",
-    "get_default_tools",
 ]
 
 
@@ -159,12 +151,6 @@ def _build_file_tools(config: Config) -> List[BaseTool]:
     return tools
 
 
-def _build_command_tools(config: Config) -> List[BaseTool]:
-    # BashTool 由 AgentCore.__aenter__ 自注册（绑定 Core 自身的 BashRuntime），
-    # 不再通过 build_tool_registry 外部装配。保留空函数签名以维持调用链。
-    return []
-
-
 def _build_memory_tools(
     config: Config,
     *,
@@ -203,45 +189,6 @@ def _build_memory_tools(
     tools.append(MemorySearchTool(corpus, top_n))
     tools.append(MemoryStoreTool(corpus))
     tools.append(MemoryUpdateTool(config))
-    return tools
-
-
-def _build_chat_history_tools(
-    config: Config,
-    *,
-    memory_owner_id: Optional[str] = None,
-    memory_source: Optional[str] = None,
-    os_user: Optional[str] = None,
-    memory_owner_dir: Optional[str] = None,
-) -> List[BaseTool]:
-    """对话历史检索工具：chat_search、chat_context、chat_scroll。"""
-    tools: List[BaseTool] = []
-    mem_cfg = getattr(config, "memory", None)
-    if not mem_cfg or not getattr(mem_cfg, "enabled", False):
-        return tools
-
-    user_id = (
-        memory_owner_id or os.getenv("SCHEDULE_USER_ID", "root")
-    ).strip() or "root"
-    source = (memory_source or os.getenv("SCHEDULE_SOURCE", "cli")).strip() or "cli"
-
-    from agent_core.agent.memory_paths import resolve_memory_owner_paths
-
-    paths = resolve_memory_owner_paths(
-        mem_cfg,
-        user_id,
-        config=config,
-        source=source,
-        os_user=os_user,
-        owner_dir_override=memory_owner_dir,
-    )
-    chat_db = ChatHistoryDB(
-        paths["chat_history_db_path"],
-        default_source=None,
-    )
-    tools.append(ChatSearchTool(chat_db))
-    tools.append(ChatContextTool(chat_db))
-    tools.append(ChatScrollTool(chat_db))
     return tools
 
 
@@ -474,7 +421,6 @@ def build_tool_registry(
     memory_owner_dir: Optional[str] = None,
     core_pool: Optional["CorePool"] = None,
     filter_by_profile: bool = True,
-    include_legacy_chat_tools: bool = True,
 ) -> VersionedToolRegistry:
     cfg = config or get_config()
     registry = VersionedToolRegistry()
@@ -482,7 +428,6 @@ def build_tool_registry(
     tools: List[BaseTool] = []
     tools.extend(_build_schedule_tools(cfg))
     tools.extend(_build_file_tools(cfg))
-    tools.extend(_build_command_tools(cfg))
 
     memory_enabled = getattr(profile, "memory_enabled", True)
     if memory_enabled:
@@ -496,17 +441,6 @@ def build_tool_registry(
                 memory_owner_dir=memory_owner_dir,
             )
         )
-        if include_legacy_chat_tools:
-            tools.extend(
-                _build_chat_history_tools(
-                    cfg,
-                    memory_owner_id=memory_owner_id,
-                    memory_source=memory_source
-                    or (profile.frontend_id if profile else None),
-                    os_user=os_user,
-                    memory_owner_dir=memory_owner_dir,
-                )
-            )
     tools.extend(_build_multimodal_tools(cfg))
     tools.extend(_build_canvas_tools(cfg))
     tools.extend(_build_shuiyuan_tools(cfg))

@@ -382,35 +382,3 @@ class CoreProfile:
             tool_template=resolved_template,
             tool_exposure_mode=exposure,
         )
-
-    # 向后兼容别名
-    default_cron = default_background
-    default_heartbeat = default_background
-
-
-def core_profile_to_checkpoint_dict(
-    profile: Optional[CoreProfile],
-) -> Optional[Dict[str, Any]]:
-    """将 CoreProfile 序列化为可写入 checkpoint JSON 的 dict（None 表示未挂载 profile）。"""
-    if profile is None:
-        return None
-    out = asdict(profile)
-    out["_checkpoint_core_profile_format"] = CHECKPOINT_CORE_PROFILE_FORMAT
-    return out
-
-
-def core_profile_from_checkpoint_dict(
-    data: Optional[Dict[str, Any]],
-) -> Optional[CoreProfile]:
-    """从 checkpoint dict 还原 CoreProfile；无法解析时返回 None（调用方走默认推断）。"""
-    if not data or not isinstance(data, dict):
-        return None
-    payload = dict(data)
-    payload.pop("_checkpoint_core_profile_format", None)
-    field_names = {f.name for f in fields(CoreProfile)}
-    kwargs = {k: v for k, v in payload.items() if k in field_names}
-    try:
-        return CoreProfile(**kwargs)
-    except TypeError as exc:
-        logger.warning("CoreProfile checkpoint deserialize failed: %s", exc)
-        return None

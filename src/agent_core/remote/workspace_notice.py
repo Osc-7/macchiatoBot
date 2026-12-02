@@ -239,33 +239,14 @@ def _note_history_id(agent: Any, msg_id: Optional[int]) -> None:
 
 
 def _persist_workspace_notice(agent: Any, notice: str) -> Optional[int]:
-    """Best-effort workspace switch notice persistence (Thread TurnBuffer or legacy ChatHistoryDB)."""
+    """Persist workspace switch notice into active Thread TurnBuffer when inside a turn."""
     turn_buffer = getattr(agent, "_turn_buffer", None)
     if turn_buffer is not None:
         try:
             turn_buffer.add_user_message(notice)
         except Exception:
             pass
-        return None
-    if getattr(agent, "_thread_store", None) is not None:
-        # Thread core outside an active turn: live context + runtime prompt section carry the state.
-        return None
-    try:
-        db = agent._require_chat_history_db()
-        sid = getattr(agent, "_session_id", "") or ""
-        source = getattr(agent, "_source", "cli") or "cli"
-        if not sid:
-            return None
-        return int(
-            db.write_message(
-                session_id=sid,
-                role="user",
-                content=notice,
-                source=source,
-            )
-        )
-    except Exception:
-        return None
+    return None
 
 
 async def append_workspace_switch_notice_async(

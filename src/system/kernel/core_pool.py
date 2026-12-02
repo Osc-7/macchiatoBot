@@ -778,20 +778,6 @@ class CorePool:
                     exc,
                 )
 
-        # Kernel 关闭路径：在释放资源前刷新 checkpoint，使 last_active_at 接近关闭时刻，
-        # 避免恢复时用「上一轮 turn 的 wall 时间」与 shutdown_at 相减导致误判超时。
-        if shutdown and agent is not None:
-            flush = getattr(agent, "flush_checkpoint_for_shutdown", None)
-            if callable(flush):
-                try:
-                    flush()
-                except Exception as exc:
-                    logger.warning(
-                        "CorePool: flush_checkpoint_for_shutdown failed (session=%s): %s",
-                        session_id,
-                        exc,
-                    )
-
         # ── Step 2: summarize — 写入长期记忆 ───────────────────────────────
         # background 模式不跑会话摘要：多为高频定时任务，避免长期记忆被刷屏。
         # sub 模式（子 Agent）为一次性任务：可交付结果在 sub_result / zombie，由父 get / reap
@@ -879,22 +865,6 @@ class CorePool:
                 )
 
         # ── Step 3: close — 释放资源 ───────────────────────────────────────
-        # shutdown=False（TTL 过期 / 主动关闭单个 session）时，标记 checkpoint 为已过期，
-        # 由下次 restore_from_checkpoints() 扫描时见到 expired=True 统一清理。
-        # shutdown=True（kernel 关闭）时不标记过期，保留 checkpoint 供下次恢复。
-        ckpt_mgr = (
-            getattr(agent, "_checkpoint_manager", None) if agent is not None else None
-        )
-        if ckpt_mgr is not None and not shutdown:
-            try:
-                ckpt_mgr.mark_expired()
-            except Exception as exc:
-                logger.debug(
-                    "CorePool: checkpoint mark_expired failed (session=%s): %s",
-                    session_id,
-                    exc,
-                )
-
         try:
             close = getattr(agent, "close", None) if agent is not None else None
             if callable(close):
@@ -1283,13 +1253,10 @@ class CorePool:
         Returns:
             成功恢复的 session 数量
         """
-        from agent_core.agent.checkpoint import CoreCheckpointManager
         from agent_core.agent.memory_paths import get_kernel_shutdown_at_path
 
         mem_cfg = self._config.memory
-        base_dir = Path((mem_cfg.memory_base_dir or "./data/memory").strip())
-
-        # 读取 kernel 关闭时间戳；即使异常重启缺少该文件，仍从 threads.db 恢复近期活跃 Thread。
+        # 读取并消费上次关停时间戳（若缺失则以当前时间作为基准），统一从 threads.db 恢复近期活跃 Thread。
         shutdown_path = Path(get_kernel_shutdown_at_path(mem_cfg))
         shutdown_at: Optional[float] = None
         if shutdown_path.exists():
@@ -1301,7 +1268,6 @@ class CorePool:
                     exc,
                 )
             finally:
-                # 消费后即删，防止后续异常崩溃复用更早一次正常关停的陈旧时间戳。
                 try:
                     shutdown_path.unlink(missing_ok=True)
                 except OSError:
@@ -1310,124 +1276,6 @@ class CorePool:
         restored = await self._restore_recent_threads(
             shutdown_at if shutdown_at is not None else time.time()
         )
-        if shutdown_at is None:
-            logger.info(
-                "CorePool.restore_from_checkpoints: missing %s — skipped legacy checkpoint.json restore (restored %d thread(s))",
-                shutdown_path.name,
-                restored,
-            )
-            return restored
-        owners_with_threads = self._owners_with_threads_db(base_dir)
-
-        checkpoint_files = list(base_dir.glob("*/*/checkpoint.json"))
-        if not checkpoint_files and restored == 0:
-            return 0
-
-        for ckpt_file in checkpoint_files:
-            if ckpt_file.parent.resolve() in owners_with_threads:
-                logger.debug(
-                    "CorePool.restore_from_checkpoints: skip legacy checkpoint %s "
-                    "(threads.db is authoritative)",
-                    ckpt_file,
-                )
-                continue
-            mgr = CoreCheckpointManager(str(ckpt_file))
-            ckpt = mgr.read()
-            if ckpt is None:
-                continue
-
-            session_id = ckpt.session_id
-
-            # ① 已被正常 evict：无活跃 goal 则清理文件；有 goal 则保留供下次 _load 救出
-            if ckpt.expired:
-                if ckpt.active_goals:
-                    logger.info(
-                        "CorePool.restore_from_checkpoints: keep expired checkpoint "
-                        "with %d goal(s) for salvage session=%s",
-                        len(ckpt.active_goals),
-                        session_id,
-                    )
-                    continue
-                try:
-                    ckpt_file.unlink()
-                except Exception:
-                    pass
-                logger.debug(
-                    "CorePool.restore_from_checkpoints: cleaned up evicted checkpoint "
-                    "session=%s (%s)",
-                    session_id,
-                    ckpt_file,
-                )
-                continue
-
-            # cron/background session 不恢复
-            if not session_id or session_id.startswith("cron:"):
-                continue
-
-            # 已在 pool 中（不应发生，但防御性跳过）
-            if session_id in self._pool:
-                continue
-
-            # ② 判断是否超时：elapsed = shutdown_at - last_active_at
-            # max(0.0, ...) 防御 NTP 时钟回拨导致 elapsed 为负（视为无时间流逝，session 不过期）
-            elapsed = max(0.0, shutdown_at - ckpt.last_active_at)
-            session_ttl = ckpt.remaining_ttl_seconds or float(
-                getattr(self._config.agent, "session_expired_seconds", 1800)
-            )
-            if elapsed >= session_ttl:
-                # 超时：不拉回进程池。残留 goal 随 expired 文件留给下次真实 _load 救出。
-                n_goals = len(ckpt.active_goals or [])
-                mgr.mark_expired()
-                if n_goals:
-                    logger.info(
-                        "CorePool.restore_from_checkpoints: keep TTL-expired checkpoint "
-                        "with %d goal(s) for salvage session=%s "
-                        "(elapsed=%.0fs >= ttl=%.0fs); not restoring into pool",
-                        n_goals,
-                        session_id,
-                        elapsed,
-                        session_ttl,
-                    )
-                else:
-                    logger.debug(
-                        "CorePool.restore_from_checkpoints: checkpoint expired session=%s "
-                        "(elapsed=%.0fs >= ttl=%.0fs)",
-                        session_id,
-                        elapsed,
-                        session_ttl,
-                    )
-                continue
-
-            # ③ 未过期：通过 acquire() 重建 Core
-            try:
-                from agent_core.kernel_interface.profile import (
-                    core_profile_from_checkpoint_dict,
-                )
-
-                restored_profile = core_profile_from_checkpoint_dict(ckpt.core_profile)
-                await self.acquire(
-                    session_id,
-                    source=ckpt.source,
-                    user_id=ckpt.owner_id,
-                    profile=restored_profile,
-                )
-                restored += 1
-                logger.info(
-                    "CorePool.restore_from_checkpoints: restored session=%s "
-                    "source=%s user=%s (elapsed=%.0fs, remaining=%.0fs)",
-                    session_id,
-                    ckpt.source,
-                    ckpt.owner_id,
-                    elapsed,
-                    max(0.0, session_ttl - elapsed),
-                )
-            except Exception as exc:
-                logger.warning(
-                    "CorePool.restore_from_checkpoints: failed to restore session=%s: %s",
-                    session_id,
-                    exc,
-                )
-
         if restored:
             logger.info(
                 "CorePool.restore_from_checkpoints: restored %d session(s) into pool",
@@ -1653,12 +1501,7 @@ class CorePool:
         跳过 activate_session 的 ChatHistoryDB 全量重放。
         """
         from agent_core.agent.agent import AgentCore
-        from agent_core.agent.checkpoint import CoreCheckpointManager
-        from agent_core.agent.memory_paths import resolve_memory_owner_paths
         from agent_core.kernel_interface import CoreProfile as _CoreProfile
-        from agent_core.kernel_interface.profile import (
-            core_profile_from_checkpoint_dict,
-        )
 
         from .core_logger import CoreLifecycleLogger
 
@@ -1677,9 +1520,7 @@ class CorePool:
                     if found_owner_dir is not None:
                         memory_owner_dir = str(found_owner_dir)
 
-        profile_synthesized_here = False
         if profile is None:
-            profile_synthesized_here = True
             # sub:* 会话必须与 register_sub / _run_subagent_task 一致使用 default_sub，
             # 否则 subagent 源会被 default_full 误判为 mode=full（工具全开），破坏 P2P 协议。
             if (session_id or "").startswith("sub:"):
@@ -1709,36 +1550,9 @@ class CorePool:
                     tools_config=self._config.tools,
                 )
 
-        # 仅在本函数内按 source 推断了 profile时：尝试用 checkpoint 内存档的 CoreProfile 覆盖（新版 JSON）
-        if profile_synthesized_here and not (session_id or "").startswith("cron:"):
-            try:
-                mem_paths = resolve_memory_owner_paths(
-                    self._config.memory,
-                    user_id,
-                    config=self._config,
-                    source=source,
-                    os_user=os_user,
-                    owner_dir_override=memory_owner_dir,
-                )
-                disk_ckpt = CoreCheckpointManager(mem_paths["checkpoint_path"]).read()
-                if (
-                    disk_ckpt is not None
-                    and not disk_ckpt.expired
-                    and disk_ckpt.session_id == session_id
-                    and disk_ckpt.core_profile
-                ):
-                    recovered = core_profile_from_checkpoint_dict(
-                        disk_ckpt.core_profile
-                    )
-                    if recovered is not None:
-                        profile = recovered
-            except Exception:
-                pass
-
         # 优先使用 system.tools.build_tool_registry，与 Kernel/MCP 工具装配一致
         from system.tools import build_tool_registry
 
-        include_legacy_chat = not session_id.startswith("thread:")
         reg = build_tool_registry(
             profile=profile,
             config=self._config,
@@ -1747,7 +1561,6 @@ class CorePool:
             os_user=os_user,
             memory_owner_dir=memory_owner_dir,
             core_pool=self,
-            include_legacy_chat_tools=include_legacy_chat,
         )
         tool_catalog = build_tool_registry(
             profile=profile,
@@ -1758,7 +1571,6 @@ class CorePool:
             memory_owner_dir=memory_owner_dir,
             core_pool=self,
             filter_by_profile=False,
-            include_legacy_chat_tools=include_legacy_chat,
         )
         tools = list(reg.list_tools()[1].values())
         # search_tools / call_tool 需绑定 AgentCore 自身的 ToolWorkingSetManager；
@@ -1836,17 +1648,7 @@ class CorePool:
 
             # CoreProfile 已在 AgentCore(core_profile=) 传入（供 bash 工作区等在 __aenter__ 前可用）
 
-            # ── 检查点恢复 vs 冷启动 ──────────────────────────────────────────
-            # 过期判断：elapsed = kernel_last_shutdown_at - checkpoint.last_active_at；
-            # 仅当 kernel 曾写入关闭时间戳且 elapsed < TTL 时恢复，否则冷启动或标记过期并删 checkpoint。
-            profile_mode = getattr(profile, "mode", None)
-            use_checkpoint = (
-                memory_enabled
-                and profile_mode != "background"
-                and not (session_id or "").startswith("cron:")
-            )
-
-            restored_from_checkpoint = False
+            # ── Thread 恢复 vs 冷启动 ──────────────────────────────────────────
             thread_restored = False
             thread_owner_for_remote: Optional[str] = None
             if memory_enabled and not (session_id or "").startswith("cron:"):
@@ -1899,10 +1701,6 @@ class CorePool:
                             session_id=thread_key,
                         )
                         if thread_restored:
-                            # threads.db 是对话权威；旧 checkpoint.json 不再覆盖，
-                            # 且绝不能再走 activate_session() 把刚恢复的上下文清空！
-                            use_checkpoint = False
-                            restored_from_checkpoint = True
                             agent._session_id = session_id
                 except Exception as exc:
                     logger.debug(
@@ -1910,180 +1708,17 @@ class CorePool:
                         session_id,
                         exc,
                     )
-            initial_ttl_offset: float = (
-                0.0  # 恢复时 entry.last_active_ts = monotonic() - elapsed
-            )
-
-            # Core TTL 过期后仍保留 active_goals，冷启动时写回 GoalStore。
-            salvaged_goals: Optional[List[Dict[str, Any]]] = None
-            # checkpoint 中记录的会话 /model 选择；恢复后若内存无预选则沿用
-            checkpoint_preferred: Optional[str] = None
-            # checkpoint 中的 /remote-use 绑定快照；daemon 重启后回填内存态
+            initial_ttl_offset: float = 0.0
             checkpoint_remote: Optional[Dict[str, Any]] = None
 
-            if use_checkpoint:
-                try:
-                    from agent_core.agent.memory_paths import (
-                        get_kernel_shutdown_at_path,
-                    )
-
-                    mem_cfg = self._config.memory
-                    mem_paths = resolve_memory_owner_paths(
-                        mem_cfg,
-                        user_id,
-                        config=self._config,
-                        source=source,
-                        os_user=os_user,
-                        owner_dir_override=memory_owner_dir,
-                    )
-                    ckpt_mgr = CoreCheckpointManager(mem_paths["checkpoint_path"])
-                    checkpoint = ckpt_mgr.read()
-
-                    # expired=True：该 session 已被正常 evict，清理文件并走冷启动；
-                    # 但先救出 active_goals，避免「目标不存在」。
-                    if checkpoint is not None and checkpoint.expired:
-                        if checkpoint.active_goals:
-                            salvaged_goals = [
-                                dict(item) for item in checkpoint.active_goals
-                            ]
-                        ckpt_mgr.delete()
-                        checkpoint = None
-                        logger.debug(
-                            "CorePool._load: cleaned up evicted checkpoint (session=%s"
-                            "%s)",
-                            session_id,
-                            (
-                                f", salvaged {len(salvaged_goals)} goal(s)"
-                                if salvaged_goals
-                                else ""
-                            ),
-                        )
-
-                    if checkpoint is not None and checkpoint.session_id == session_id:
-                        shutdown_path = get_kernel_shutdown_at_path(mem_cfg)
-                        shutdown_at: Optional[float] = None
-                        if Path(shutdown_path).exists():
-                            try:
-                                shutdown_at = float(
-                                    Path(shutdown_path)
-                                    .read_text(encoding="utf-8")
-                                    .strip()
-                                )
-                            except Exception:
-                                pass
-
-                        if shutdown_at is not None:
-                            session_ttl = float(
-                                getattr(profile, "session_expired_seconds", 1800)
-                            )
-                            # max(0.0, ...) 防御 NTP 时钟回拨（elapsed 为负时视为 0，保留 session）
-                            elapsed = max(0.0, shutdown_at - checkpoint.last_active_at)
-                            ttl_elapsed = elapsed >= session_ttl
-                            if ttl_elapsed:
-                                # 超时：冷启动。有 goal 则救出，避免「目标不存在」，但不复活过期 Core。
-                                if checkpoint.active_goals:
-                                    salvaged_goals = [
-                                        dict(item) for item in checkpoint.active_goals
-                                    ]
-                                ckpt_mgr.mark_expired()
-                                logger.debug(
-                                    "CorePool._load: checkpoint expired (session=%s "
-                                    "elapsed=%.0fs >= ttl=%.0fs%s)",
-                                    session_id,
-                                    elapsed,
-                                    session_ttl,
-                                    (
-                                        f", salvaging {len(salvaged_goals)} goal(s)"
-                                        if salvaged_goals
-                                        else ""
-                                    ),
-                                )
-                            else:
-                                restore_fn = getattr(
-                                    agent, "restore_from_checkpoint", None
-                                )
-                                if callable(restore_fn):
-                                    restore_fn(checkpoint)
-                                    restored_from_checkpoint = True
-                                    initial_ttl_offset = elapsed
-                                    salvaged_goals = None
-                                    checkpoint_preferred = getattr(
-                                        checkpoint, "preferred_llm_provider", None
-                                    )
-                                    checkpoint_remote = getattr(
-                                        checkpoint, "remote_workspace", None
-                                    )
-                                    logger.info(
-                                        "CorePool._load: restored checkpoint for session=%s "
-                                        "(elapsed=%.0fs, remaining=%.0fs)",
-                                        session_id,
-                                        elapsed,
-                                        max(0.0, session_ttl - initial_ttl_offset),
-                                    )
-                except Exception as exc:
-                    logger.warning(
-                        "CorePool._load: checkpoint restore failed (session=%s), "
-                        "falling back to cold start: %s",
-                        session_id,
-                        exc,
-                    )
-
-            if not restored_from_checkpoint:
+            if not thread_restored:
                 activate = getattr(agent, "activate_session", None)
                 if callable(activate):
                     result = activate(session_id)
                     if inspect.isawaitable(result):
                         await result
-                if salvaged_goals:
-                    goal_store = getattr(agent, "_goal_store", None)
-                    load_goals = getattr(goal_store, "load_from_checkpoint", None)
-                    if callable(load_goals):
-                        try:
-                            load_goals(salvaged_goals)
-                            logger.info(
-                                "CorePool._load: restored %d salvaged goal(s) after "
-                                "cold start (session=%s)",
-                                len(salvaged_goals),
-                                session_id,
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "CorePool._load: failed to restore salvaged goals "
-                                "(session=%s): %s",
-                                session_id,
-                                exc,
-                            )
 
             preferred = self.get_session_preferred_llm_provider(session_id)
-            if not preferred and checkpoint_preferred:
-                # 仅当该 provider 仍在当前目录中才恢复；目录已删则静默回落默认
-                prov_map = getattr(self._config.llm, "providers", None) or {}
-                if str(checkpoint_preferred) in prov_map:
-                    try:
-                        self.set_session_preferred_llm_provider(
-                            session_id, str(checkpoint_preferred)
-                        )
-                        preferred = self.get_session_preferred_llm_provider(session_id)
-                        logger.info(
-                            "CorePool._load: restored preferred LLM provider %r from "
-                            "checkpoint (session=%s)",
-                            checkpoint_preferred,
-                            session_id,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(
-                            "CorePool._load: restore preferred LLM from checkpoint "
-                            "failed (session=%s): %s",
-                            session_id,
-                            exc,
-                        )
-                else:
-                    logger.info(
-                        "CorePool._load: checkpoint preferred LLM %r no longer in "
-                        "catalog; using default (session=%s)",
-                        checkpoint_preferred,
-                        session_id,
-                    )
             if preferred:
                 sw = getattr(agent, "switch_model", None)
                 if callable(sw):
@@ -2201,7 +1836,6 @@ class CorePool:
             return
         from system.tools import build_tool_registry
 
-        include_legacy_chat = not session_id.startswith("thread:")
         reg = build_tool_registry(
             profile=profile,
             config=self._config,
@@ -2210,7 +1844,6 @@ class CorePool:
             os_user=kept_os_user,
             memory_owner_dir=kept_mem_dir,
             core_pool=self,
-            include_legacy_chat_tools=include_legacy_chat,
         )
         tool_catalog = build_tool_registry(
             profile=profile,
@@ -2221,7 +1854,6 @@ class CorePool:
             memory_owner_dir=kept_mem_dir,
             core_pool=self,
             filter_by_profile=False,
-            include_legacy_chat_tools=include_legacy_chat,
         )
         from agent_core.tools import VersionedToolRegistry
 

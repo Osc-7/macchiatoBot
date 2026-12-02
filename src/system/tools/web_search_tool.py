@@ -152,7 +152,7 @@ class WebSearchTool(BaseTool):
                     "当前问题看起来是在查找「你和用户自己的历史对话」或之前说过的内容，"
                     "不适合使用联网搜索 web_search。\n\n"
                     "请改用聊天历史相关工具：\n"
-                    "- chat_search：按关键词在 ChatHistoryDB 中搜索历史对话\n"
+                    "- chat_search：按关键词在历史对话（ThreadStore）中搜索\n"
                     "- chat_context：给定 message_id 查看前后上下文\n"
                     "- chat_scroll：从某条消息向上/向下翻页浏览更多历史\n\n"
                     "只有在需要查询互联网公开信息（新闻、资料、文档等）时，才使用 web_search。"

@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
 
 from agent_core.config import Config, MCPServerConfig, MemoryConfig, get_config
 from agent_core.context import ConversationContext, apply_user_message_time_prefix
-from agent_core.kernel_interface.profile import core_profile_to_checkpoint_dict
 from agent_core.llm import (
     LLMClient,
     LLMResponse,
@@ -27,7 +26,6 @@ from agent_core.llm import (
 )
 from agent_core.mcp import MCPClientManager
 from agent_core.memory import (
-    ChatHistoryDB,
     LongTermMemory,
     MemoryCorpus,
     RecallPolicy,
@@ -45,18 +43,12 @@ from agent_core.tools import (
 )
 from agent_core.utils.billing import compute_cost_from_calls
 from agent_core.utils.media import resolve_media_to_content_item
-from system.tools.chat_history_tools import (
-    ChatContextTool,
-    ChatScrollTool,
-    ChatSearchTool,
-)
 from system.tools.web_extractor_tool import WebExtractorTool
 from system.tools.web_search_tool import WebSearchTool
 
 from agent_core.goals import GoalStore
 from agent_core.thread import ThreadCheckpoint, ThreadStore, TurnBuffer
 
-from .checkpoint import CoreCheckpoint, CoreCheckpointManager
 from .media_helpers import (
     append_pending_multimodal_messages,
     collect_outgoing_attachment,
@@ -67,7 +59,6 @@ from .prompt_builder import build_agent_system_prompt
 
 if TYPE_CHECKING:
     from agent_core.interfaces import AgentHooks, AgentRunResult
-    from agent_core.utils.session_logger import SessionLogger
 
 
 def _format_subagent_limit_msg(
@@ -161,7 +152,7 @@ class AgentCore:
         tool_catalog: Optional[VersionedToolRegistry] = None,
         max_iterations: Optional[int] = 10,
         timezone: str = "Asia/Shanghai",
-        session_logger: Optional["SessionLogger"] = None,
+        session_logger: Optional[Any] = None,
         user_id: str = "root",
         source: str = "cli",
         defer_mcp_connect: bool = False,
@@ -291,12 +282,10 @@ class AgentCore:
             score_threshold=mem_cfg.recall_score_threshold,
         )
 
-        # 持久化记忆（长期 / 内容 / 对话历史）仅在 memory_enabled 为真时才初始化，
-        # 以避免为每个 cron:{job} / heartbeat Core 创建独立 data/memory/{source}/{user}/ 目录。
+        # 持久化记忆（长期 / 内容）仅在 memory_enabled 为真时才初始化；
+        # 对话历史与检查点统一由 ThreadStore (threads.db) 持久化。
         self._long_term_memory: Optional[LongTermMemory]
         self._memory_corpus: Optional[MemoryCorpus]
-        self._chat_history_db: Optional[ChatHistoryDB]
-        self._checkpoint_manager: Optional[CoreCheckpointManager] = None
         if self._memory_enabled:
             source_paths = resolve_memory_owner_paths(
                 mem_cfg,
@@ -318,25 +307,9 @@ class AgentCore:
                 qmd_enabled=mem_cfg.qmd_enabled,
                 qmd_command=mem_cfg.qmd_command,
             )
-            # Thread 会话以 threads.db 为权威，不再打开无用的 ChatHistoryDB / checkpoint.json。
-            is_thread_core = bool(
-                self._thread_store is not None or self._thread_id
-            )
-            if not is_thread_core:
-                self._chat_history_db = ChatHistoryDB(
-                    source_paths["chat_history_db_path"],
-                    default_source=None,
-                )
-                self._checkpoint_manager = CoreCheckpointManager(
-                    source_paths["checkpoint_path"]
-                )
-            else:
-                self._chat_history_db = None
-                self._checkpoint_manager = None
         else:
             self._long_term_memory = None
             self._memory_corpus = None
-            self._chat_history_db = None
 
         # 注册工具
         if tools:
@@ -346,17 +319,6 @@ class AgentCore:
                 # 向后兼容：无 CoreProfile 的独立 Agent（常见于单元测试/本地直连）
                 # 默认将显式传入的工具加入工作集，避免需要额外模板配置。
                 self._working_set.add_to_working_set([tool.name for tool in tools])
-
-        # 注册对话历史检索工具
-        if self._memory_enabled and self._chat_history_db is not None:
-            db = self._chat_history_db
-            for chat_tool in [
-                ChatSearchTool(db),
-                ChatContextTool(db),
-                ChatScrollTool(db),
-            ]:
-                if not self._tool_registry.has(chat_tool.name):
-                    self._tool_registry.register(chat_tool)
 
         # Meta：search_tools / call_tool 对所有 Core 注册；
         # search/call 默认连接完整工具 catalog，当前 Core 的 registry 仍用于真实暴露与执行。
@@ -941,22 +903,6 @@ class AgentCore:
             for g in self._goal_store.list_goals(include_completed=include_completed)
         ]
 
-    async def delete_session_history(self, session_id: Optional[str] = None) -> int:
-        """
-        删除指定 session 的对话历史。
-
-        仅删除 ChatHistoryDB 中该 session + source 的消息记录，不影响长期记忆。
-        默认使用当前 Agent 的 session_id。
-        """
-        sid = (session_id or self._session_id or "").strip()
-        if not sid or not self._memory_enabled or self._chat_history_db is None:
-            return 0
-        return await asyncio.to_thread(
-            self._require_chat_history_db().delete_session_messages,
-            sid,
-            source=self._source,
-        )
-
     async def compress_context(
         self,
         *,
@@ -1249,7 +1195,6 @@ class AgentCore:
         上下文压缩由 run_loop 内部检测并通过 ContextOverflowAction 信号交给 Kernel 处理，
         不再在 prepare_turn 阶段启动并行总结任务。
         """
-        await self._sync_external_session_updates()
         self._context.repair_dangling_assistant_tool_calls()
         self._goal_continuation_nudges = 0
         self._current_turn_id += 1
@@ -2018,39 +1963,6 @@ class AgentCore:
             and self._goal_store.has_active_goals()
         ):
             self._maybe_schedule_goal_continuation_wake()
-        # Thread 的对话权威是 threads.db checkpoint；旧 checkpoint.json 只留给非 Thread 会话。
-        if self._checkpoint_manager is not None and not getattr(self, "_thread_id", None):
-            try:
-                profile = getattr(self, "_core_profile", None)
-                ttl = float(
-                    getattr(profile, "session_expired_seconds", None)
-                    or getattr(self._config.agent, "session_expired_seconds", 1800)
-                )
-                self._checkpoint_manager.write(
-                    CoreCheckpoint(
-                        session_id=self._session_id,
-                        owner_id=self._user_id,
-                        source=self._source,
-                        running_summary=self._working_memory.running_summary,
-                        recent_messages=list(self._context.get_messages()),
-                        last_active_at=time.time(),
-                        remaining_ttl_seconds=ttl,
-                        turn_count=self._current_turn_id,
-                        last_history_id=self._last_history_id,
-                        token_usage=dict(self._token_usage),
-                        compression_round=self._working_memory.compression_round,
-                        core_profile=core_profile_to_checkpoint_dict(profile),
-                        active_goals=self._goal_store.to_checkpoint_data(),
-                        preferred_llm_provider=self._checkpoint_preferred_llm_provider(),
-                        remote_workspace=self._checkpoint_remote_workspace(),
-                    )
-                )
-            except Exception as exc:
-                import logging as _logging
-
-                _logging.getLogger(__name__).warning(
-                    "AgentCore: checkpoint write failed: %s", exc
-                )
 
     def _checkpoint_remote_workspace(self) -> Optional[Dict[str, Any]]:
         """写入 checkpoint 的 /remote-use 绑定快照；无绑定或已过期为 None。"""
@@ -2069,51 +1981,6 @@ class AgentCore:
         """
         name = getattr(self, "_user_selected_llm_provider", None)
         return str(name).strip() if isinstance(name, str) and name.strip() else None
-
-    def flush_checkpoint_for_shutdown(self) -> None:
-        """Daemon / Kernel 正常关闭前刷新检查点，将 ``last_active_at`` 更新为当前时刻。
-
-        每轮 turn 结束时才会写入 checkpoint；若会话长时间空闲但仍未超过运行时 TTL，
-        磁盘上的 ``last_active_at`` 会停留在「上一轮结束时刻」。下次启动时
-        ``restore_from_checkpoints`` 用 ``shutdown_at - last_active_at`` 计算 elapsed，
-        会把「空闲时长」误判为停机时间，导致尚未过期的会话无法恢复。
-
-        在 ``evict(..., shutdown=True)`` 路径调用本方法，使暂停语义成立：停机前后不把
-        空闲等待算进恢复时的 TTL 折算。
-        """
-        if self._checkpoint_manager is None or getattr(self, "_thread_id", None):
-            return
-        try:
-            profile = getattr(self, "_core_profile", None)
-            ttl = float(
-                getattr(profile, "session_expired_seconds", None)
-                or getattr(self._config.agent, "session_expired_seconds", 1800)
-            )
-            self._checkpoint_manager.write(
-                CoreCheckpoint(
-                    session_id=self._session_id,
-                    owner_id=self._user_id,
-                    source=self._source,
-                    running_summary=self._working_memory.running_summary,
-                    recent_messages=list(self._context.get_messages()),
-                    last_active_at=time.time(),
-                    remaining_ttl_seconds=ttl,
-                    turn_count=self._current_turn_id,
-                    last_history_id=self._last_history_id,
-                    token_usage=dict(self._token_usage),
-                    compression_round=self._working_memory.compression_round,
-                    core_profile=core_profile_to_checkpoint_dict(profile),
-                    active_goals=self._goal_store.to_checkpoint_data(),
-                    preferred_llm_provider=self._checkpoint_preferred_llm_provider(),
-                    remote_workspace=self._checkpoint_remote_workspace(),
-                )
-            )
-        except Exception as exc:
-            import logging as _logging
-
-            _logging.getLogger(__name__).warning(
-                "AgentCore: shutdown checkpoint flush failed: %s", exc
-            )
 
     def _build_system_prompt(self) -> str:
         """
@@ -2707,105 +2574,6 @@ class AgentCore:
             max_tokens=self._config.memory.max_working_tokens,
         )
 
-        if (
-            not self._memory_enabled
-            or self._chat_history_db is None
-            or sid.startswith("thread:")
-        ):
-            return
-
-        history = await asyncio.to_thread(
-            self._require_chat_history_db().get_session_messages, sid
-        )
-        if not history:
-            return
-        replay_rows = [r for r in history if r.get("role") in {"user", "assistant"}]
-        if replay_messages_limit is not None and replay_messages_limit > 0:
-            replay_rows = replay_rows[-replay_messages_limit:]
-        elif replay_messages_limit is not None and replay_messages_limit <= 0:
-            replay_rows = []
-        for row in replay_rows:
-            role = str(row.get("role", ""))
-            content = str(row.get("content", ""))
-            if role == "user":
-                self._context.add_user_message(content)
-            elif role == "assistant":
-                self._context.add_assistant_message(content=content)
-        self._current_turn_id = sum(1 for r in replay_rows if r.get("role") == "user")
-        self._last_history_id = max(int(r.get("id", 0)) for r in history)
-        if replay_rows:
-            first_ts = replay_rows[0].get("timestamp")
-            if isinstance(first_ts, str) and first_ts.strip():
-                self._session_start_time = first_ts
-
-    def restore_from_checkpoint(self, checkpoint: CoreCheckpoint) -> None:
-        """
-        从检查点恢复会话状态，跳过 ChatHistoryDB 全量重放。
-
-        恢复内容：
-        - ConversationContext.messages（压缩后的上下文窗口）
-        - WorkingMemory（running_summary / compression_round 等元数据，主对话以 messages 为准）
-        - session_id、turn_count、last_history_id、token_usage
-
-        由 CorePool._load() 在读取到有效检查点时调用，
-        替代 activate_session() 的 ChatHistoryDB 重放路径。
-        """
-        self._session_id = checkpoint.session_id
-        self._current_turn_id = checkpoint.turn_count
-        self._last_history_id = checkpoint.last_history_id
-        self._token_usage = {
-            **_default_token_usage_dict(),
-            **dict(checkpoint.token_usage),
-        }
-        self._last_prompt_tokens = None
-        self._last_recall_result = RecallResult()
-        self._pending_multimodal_items.clear()
-
-        self._context.clear()
-        for msg in checkpoint.recent_messages:
-            self._context.messages.append(dict(msg))
-
-        self._working_memory = WorkingMemory(
-            context=self._context,
-            max_tokens=self._config.memory.max_working_tokens,
-        )
-        self._working_memory.running_summary = checkpoint.running_summary
-        self._working_memory.compression_round = getattr(
-            checkpoint, "compression_round", 0
-        )
-        self._goal_store.load_from_checkpoint(getattr(checkpoint, "active_goals", None))
-
-    async def _sync_external_session_updates(self) -> None:
-        """同步其他终端在同一 session 里新增的 user/assistant 消息。"""
-        if (
-            not self._memory_enabled
-            or self._chat_history_db is None
-            or getattr(self, "_thread_id", None)
-            or str(getattr(self, "_session_id", "") or "").startswith("thread:")
-        ):
-            return
-        new_rows = await asyncio.to_thread(
-            self._require_chat_history_db().get_session_messages_after,
-            self._session_id,
-            self._last_history_id,
-            roles=["user", "assistant"],
-            limit=None,
-        )
-        if not new_rows:
-            return
-        for row in new_rows:
-            role = str(row.get("role", ""))
-            content = str(row.get("content", ""))
-            if role == "user":
-                self._context.add_user_message(content)
-            elif role == "assistant":
-                self._context.add_assistant_message(content=content)
-        # 有外部新增时，强制让本轮阈值判断基于当前上下文重估，确保压缩及时触发。
-        self._last_prompt_tokens = None
-        self._last_history_id = max(
-            self._last_history_id, max(int(r.get("id", 0)) for r in new_rows)
-        )
-
     def reset_session(self) -> None:
         """
         重置会话状态（用于 session 切分）：清空对话上下文，生成新的 session_id。
@@ -2852,8 +2620,6 @@ class AgentCore:
         elif self._mcp_closed_by_owner:
             self._mcp_manager = None
             self._mcp_connected = False
-        if self._memory_enabled and self._chat_history_db is not None:
-            self._chat_history_db.close()
 
     async def _persist_chat_message(
         self,
@@ -2864,62 +2630,34 @@ class AgentCore:
         tool_call_id: Optional[str] = None,
         tool_result: Optional[ToolResult] = None,
     ) -> None:
-        """写入对话事件。Thread 会话写入 TurnBuffer，旧会话写入 ChatHistoryDB。"""
-        if self._turn_buffer is not None:
-            if role == "user":
-                self._turn_buffer.add_user_input(
-                    content,
-                    content_refs=list(
-                        getattr(self, "_thread_content_refs", []) or []
-                    ),
-                )
-            elif role == "assistant":
-                self._turn_buffer.add_assistant(content)
-            elif role == "tool":
-                resolved_result = (
-                    tool_result
-                    if isinstance(tool_result, ToolResult)
-                    else ToolResult(success=True, message=content)
-                )
-                self._turn_buffer.add_tool_result(
-                    tool_call_id=str(tool_call_id or ""),
-                    tool_name=tool_name or "",
-                    result=resolved_result,
-                )
-            else:
-                self._turn_buffer.add_state(
-                    "message",
-                    {"role": role, "text": content, "tool_name": tool_name},
-                )
-            # Thread 路径以 threads.db 为对话权威，不再双写 ChatHistoryDB。
+        """写入对话事件到当前 Thread 的 TurnBuffer（由 ThreadCoordinator 原子提交至 threads.db）。"""
+        if self._turn_buffer is None:
             return
-        if not self._memory_enabled or self._chat_history_db is None:
-            return
-        from system.automation.thread_session import is_thread_session
-
-        if is_thread_session(self._session_id) or getattr(self, "_thread_id", None):
-            return
-        db = self._require_chat_history_db()
-        msg_id = await asyncio.to_thread(
-            db.write_message,
-            self._session_id,
-            role,
-            content,
-            tool_name,
-            None,
-            self._source,
-        )
-        self._last_history_id = max(self._last_history_id, int(msg_id))
-
-    def _require_chat_history_db(self) -> ChatHistoryDB:
-        """
-        返回非可选的 ChatHistoryDB。
-
-        仅在已确认记忆系统启用且 ChatHistoryDB 已初始化的路径中调用。
-        """
-        if self._chat_history_db is None:
-            raise RuntimeError("ChatHistoryDB is not initialized")
-        return self._chat_history_db
+        if role == "user":
+            self._turn_buffer.add_user_input(
+                content,
+                content_refs=list(
+                    getattr(self, "_thread_content_refs", []) or []
+                ),
+            )
+        elif role == "assistant":
+            self._turn_buffer.add_assistant(content)
+        elif role == "tool":
+            resolved_result = (
+                tool_result
+                if isinstance(tool_result, ToolResult)
+                else ToolResult(success=True, message=content)
+            )
+            self._turn_buffer.add_tool_result(
+                tool_call_id=str(tool_call_id or ""),
+                tool_name=tool_name or "",
+                result=resolved_result,
+            )
+        else:
+            self._turn_buffer.add_state(
+                "message",
+                {"role": role, "text": content, "tool_name": tool_name},
+            )
 
     def _require_long_term_memory(self) -> LongTermMemory:
         """

@@ -1003,9 +1003,7 @@ async def _main() -> None:
         job_def_repo=job_def_repo, job_run_repo=job_run_repo, task_queue=queue
     )
 
-    kernel_tool_registry = build_tool_registry(
-        config=cfg, include_legacy_chat_tools=False
-    )
+    kernel_tool_registry = build_tool_registry(config=cfg)
     kernel = AgentKernel(tool_registry=kernel_tool_registry)
     # 仅作 fallback：正常 evict 时 CorePool 会把 agent._summary_llm_client 传进来，
     # 从而跟随会话 provider / frontend_providers / /model。全局 client 不感知 session。

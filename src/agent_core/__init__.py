@@ -12,7 +12,6 @@ from typing import Any
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AgentCore": (".agent.agent", "AgentCore"),
-    "CoreSessionAdapter": (".adapters.core_session_adapter", "CoreSessionAdapter"),
     "ConversationContext": (".context", "ConversationContext"),
     "TimeContext": (".context", "TimeContext"),
     "get_time_context": (".context", "get_time_context"),

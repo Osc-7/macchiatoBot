@@ -1,4 +1,4 @@
-"""Offline commands for Thread migration and principal administration."""
+"""Offline commands for principal administration."""
 
 from __future__ import annotations
 
@@ -6,10 +6,9 @@ import argparse
 import sys
 from pathlib import Path
 
-from agent_core.thread.importer import (
+from agent_core.thread.maintenance import (
     merge_long_term_memory,
     merge_principal_threads,
-    migrate_memory_base,
 )
 from system.automation.auth.cleanup import (
     DEFAULT_EXTRA_DROP_LEGACY,
@@ -21,40 +20,12 @@ from system.automation.auth.store import AuthStore, default_auth_db_path
 
 def main_thread_admin(argv: list[str]) -> int:
     if not argv:
-        print(
-            "用法: macchiato migrate threads | macchiato principal bootstrap|merge|cleanup"
-        )
+        print("用法: macchiato principal bootstrap|merge|cleanup")
         return 2
-    if argv[0] == "migrate":
-        return _migrate(argv[1:])
     if argv[0] == "principal":
         return _principal(argv[1:])
     print(f"未知命令: {argv[0]}")
     return 2
-
-
-def _migrate(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="macchiato migrate")
-    parser.add_argument("topic", nargs="?", default="threads")
-    parser.add_argument("--memory-base", default="data/memory")
-    parser.add_argument("--auth-db", default=default_auth_db_path())
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args(argv)
-    if args.topic != "threads":
-        print("目前只支持 migrate threads")
-        return 2
-    auth = AuthStore(args.auth_db)
-    try:
-        report = migrate_memory_base(
-            args.memory_base, auth, dry_run=args.dry_run
-        )
-    finally:
-        auth.close()
-    print(
-        f"principals={len(report.principals)} threads={len(report.threads)} "
-        f"skipped={len(report.skipped)} dry_run={report.dry_run}"
-    )
-    return 0
 
 
 def _principal(argv: list[str]) -> int:

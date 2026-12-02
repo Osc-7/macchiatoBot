@@ -186,14 +186,3 @@ def get_remote_workspace_skills_index(session_id: str) -> str:
             return ""
         cached = _SKILLS_INDEX_BY_SESSION.get(sid) or {}
         return str(cached.get("index") or "").strip()
-
-
-def format_remote_workspace_prompt_suffix(
-    state: RemoteWorkspaceState,
-) -> str:
-    """Deprecated: remote mode is announced via conversation notices, not system.
-
-    Kept as a no-op for callers/tests that still import the symbol.
-    """
-    _ = state
-    return ""

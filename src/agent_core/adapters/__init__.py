@@ -1,5 +1,3 @@
-"""Core 适配器导出。"""
+"""Core 适配器包。"""
 
-from .core_session_adapter import CoreSessionAdapter
-
-__all__ = ["CoreSessionAdapter"]
+__all__: list[str] = []

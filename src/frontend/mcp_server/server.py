@@ -61,7 +61,6 @@ class ScheduleToolsMCPServer:
             memory_source="principal",
             os_user=os_user,
             memory_owner_dir=memory_owner_dir,
-            include_legacy_chat_tools=False,
         )
         # 允许调用方额外注入自定义工具
         if tools:

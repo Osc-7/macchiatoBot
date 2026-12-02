@@ -3,7 +3,6 @@
 from .workspace_state import (
     activate_remote_workspace,
     clear_remote_workspace_state,
-    format_remote_workspace_prompt_suffix,
     get_remote_workspace_skills_index,
     get_remote_workspace_state,
     release_remote_workspace,
@@ -30,7 +29,6 @@ __all__ = [
     "clear_remote_workspace_state",
     "format_attachment_sync_notices",
     "format_local_workspace_switch_notice",
-    "format_remote_workspace_prompt_suffix",
     "format_remote_workspace_switch_notice",
     "get_remote_workspace_skills_index",
     "get_remote_workspace_state",

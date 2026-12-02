@@ -19,11 +19,7 @@ from .action import (
 )
 from .loader import InternalLoader, LLMPayload
 from .owner import OwnerContext, canonical_owner_namespace
-from .profile import (
-    CoreProfile,
-    core_profile_from_checkpoint_dict,
-    core_profile_to_checkpoint_dict,
-)
+from .profile import CoreProfile
 
 __all__ = [
     # Actions (Core → Kernel)
@@ -49,6 +45,4 @@ __all__ = [
     "canonical_owner_namespace",
     # Profile
     "CoreProfile",
-    "core_profile_to_checkpoint_dict",
-    "core_profile_from_checkpoint_dict",
 ]

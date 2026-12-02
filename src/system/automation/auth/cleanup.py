@@ -209,7 +209,7 @@ def cleanup_principals_db(
             )
         return report
 
-    from agent_core.thread.importer import merge_principal_threads
+    from agent_core.thread.maintenance import merge_principal_threads
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     backup = path.with_name(f"{path.name}.bak.{stamp}")

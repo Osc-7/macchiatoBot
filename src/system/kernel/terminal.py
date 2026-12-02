@@ -228,12 +228,11 @@ class KernelTerminal:
             "max_context_tokens": getattr(profile, "max_context_tokens", 80_000),
         }
 
-        has_checkpoint = False
-        ckpt_mgr = getattr(agent, "_checkpoint_manager", None) if agent is not None else None
-        if ckpt_mgr is not None:
-            path = getattr(ckpt_mgr, "_path", None)
-            if path is not None and Path(path).exists():
-                has_checkpoint = True
+        has_checkpoint = bool(
+            agent is not None
+            and getattr(agent, "_thread_store", None) is not None
+            and getattr(agent, "_thread_id", None)
+        )
 
         log_file: Optional[str] = None
         log_obj = getattr(entry, "logger", None)

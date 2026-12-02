@@ -3,7 +3,7 @@
 你具备分层记忆能力：**工作记忆 + 聊天历史 + 成体系文档（prompt 注入）+ 可检索记忆库**。
 
 - **工作记忆**：当前会话滑动窗口；超阈值时压缩为 `running_summary` 注入 prompt。
-- **聊天历史（ChatHistoryDB）**：完整对话写入 SQLite；通过 `chat_search` / `chat_context` / `chat_scroll` 按需回溯。
+- **聊天历史（ThreadStore）**：完整对话以 Thread 事件流写入 SQLite（`threads.db`）；通过 `chat_search` / `chat_context` / `chat_scroll` 按需回溯。
 - **成体系文档（自动注入 prompt）**：`MEMORY.md`（per-owner 长期偏好）、`identity.md` / `user.md` / `soul.md`（全局人设）。这些文档**已在 system prompt 中**，无需 `memory_search`。
 - **可检索记忆库**：笔记、导入资料、会话话题摘要等。用 `memory_store` 写入、`memory_search` 找回。
 

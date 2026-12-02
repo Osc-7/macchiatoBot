@@ -30,6 +30,8 @@ from system.multi_agent.models import (
     TERMINAL_RUN_STATUSES,
     WAITABLE_DONE_STATUSES,
 )
+from system.multi_agent.runners.a2a_runner import A2ARunner
+from system.multi_agent.runners.acp_runner import ACPRunner
 from system.multi_agent.runners.base import RunnerContext, SubagentRunner
 from system.multi_agent.runners.native_runner import NativeRunner
 
@@ -93,8 +95,10 @@ class SubagentManager:
         self._runners: dict[RunnerKind, SubagentRunner] = {}
         self._live: dict[str, _LiveRun] = {}
         self._waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
-        # Register built-in native runner by default
+        # Register built-in Native, Zed ACP, and Linux Foundation A2A runners
         self.register_runner(NativeRunner())
+        self.register_runner(ACPRunner(config=config))
+        self.register_runner(A2ARunner(config=config))
 
     def attach_runtime(
         self,

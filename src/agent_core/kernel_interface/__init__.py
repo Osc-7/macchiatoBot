@@ -18,6 +18,7 @@ from .action import (
     ToolResultEvent,
 )
 from .loader import InternalLoader, LLMPayload
+from .owner import OwnerContext, canonical_owner_namespace
 from .profile import (
     CoreProfile,
     core_profile_from_checkpoint_dict,
@@ -43,6 +44,9 @@ __all__ = [
     # Loader
     "InternalLoader",
     "LLMPayload",
+    # Owner
+    "OwnerContext",
+    "canonical_owner_namespace",
     # Profile
     "CoreProfile",
     "core_profile_to_checkpoint_dict",

@@ -68,6 +68,8 @@ def merged_bash_write_root_paths(
     app_config: Optional["Config"] = None,
     include_canonical_memory_owner: bool = True,
     os_user: Optional[str] = None,
+    memory_owner_dir: Optional[str] = None,
+    owner_ref: Optional[str] = None,
 ) -> List[Path]:
     """全局 bash_extra_write_roots + 每用户 ACL + 可选真实 data/memory/{fe}/{uid}，去重后供 BashSecurity/file_tools。"""
     pr = resolve_project_root().resolve()
@@ -80,12 +82,14 @@ def merged_bash_write_root_paths(
         source,
         user_id,
         access_mode="write",
+        owner_ref=owner_ref,
     )
     user_paths = [Path(p).resolve() for p in user_strs]
     ephemeral_strs = list_ephemeral_path_prefixes(
         source,
         user_id,
         access_mode="write",
+        owner_ref=owner_ref,
     )
     ephemeral_paths = [Path(p).resolve() for p in ephemeral_strs]
     mem_paths: List[Path] = []
@@ -94,7 +98,12 @@ def merged_bash_write_root_paths(
         if mem is not None and getattr(mem, "enabled", True):
             try:
                 mp = resolve_memory_owner_paths(
-                    mem, user_id, config=app_config, source=source, os_user=os_user
+                    mem,
+                    user_id,
+                    config=app_config,
+                    source=source,
+                    os_user=os_user,
+                    owner_dir_override=memory_owner_dir,
                 )
                 mem_paths.append(Path(mp["chat_history_db_path"]).parent.resolve())
             except Exception:
@@ -202,10 +211,14 @@ def resolve_workspace_tmp_dir(
     user_id: str,
     *,
     source: str = "cli",
+    owner_ref: Optional[str] = None,
 ) -> str:
-    """返回 /tmp/macchiato/{frontend}/{user_id}/ 目录路径字符串。"""
-    fe = validate_logic_namespace_segment(_ns_segment(source, "cli"), what="frontend")
-    uid = validate_logic_namespace_segment(_ns_segment(user_id, "root"), what="user_id")
+    """返回 /tmp/macchiato/{namespace}/{owner}/ 目录路径字符串（Principal/Space 跨频道统一）。"""
+    from agent_core.kernel_interface.owner import canonical_owner_namespace
+
+    ns_src, ns_uid = canonical_owner_namespace(source, user_id, owner_ref=owner_ref)
+    fe = validate_logic_namespace_segment(ns_src, what="frontend")
+    uid = validate_logic_namespace_segment(ns_uid, what="user_id")
     return str(tmp_macchiato_base_dir() / fe / uid)
 
 

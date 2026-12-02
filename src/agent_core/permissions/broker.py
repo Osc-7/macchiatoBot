@@ -330,6 +330,16 @@ class PermissionBroker:
 
     @staticmethod
     def _is_unattended_source(exec_ctx: Dict[str, Any]) -> bool:
+        turn_profile = exec_ctx.get("_turn_profile")
+        if turn_profile is not None:
+            if getattr(turn_profile, "unattended", False):
+                return True
+            tp_ch = str(getattr(turn_profile, "channel_id", "") or "").strip().lower()
+            if tp_ch in _UNATTENDED_APPROVAL_SOURCES:
+                return True
+        fe = str(exec_ctx.get("frontend_id") or "").strip().lower()
+        if fe in _UNATTENDED_APPROVAL_SOURCES:
+            return True
         src, _uid = _source_user(exec_ctx)
         return src in _UNATTENDED_APPROVAL_SOURCES
 
@@ -376,6 +386,9 @@ class PermissionBroker:
         if not grants:
             return []
         src, uid = _source_user(exec_ctx)
+        owner_ref = str(exec_ctx.get("owner_ref") or "").strip() or None
+        os_user = str(exec_ctx.get("os_user") or "").strip() or None
+        memory_owner_dir = str(exec_ctx.get("memory_owner_dir") or "").strip() or None
         applied: List[PathGrant] = []
         for grant in grants:
             pfx = str(Path(grant.path_prefix).expanduser().resolve())
@@ -392,6 +405,9 @@ class PermissionBroker:
                     pfx,
                     access_mode=grant.access_mode,
                     config=self._config,
+                    owner_ref=owner_ref,
+                    os_user=os_user,
+                    memory_owner_dir=memory_owner_dir,
                 )
             else:
                 add_ephemeral_path_prefix(
@@ -400,6 +416,9 @@ class PermissionBroker:
                     pfx,
                     access_mode=grant.access_mode,
                     config=self._config,
+                    owner_ref=owner_ref,
+                    os_user=os_user,
+                    memory_owner_dir=memory_owner_dir,
                 )
             applied.append(normalized)
         return applied

@@ -586,6 +586,8 @@ def resolve_overflow_dirs(
     source: str,
     profile: Any = None,
     overflow_dir_name: str = ".tool_results",
+    os_user: Optional[str] = None,
+    owner_ref: Optional[str] = None,
 ) -> Tuple[str, bool, Optional[str]]:
     """
     解析 ``maybe_offload_tool_result`` 所需的目录信息（封装与 workspace_paths 的耦合）。
@@ -593,7 +595,7 @@ def resolve_overflow_dirs(
     Returns
     -------
     (workspace_dir, is_workspace_admin, admin_overflow_dir)
-        * ``workspace_dir``：``{workspace_base_dir}/{frontend}/{user_id}/``，
+        * ``workspace_dir``：``{workspace_base_dir}/{frontend}/{user_id}/`` 或 Linux 账号 home，
           普通用户的转储基址；
         * ``is_workspace_admin``：当前 Core 是否被视为工作区管理员；
         * ``admin_overflow_dir``：管理员模式下的转储目录（位于
@@ -605,9 +607,18 @@ def resolve_overflow_dirs(
         resolve_workspace_tmp_dir,
     )
 
-    workspace_dir = resolve_workspace_owner_dir(cmd_cfg, user_id, source=source)
+    workspace_dir = resolve_workspace_owner_dir(
+        cmd_cfg, user_id, source=source, os_user=os_user
+    )
     admin = is_bash_workspace_admin(cmd_cfg, source, user_id, profile)
     admin_dir: Optional[str] = None
     if admin:
-        admin_dir = str(Path(resolve_workspace_tmp_dir(cmd_cfg, user_id, source=source)) / overflow_dir_name)
+        admin_dir = str(
+            Path(
+                resolve_workspace_tmp_dir(
+                    cmd_cfg, user_id, source=source, owner_ref=owner_ref
+                )
+            )
+            / overflow_dir_name
+        )
     return workspace_dir, admin, admin_dir

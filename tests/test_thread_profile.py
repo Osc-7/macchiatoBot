@@ -47,7 +47,7 @@ def test_feishu_principal_keeps_workspace_admin():
         auth, legacy_key="feishu:ou_owner", config=cfg
     )
     assert profile.mode == "full"
-    assert profile.frontend_id == "feishu"
+    assert profile.frontend_id == "principal"
     assert profile.allowed_tools is None
     assert profile.allow_dangerous_commands is True
     assert profile.bash_workspace_admin is True

@@ -226,6 +226,7 @@ class AuthStore:
                 space_id TEXT PRIMARY KEY,
                 channel_id TEXT NOT NULL,
                 external_id TEXT NOT NULL,
+                os_user TEXT,
                 memory_dir TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 UNIQUE(channel_id, external_id)
@@ -283,7 +284,28 @@ class AuthStore:
         )
         self._ensure_presence_thread_column()
         self._ensure_remote_workspace_snapshot_column()
+        self._ensure_space_os_user_column()
         self._conn.commit()
+
+    def _ensure_space_os_user_column(self) -> None:
+        cols = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(spaces)")
+        }
+        if "os_user" not in cols:
+            self._raw_conn.execute("ALTER TABLE spaces ADD COLUMN os_user TEXT")
+        rows = self._raw_conn.execute(
+            "SELECT space_id, channel_id, external_id FROM spaces WHERE os_user IS NULL OR os_user=''"
+        ).fetchall()
+        if rows:
+            from agent_core.bash_os_user import logic_os_user_name
+
+            for row in rows:
+                name = logic_os_user_name(str(row["channel_id"]), str(row["external_id"]))
+                self._raw_conn.execute(
+                    "UPDATE spaces SET os_user=? WHERE space_id=?",
+                    (name, str(row["space_id"])),
+                )
 
     def _ensure_presence_thread_column(self) -> None:
         cols = {
@@ -349,7 +371,12 @@ class AuthStore:
         return _principal(row) if row else None
 
     def ensure_space(
-        self, *, channel_id: str, external_id: str, memory_dir: str
+        self,
+        *,
+        channel_id: str,
+        external_id: str,
+        memory_dir: str,
+        os_user: str | None = None,
     ) -> Space:
         row = self._conn.execute(
             "SELECT * FROM spaces WHERE channel_id=? AND external_id=?",
@@ -357,11 +384,14 @@ class AuthStore:
         ).fetchone()
         if row is not None:
             return _space(row)
+        from agent_core.bash_os_user import canonical_space_os_user
+
         space_id = f"s_{uuid.uuid4().hex}"
+        resolved_os_user = (os_user or "").strip() or canonical_space_os_user(space_id)
         with self._write() as cur:
             cur.execute(
-                "INSERT INTO spaces(space_id, channel_id, external_id, memory_dir, created_at) VALUES (?, ?, ?, ?, ?)",
-                (space_id, channel_id, external_id, memory_dir, _now()),
+                "INSERT INTO spaces(space_id, channel_id, external_id, os_user, memory_dir, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (space_id, channel_id, external_id, resolved_os_user, memory_dir, _now()),
             )
         return self.get_space(space_id)  # type: ignore[return-value]
 
@@ -1055,9 +1085,15 @@ def _principal(row: sqlite3.Row) -> Principal:
 
 
 def _space(row: sqlite3.Row) -> Space:
+    os_user = ""
+    try:
+        os_user = str(row["os_user"] or "").strip()
+    except (IndexError, KeyError):
+        os_user = ""
     return Space(
         space_id=str(row["space_id"]),
         channel_id=str(row["channel_id"]),
         external_id=str(row["external_id"]),
         memory_dir=str(row["memory_dir"]),
+        os_user=os_user,
     )

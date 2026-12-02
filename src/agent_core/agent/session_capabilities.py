@@ -48,6 +48,8 @@ def resolve_session_capabilities(
     profile: Optional[Any] = None,
     bash_workspace_admin: Optional[bool] = None,
     os_user: Optional[str] = None,
+    memory_owner_dir: Optional[str] = None,
+    owner_ref: Optional[str] = None,
 ) -> SessionCapabilities:
     from agent_core.agent.memory_paths import resolve_memory_owner_paths
     from agent_core.agent.path_grants import (
@@ -78,7 +80,9 @@ def resolve_session_capabilities(
     )
     project_root = resolve_project_root().resolve()
     tmp_root = Path(
-        resolve_workspace_tmp_dir(cmd_cfg, user_id, source=source)
+        resolve_workspace_tmp_dir(
+            cmd_cfg, user_id, source=source, owner_ref=owner_ref
+        )
     ).expanduser().resolve()
 
     run_as_user: Optional[str] = None
@@ -87,6 +91,7 @@ def resolve_session_capabilities(
         if workspace_isolated and platform_supports_runuser() and runuser_available(runuser_path):
             run_as_user = resolve_owner_os_user(
                 os_user=os_user,
+                owner_ref=owner_ref,
                 source=source,
                 user_id=user_id,
                 prefix=str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_")),
@@ -123,7 +128,12 @@ def resolve_session_capabilities(
     if memory_cfg is not None and getattr(memory_cfg, "enabled", True):
         try:
             mem_paths = resolve_memory_owner_paths(
-                memory_cfg, user_id, config=config, source=source, os_user=os_user
+                memory_cfg,
+                user_id,
+                config=config,
+                source=source,
+                os_user=os_user,
+                owner_dir_override=memory_owner_dir,
             )
             memory_root = Path(mem_paths["chat_history_db_path"]).parent.resolve()
             readable_roots.append(memory_root)
@@ -137,6 +147,8 @@ def resolve_session_capabilities(
         user_id,
         app_config=config,
         os_user=os_user,
+        memory_owner_dir=memory_owner_dir,
+        owner_ref=owner_ref,
     )
     writable_roots.extend(extra_write_roots)
     readable_roots.extend(extra_write_roots)
@@ -148,6 +160,7 @@ def resolve_session_capabilities(
             source,
             user_id,
             access_mode="read",
+            owner_ref=owner_ref,
         )
     )
     readable_roots.extend(
@@ -156,6 +169,7 @@ def resolve_session_capabilities(
             source,
             user_id,
             access_mode="read",
+            owner_ref=owner_ref,
         )
     )
 
@@ -201,6 +215,8 @@ def resolve_session_capabilities_from_exec_ctx(
         profile=profile,
         bash_workspace_admin=ctx.get("bash_workspace_admin"),
         os_user=str(ctx.get("os_user") or "").strip() or None,
+        memory_owner_dir=str(ctx.get("memory_owner_dir") or "").strip() or None,
+        owner_ref=str(ctx.get("owner_ref") or "").strip() or None,
     )
 
 
@@ -211,4 +227,6 @@ def resolve_session_capabilities_from_agent(agent: Any) -> SessionCapabilities:
         user_id=getattr(agent, "_user_id", "root") or "root",
         profile=getattr(agent, "_core_profile", None),
         os_user=getattr(agent, "_os_user", None),
+        memory_owner_dir=getattr(agent, "_memory_owner_dir", None),
+        owner_ref=getattr(agent, "_owner_ref", None),
     )

@@ -51,6 +51,12 @@ def canonical_principal_os_user(principal_id: str, *, prefix: str = "m_") -> str
     return logic_os_user_name("principal", ref, prefix=prefix)
 
 
+def canonical_space_os_user(space_id: str, *, prefix: str = "m_") -> str:
+    """Linux 用户名只由 Space id 决定，与群组频道解耦。"""
+    ref = (space_id or "").strip() or "unknown"
+    return logic_os_user_name("space", ref, prefix=prefix)
+
+
 def resolve_owner_os_user(
     *,
     os_user: str | None = None,
@@ -62,14 +68,15 @@ def resolve_owner_os_user(
 ) -> str:
     """解析 Linux 用户名。
 
-    顺序：显式 os_user、Principal id（owner_ref）、legacy_key、source+user_id。
-    群 Space 不传 owner_ref，仍按频道和外部 id 命名。
+    顺序：显式 os_user、owner_ref（Principal ``p_*`` / Space ``s_*``）、legacy_key、source+user_id。
     """
     explicit = (os_user or "").strip()
     if explicit:
         return explicit
     ref = (owner_ref or "").strip()
     if ref:
+        if ref.startswith("s_"):
+            return canonical_space_os_user(ref, prefix=prefix)
         return canonical_principal_os_user(ref, prefix=prefix)
     legacy = (legacy_key or "").strip()
     if legacy and ":" in legacy:
@@ -677,7 +684,9 @@ def migrate_principal_os_identities(cmd_cfg: "CommandToolsConfig") -> None:
 def _existing_managed_sudo_accounts(cmd_cfg: "CommandToolsConfig") -> set[str]:
     """Discover existing macchiato-managed accounts present in sudoers.d or sudo group."""
     found: set[str] = set()
-    prefix = (getattr(cmd_cfg, "bash_os_user_prefix", "m_") or "m_").strip() or "m_"
+    prefix = (
+        getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_") or "m_"
+    ).strip() or "m_"
     sudoers_dir = Path(
         (
             getattr(cmd_cfg, "bash_os_admin_sudoers_dir", "/etc/sudoers.d")

@@ -151,8 +151,9 @@ def _enrich_content_refs_with_context(
     *,
     source: str,
     user_id: str,
+    os_user: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """在前端传入的 content_refs 上补齐 source/user_id，供 resolver 落盘到正确工作区。"""
+    """在前端传入的 content_refs 上补齐 source/user_id/os_user，供 resolver 落盘到正确工作区。"""
     enriched: List[Dict[str, Any]] = []
     for raw in raw_refs or []:
         if isinstance(raw, dict):
@@ -167,6 +168,8 @@ def _enrich_content_refs_with_context(
         extra_dict = dict(extra) if isinstance(extra, dict) else {}
         extra_dict.setdefault("source", source)
         extra_dict.setdefault("user_id", user_id)
+        if (os_user or "").strip():
+            extra_dict.setdefault("os_user", (os_user or "").strip())
         item["extra"] = extra_dict
         enriched.append(item)
     return enriched
@@ -701,6 +704,8 @@ class AutomationCoreGateway:
                         user_id=str(
                             metadata.get("user_id") or self._owner_id or "unknown"
                         ),
+                        os_user=str(metadata.get("_principal_os_user") or "").strip()
+                        or None,
                     )
                 ]
                 content_items = await resolve_content_refs(refs)

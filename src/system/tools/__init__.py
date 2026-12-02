@@ -474,6 +474,7 @@ def build_tool_registry(
     memory_owner_dir: Optional[str] = None,
     core_pool: Optional["CorePool"] = None,
     filter_by_profile: bool = True,
+    include_legacy_chat_tools: bool = True,
 ) -> VersionedToolRegistry:
     cfg = config or get_config()
     registry = VersionedToolRegistry()
@@ -495,16 +496,17 @@ def build_tool_registry(
                 memory_owner_dir=memory_owner_dir,
             )
         )
-        tools.extend(
-            _build_chat_history_tools(
-                cfg,
-                memory_owner_id=memory_owner_id,
-                memory_source=memory_source
-                or (profile.frontend_id if profile else None),
-                os_user=os_user,
-                memory_owner_dir=memory_owner_dir,
+        if include_legacy_chat_tools:
+            tools.extend(
+                _build_chat_history_tools(
+                    cfg,
+                    memory_owner_id=memory_owner_id,
+                    memory_source=memory_source
+                    or (profile.frontend_id if profile else None),
+                    os_user=os_user,
+                    memory_owner_dir=memory_owner_dir,
+                )
             )
-        )
     tools.extend(_build_multimodal_tools(cfg))
     tools.extend(_build_canvas_tools(cfg))
     tools.extend(_build_shuiyuan_tools(cfg))

@@ -200,6 +200,10 @@ class BashSecurity:
         self,
         source: str,
         user_id: str,
+        *,
+        os_user: Optional[str] = None,
+        memory_owner_dir: Optional[str] = None,
+        owner_ref: Optional[str] = None,
     ) -> None:
         """从全局 Config 重新合并可写根（含 ACL 文件），供 request_permission 写入后下一轮 bash 生效。"""
         if not self._workspace_jail_root:
@@ -213,6 +217,9 @@ class BashSecurity:
             source,
             user_id,
             app_config=cfg,
+            os_user=os_user,
+            memory_owner_dir=memory_owner_dir,
+            owner_ref=owner_ref,
         )
         jail = Path(self._workspace_jail_root).resolve()
         tmp_r = (

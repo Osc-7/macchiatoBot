@@ -24,13 +24,17 @@ class Space:
     channel_id: str
     external_id: str
     memory_dir: str
+    os_user: str = ""
 
-    @property
-    def os_user(self) -> str:
-        """Group Space Linux identity: stable from channel + external chat id."""
-        from agent_core.bash_os_user import logic_os_user_name
+    def __post_init__(self) -> None:
+        if not (self.os_user or "").strip():
+            from agent_core.bash_os_user import logic_os_user_name
 
-        return logic_os_user_name(self.channel_id, self.external_id)
+            object.__setattr__(
+                self,
+                "os_user",
+                logic_os_user_name(self.channel_id, self.external_id),
+            )
 
 
 @dataclass(frozen=True)

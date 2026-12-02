@@ -205,7 +205,15 @@ class AgentCore:
         self._os_user = (os_user or "").strip() or None
         self._turn_buffer: Optional[TurnBuffer] = None
         self._thread_kind: Optional[str] = None
-        frontend_override = self._config.llm.frontend_providers.get(self._source)
+        _provider_frontend = (
+            str(getattr(core_profile, "frontend_id", "") or "").strip()
+            if core_profile is not None
+            else ""
+        )
+        frontend_override = (
+            self._config.llm.frontend_providers.get(_provider_frontend)
+            or self._config.llm.frontend_providers.get(self._source)
+        )
         self._llm_client = LLMClient(self._config, model_override=frontend_override)
         summary_model = getattr(self._config.llm, "summary_model", None)
         self._summary_llm_client = (
@@ -2536,6 +2544,8 @@ class AgentCore:
                 source=self._source,
                 profile=getattr(self, "_core_profile", None),
                 overflow_dir_name=overflow_dir_name,
+                os_user=getattr(self, "_os_user", None),
+                owner_ref=getattr(self, "_owner_ref", None),
             )
         except Exception as exc:  # pragma: no cover —— workspace_paths 极少抛
             logger.warning(
@@ -3048,6 +3058,9 @@ class AgentCore:
                     self._source,
                     self._user_id,
                     app_config=self._config,
+                    os_user=getattr(self, "_os_user", None),
+                    memory_owner_dir=getattr(self, "_memory_owner_dir", None),
+                    owner_ref=getattr(self, "_owner_ref", None),
                 )
                 if ws_restricted
                 else []

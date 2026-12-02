@@ -99,7 +99,16 @@ def build_agent_system_prompt(agent: Any) -> str:
     """
     scopes = _visible_scopes(agent)
 
-    recipe = get_recipe(getattr(agent, "_source", "cli") or "cli")
+    turn_profile = getattr(agent, "_turn_profile", None)
+    core_profile = getattr(agent, "_core_profile", None)
+    recipe_key = (
+        str(getattr(turn_profile, "prompt_recipe", "") or "").strip()
+        or str(getattr(turn_profile, "channel_id", "") or "").strip()
+        or str(getattr(core_profile, "frontend_id", "") or "").strip()
+        or getattr(agent, "_source", "cli")
+        or "cli"
+    )
+    recipe = get_recipe(recipe_key)
     session_id = getattr(agent, "_session_id", "") or ""
     remote_state = get_remote_workspace_state(session_id)
     remote_active = remote_state is not None

@@ -110,16 +110,49 @@ class InternalLoader:
         tools = agent._last_snapshot.openai_tools
         visible_names: set = set(agent._last_snapshot.tool_names)
 
-        # 用户态权限过滤：根据 CoreProfile 限制 LLM 可见的工具集
+        # 用户态权限过滤：根据 CoreProfile 与每轮 TurnProfile 限制 LLM 可见的工具集
         profile = getattr(agent, "_core_profile", None)
-        if profile is not None:
+        turn_profile = getattr(agent, "_turn_profile", None)
+        deny_extra = (
+            getattr(turn_profile, "deny_tools_extra", frozenset())
+            if turn_profile is not None
+            else frozenset()
+        )
+        block_side_effects = bool(
+            getattr(turn_profile, "block_side_effects", False)
+            if turn_profile is not None
+            else False
+        )
+        registry = getattr(agent, "_tool_registry", None)
+
+        def _is_visible_tool(name: str) -> bool:
+            if not name:
+                return False
+            if profile is not None and not profile.is_tool_allowed(name):
+                return False
+            if deny_extra and name in deny_extra:
+                return False
+            if block_side_effects and name not in {"search_tools", "call_tool"}:
+                from agent_core.thread.journal import tool_has_side_effect
+
+                impl = registry.get(name) if registry is not None else None
+                defn = (
+                    impl.get_definition()
+                    if impl is not None and callable(getattr(impl, "get_definition", None))
+                    else getattr(impl, "definition", None)
+                )
+                if tool_has_side_effect(name, defn):
+                    return False
+            return True
+
+        if profile is not None or deny_extra or block_side_effects:
             tools = [
                 t
                 for t in tools
-                if profile.is_tool_allowed(t.get("function", {}).get("name", ""))
+                if _is_visible_tool(t.get("function", {}).get("name", ""))
             ]
             visible_names = {
-                name for name in visible_names if profile.is_tool_allowed(name)
+                name for name in visible_names if _is_visible_tool(name)
             }
 
         agent._current_visible_tools = visible_names

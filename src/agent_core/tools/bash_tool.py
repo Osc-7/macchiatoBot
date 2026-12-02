@@ -899,6 +899,9 @@ class BashTool(BaseTool):
             self._security.refresh_write_roots_from_config(
                 str(exec_ctx.get("source") or "cli"),
                 str(exec_ctx.get("user_id") or "root"),
+                os_user=str(exec_ctx.get("os_user") or "").strip() or None,
+                memory_owner_dir=str(exec_ctx.get("memory_owner_dir") or "").strip() or None,
+                owner_ref=str(exec_ctx.get("owner_ref") or "").strip() or None,
             )
         return self._security
 

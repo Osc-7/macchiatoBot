@@ -58,7 +58,8 @@ def _infer_owner_from_session_id(session_id: str) -> tuple[str, str]:
     if sid.startswith("thread:"):
         parts = sid.split(":", 2)
         owner = parts[1].strip() if len(parts) >= 2 else ""
-        return "principal", owner or "unknown"
+        ns = "space" if owner.startswith("s_") else "principal"
+        return ns, owner or "unknown"
     if sid.startswith("shuiyuan:"):
         rest = sid[9:].strip()
         return "shuiyuan", rest or "unknown"
@@ -88,10 +89,12 @@ def _resolve_core_owner(
     if sid.startswith("thread:"):
         parts = sid.split(":", 2)
         owner = parts[1].strip() if len(parts) >= 2 else ""
-        # 飞书/CLI 只是登录入口。Principal 的 Thread 工作区必须跟这个 Principal
-        # 走，不能因为本轮从飞书进来就改成 feishu:{principal_id}。
+        # 飞书/CLI/DSH/Web/水源只是登录入口。Principal/Space 的 Thread 工作区必须跟这个 Owner
+        # 走，不能因为本轮从某个渠道进来就改写命名空间。
         if owner.startswith("p_"):
             return "principal", owner
+        if owner.startswith("s_"):
+            return "space", owner
         if owner and src == "cli" and uid == "root":
             return "principal", owner
         return src, uid
@@ -1286,30 +1289,34 @@ class CorePool:
         mem_cfg = self._config.memory
         base_dir = Path((mem_cfg.memory_base_dir or "./data/memory").strip())
 
-        # 读取 kernel 关闭时间戳；无则无法判断 elapsed，跳过所有恢复
+        # 读取 kernel 关闭时间戳；即使异常重启缺少该文件，仍从 threads.db 恢复近期活跃 Thread。
         shutdown_path = Path(get_kernel_shutdown_at_path(mem_cfg))
-        if not shutdown_path.exists():
-            logger.info(
-                "CorePool.restore_from_checkpoints: missing %s — skipping restore "
-                "(unclean exit or first boot; need graceful KernelScheduler.stop to write it)",
-                shutdown_path.name,
-            )
-            return 0
-        try:
-            shutdown_at = float(shutdown_path.read_text(encoding="utf-8").strip())
-        except Exception as exc:
-            logger.warning(
-                "CorePool.restore_from_checkpoints: failed to read shutdown_at: %s", exc
-            )
-            return 0
-        finally:
-            # 消费后即删，防止后续异常崩溃复用更早一次正常关停的陈旧时间戳。
+        shutdown_at: Optional[float] = None
+        if shutdown_path.exists():
             try:
-                shutdown_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                shutdown_at = float(shutdown_path.read_text(encoding="utf-8").strip())
+            except Exception as exc:
+                logger.warning(
+                    "CorePool.restore_from_checkpoints: failed to read shutdown_at: %s",
+                    exc,
+                )
+            finally:
+                # 消费后即删，防止后续异常崩溃复用更早一次正常关停的陈旧时间戳。
+                try:
+                    shutdown_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-        restored = await self._restore_recent_threads(shutdown_at)
+        restored = await self._restore_recent_threads(
+            shutdown_at if shutdown_at is not None else time.time()
+        )
+        if shutdown_at is None:
+            logger.info(
+                "CorePool.restore_from_checkpoints: missing %s — skipped legacy checkpoint.json restore (restored %d thread(s))",
+                shutdown_path.name,
+                restored,
+            )
+            return restored
         owners_with_threads = self._owners_with_threads_db(base_dir)
 
         checkpoint_files = list(base_dir.glob("*/*/checkpoint.json"))
@@ -1603,7 +1610,7 @@ class CorePool:
                 try:
                     await self.acquire(
                         session_id,
-                        source="principal",
+                        source="space" if owner_ref.startswith("s_") else "principal",
                         user_id=owner_ref,
                         memory_owner_dir=str(owner_dir),
                     )
@@ -1731,6 +1738,7 @@ class CorePool:
         # 优先使用 system.tools.build_tool_registry，与 Kernel/MCP 工具装配一致
         from system.tools import build_tool_registry
 
+        include_legacy_chat = not session_id.startswith("thread:")
         reg = build_tool_registry(
             profile=profile,
             config=self._config,
@@ -1739,6 +1747,7 @@ class CorePool:
             os_user=os_user,
             memory_owner_dir=memory_owner_dir,
             core_pool=self,
+            include_legacy_chat_tools=include_legacy_chat,
         )
         tool_catalog = build_tool_registry(
             profile=profile,
@@ -1749,6 +1758,7 @@ class CorePool:
             memory_owner_dir=memory_owner_dir,
             core_pool=self,
             filter_by_profile=False,
+            include_legacy_chat_tools=include_legacy_chat,
         )
         tools = list(reg.list_tools()[1].values())
         # search_tools / call_tool 需绑定 AgentCore 自身的 ToolWorkingSetManager；
@@ -2191,6 +2201,7 @@ class CorePool:
             return
         from system.tools import build_tool_registry
 
+        include_legacy_chat = not session_id.startswith("thread:")
         reg = build_tool_registry(
             profile=profile,
             config=self._config,
@@ -2199,6 +2210,7 @@ class CorePool:
             os_user=kept_os_user,
             memory_owner_dir=kept_mem_dir,
             core_pool=self,
+            include_legacy_chat_tools=include_legacy_chat,
         )
         tool_catalog = build_tool_registry(
             profile=profile,
@@ -2209,6 +2221,7 @@ class CorePool:
             memory_owner_dir=kept_mem_dir,
             core_pool=self,
             filter_by_profile=False,
+            include_legacy_chat_tools=include_legacy_chat,
         )
         from agent_core.tools import VersionedToolRegistry
 

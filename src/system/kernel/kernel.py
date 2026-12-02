@@ -348,6 +348,16 @@ class AgentKernel:
                                 user_id,
                                 profile,
                             )
+                        frontend_id = (
+                            str(getattr(turn_profile, "channel_id", "") or "").strip()
+                            or (
+                                str(getattr(profile, "frontend_id", "") or "").strip()
+                                if profile is not None
+                                else ""
+                            )
+                            or source
+                            or "cli"
+                        )
                         _ctx = {
                             "profile_mode": profile_mode,
                             "tool_template": (
@@ -366,8 +376,12 @@ class AgentKernel:
                                 else False
                             ),
                             "bash_workspace_admin": bash_workspace_admin,
+                            "frontend_id": frontend_id,
                             "source": source,
                             "user_id": user_id,
+                            "owner_ref": str(
+                                getattr(agent, "_owner_ref", "") or user_id
+                            ).strip(),
                             "os_user": str(getattr(agent, "_os_user", "") or "").strip(),
                             "memory_owner_dir": str(
                                 getattr(agent, "_memory_owner_dir", "") or ""

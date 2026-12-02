@@ -17,11 +17,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_core import AgentCore, CoreSessionAdapter
 from agent_core.bash_os_user import reconcile_admin_linux_users
 from agent_core.config import get_config
 from agent_core.interfaces import AgentHooks
 from agent_core.llm.client import LLMClient
+from agent_core.mcp import MCPClientManager
 from agent_core.tools.agent_wake import (
     deliver_wake_via_inject,
     format_wake_notification,
@@ -45,7 +45,6 @@ from system.automation import (
     AutomationScheduler,
     IPCServerPolicy,
     SessionCutPolicy,
-    SessionRegistry,
     UsageStatsDB,
     default_socket_path,
     set_usage_stats_db,
@@ -67,7 +66,7 @@ from system.kernel import (
     KernelTerminal,
     SessionSummarizer,
 )
-from system.tools import build_tool_registry, get_default_tools
+from system.tools import build_tool_registry
 
 
 def _repo_root() -> Path:
@@ -979,30 +978,6 @@ async def _model_catalog_watch_loop(
         raise
 
 
-def _primary_linux_user(source: str, owner_id: str) -> str | None:
-    """daemon 主 Core 沿用 cli:root 对应 Principal 的 Linux 用户，不再另开 m_cli_root。"""
-    try:
-        from system.automation.auth.store import AuthStore, default_auth_db_path
-    except Exception:
-        return None
-    path = default_auth_db_path()
-    if not Path(path).is_file():
-        return None
-    try:
-        store = AuthStore(path)
-    except Exception:
-        logger.debug("primary linux user lookup failed", exc_info=True)
-        return None
-    try:
-        principal = store.get_principal_by_legacy(f"{source}:{owner_id}")
-        if principal is None:
-            return None
-        name = str(store.resolve_principal_os_user(principal) or "").strip()
-        return name or None
-    finally:
-        store.close()
-
-
 async def _main() -> None:
     cfg = get_config()
     logger.info("automation daemon: reconciling linux admin users (if enabled)")
@@ -1012,11 +987,6 @@ async def _main() -> None:
     install_feishu_operator_error_sender()
     owner_id = (sys.argv[1].strip() if len(sys.argv) > 1 else "root") or "root"
     source = (sys.argv[2].strip() if len(sys.argv) > 2 else "cli") or "cli"
-    primary_os_user = _primary_linux_user(source, owner_id)
-    # 工具在 daemon 进程内加载；修改工具实现/定义（如 file_tools.read_file）后需重启本 daemon 才能生效
-    # 传入 owner_id 和 source 确保记忆工具指向正确的用户目录
-    tools = get_default_tools(config=cfg, user_id=owner_id, source=source)
-    default_session_id = f"{source}:{owner_id}"
 
     queue = AgentTaskQueue()
     recovered = await asyncio.to_thread(queue.recover_stale_running)
@@ -1033,7 +1003,9 @@ async def _main() -> None:
         job_def_repo=job_def_repo, job_run_repo=job_run_repo, task_queue=queue
     )
 
-    kernel_tool_registry = build_tool_registry(config=cfg)
+    kernel_tool_registry = build_tool_registry(
+        config=cfg, include_legacy_chat_tools=False
+    )
     kernel = AgentKernel(tool_registry=kernel_tool_registry)
     # 仅作 fallback：正常 evict 时 CorePool 会把 agent._summary_llm_client 传进来，
     # 从而跟随会话 provider / frontend_providers / /model。全局 client 不感知 session。
@@ -1071,176 +1043,141 @@ async def _main() -> None:
     except Exception:
         logger.exception("thread recovery failed")
 
-    # IPC core session and gateway (interactive frontends)
-    async with AgentCore(
-        config=cfg,
-        tools=tools,
-        max_iterations=cfg.agent.max_iterations,
-        timezone=cfg.time.timezone,
-        user_id=owner_id,
+    gateway = AutomationCoreGateway(
+        kernel_scheduler=scheduler_runtime,
+        policy=SessionCutPolicy(
+            idle_timeout_minutes=int(cfg.memory.idle_timeout_minutes or 30),
+            daily_cutoff_hour=4,
+        ),
+        owner_id=owner_id,
         source=source,
-        os_user=primary_os_user,
-        session_logger=None,
-        defer_mcp_connect=True,
-    ) as core_agent:
-        core_adapter = CoreSessionAdapter(core_agent)
+    )
 
-        async def _session_factory(session_key: str) -> CoreSessionAdapter:
-            created_agent = AgentCore(
-                config=cfg,
-                tools=tools,
-                max_iterations=cfg.agent.max_iterations,
-                timezone=cfg.time.timezone,
-                user_id=owner_id,
-                source=source,
-                os_user=primary_os_user,
-                session_logger=None,
-                defer_mcp_connect=True,
-            )
-            await created_agent.__aenter__()
+    ipc = AutomationIPCServer(
+        gateway,
+        owner_id=owner_id,
+        source=source,
+        socket_path=default_socket_path(),
+        policy=IPCServerPolicy(expire_check_interval_seconds=60),
+        terminal=kernel_terminal,
+    )
+
+    # 在 scheduler_runtime / consumer_task / notify_task 启动前装配好
+    # ThreadCoordinator / store_for / wake_runner，消除冷启动竞态。
+    try:
+        ipc.init_thread_runtime()
+    except Exception:
+        logger.exception("thread runtime init failed")
+
+    await scheduler_runtime.start()
+    consumer_task = asyncio.create_task(
+        _consume_loop(queue, scheduler_runtime, stop_event),
+        name="automation-consumer",
+    )
+
+    notify_enabled = bool(
+        getattr(cfg.command_tools, "bash_job_notify_inject_enabled", True)
+    )
+    agent_wake_enabled = bool(
+        getattr(cfg.command_tools, "agent_wake_inject_enabled", True)
+    )
+    notify_poll = float(
+        getattr(cfg.command_tools, "bash_job_notify_poll_seconds", 3.0) or 3.0
+    )
+    notify_task: asyncio.Task[Any] | None = None
+    if notify_enabled or agent_wake_enabled:
+        if agent_wake_enabled:
+            # 重启后把未触发的 wake 从磁盘捞回来（宽限期外的过期条目会被丢弃）。
             try:
-                adapter = CoreSessionAdapter(created_agent)
-            except BaseException:
-                await created_agent.__aexit__(None, None, None)
-                raise
-            # 不在 factory 里调用 activate_session，由 gateway._create_session 根据
-            # is_expired 状态决定 replay_messages_limit，避免全量历史被错误加载。
-            return adapter
+                from agent_core.tools.agent_wake import restore_persisted_wakes
 
-        gateway = AutomationCoreGateway(
-            core_adapter,
-            kernel_scheduler=scheduler_runtime,
-            session_id=default_session_id,
-            policy=SessionCutPolicy(
-                idle_timeout_minutes=int(cfg.memory.idle_timeout_minutes or 30),
-                daily_cutoff_hour=4,
-            ),
-            session_factory=_session_factory,
-            owner_id=owner_id,
-            source=source,
-            session_registry=SessionRegistry(),
-        )
-        await gateway.activate_primary_session()
-
-        ipc = AutomationIPCServer(
-            gateway,
-            owner_id=owner_id,
-            source=source,
-            socket_path=default_socket_path(),
-            policy=IPCServerPolicy(expire_check_interval_seconds=60),
-            terminal=kernel_terminal,
-        )
-
-        # 在 scheduler_runtime / consumer_task / notify_task 启动前装配好
-        # ThreadCoordinator / store_for / wake_runner，消除冷启动竞态。
-        try:
-            ipc.init_thread_runtime()
-        except Exception:
-            logger.exception("thread runtime init failed")
-
-        await scheduler_runtime.start()
-        consumer_task = asyncio.create_task(
-            _consume_loop(queue, scheduler_runtime, stop_event),
-            name="automation-consumer",
-        )
-
-        notify_enabled = bool(
-            getattr(cfg.command_tools, "bash_job_notify_inject_enabled", True)
-        )
-        agent_wake_enabled = bool(
-            getattr(cfg.command_tools, "agent_wake_inject_enabled", True)
-        )
-        notify_poll = float(
-            getattr(cfg.command_tools, "bash_job_notify_poll_seconds", 3.0) or 3.0
-        )
-        notify_task: asyncio.Task[Any] | None = None
-        if notify_enabled or agent_wake_enabled:
-            if agent_wake_enabled:
-                # 重启后把未触发的 wake 从磁盘捞回来（宽限期外的过期条目会被丢弃）。
-                try:
-                    from agent_core.tools.agent_wake import restore_persisted_wakes
-
-                    restored = restore_persisted_wakes()
-                    if restored:
-                        logger.info(
-                            "agent_wake: restored %d persisted wake(s)", restored
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "agent_wake: restore persisted wakes failed: %s", exc
+                restored = restore_persisted_wakes()
+                if restored:
+                    logger.info(
+                        "agent_wake: restored %d persisted wake(s)", restored
                     )
-            notify_task = asyncio.create_task(
-                _bash_job_notify_loop(
-                    stop_event=stop_event,
-                    scheduler=scheduler_runtime,
-                    core_pool=core_pool,
-                    poll_interval=notify_poll,
-                    agent_wake_enabled=agent_wake_enabled,
-                ),
-                name="bash-job-notify-watcher",
-            )
-
-        catalog_watch_task: asyncio.Task[Any] | None = None
-        catalog_watch_seconds = float(
-            getattr(cfg.llm, "catalog_watch_seconds", 30.0) or 0.0
+            except Exception as exc:
+                logger.warning(
+                    "agent_wake: restore persisted wakes failed: %s", exc
+                )
+        notify_task = asyncio.create_task(
+            _bash_job_notify_loop(
+                stop_event=stop_event,
+                scheduler=scheduler_runtime,
+                core_pool=core_pool,
+                poll_interval=notify_poll,
+                agent_wake_enabled=agent_wake_enabled,
+            ),
+            name="bash-job-notify-watcher",
         )
-        if catalog_watch_seconds > 0:
-            catalog_watch_task = asyncio.create_task(
-                _model_catalog_watch_loop(
-                    stop_event=stop_event, poll_interval=catalog_watch_seconds
-                ),
-                name="model-catalog-watcher",
-            )
 
-        await scheduler.start()
-        await ipc.start()
-        logger.info("Automation daemon started. socket=%s", ipc.socket_path)
+    catalog_watch_task: asyncio.Task[Any] | None = None
+    catalog_watch_seconds = float(
+        getattr(cfg.llm, "catalog_watch_seconds", 30.0) or 0.0
+    )
+    if catalog_watch_seconds > 0:
+        catalog_watch_task = asyncio.create_task(
+            _model_catalog_watch_loop(
+                stop_event=stop_event, poll_interval=catalog_watch_seconds
+            ),
+            name="model-catalog-watcher",
+        )
 
-        # MCP 在后台任务中连接；关闭必须在同一任务中执行（finally 里 close_mcp_only），
-        # 否则 anyio 会报 "Attempted to exit cancel scope in a different task than it was entered in"。
-        async def _mcp_lifecycle_task() -> None:
-            try:
-                if await core_agent.ensure_mcp_connected():
-                    logger.info("MCP connected (deferred)")
-                await stop_event.wait()
-            except asyncio.CancelledError:
-                pass
-            finally:
-                await core_agent.close_mcp_only()
+    await scheduler.start()
+    await ipc.start()
+    logger.info("Automation daemon started. socket=%s", ipc.socket_path)
 
-        mcp_task = asyncio.create_task(_mcp_lifecycle_task(), name="daemon-mcp-connect")
-
+    # 独立 MCP 预热任务（与任何 AgentCore 实例解耦）：
+    # 连接与关闭必须在同一 task 中完成，避免 anyio cancel scope 跨任务报错。
+    async def _mcp_lifecycle_task() -> None:
+        mcp_manager: MCPClientManager | None = None
         try:
-            while True:
-                await asyncio.sleep(1.0)
+            if cfg.mcp.enabled:
+                mcp_manager = MCPClientManager(cfg.mcp)
+                await mcp_manager.connect()
+                logger.info("MCP connected (daemon warmup)")
+            await stop_event.wait()
         except asyncio.CancelledError:
-            stop_event.set()
-            raise
+            pass
+        except Exception:
+            logger.exception("daemon MCP warmup failed")
         finally:
-            # 先由 MCP 所在任务自行 close，再继续主流程关闭
-            mcp_task.cancel()
-            await asyncio.gather(mcp_task, return_exceptions=True)
-            consumer_task.cancel()
-            await asyncio.gather(consumer_task, return_exceptions=True)
-            if remote_server_task is not None:
-                # stop_event 已 set；等 uvicorn should_exit，不要 cancel，否则 lifespan 打 CancelledError
-                await asyncio.gather(remote_server_task, return_exceptions=True)
-            if notify_task is not None:
-                notify_task.cancel()
-                await asyncio.gather(notify_task, return_exceptions=True)
-            if catalog_watch_task is not None:
-                catalog_watch_task.cancel()
-                await asyncio.gather(catalog_watch_task, return_exceptions=True)
-            # 关停顺序：先停止接受新请求并排空调度器/核心池，最后再关闭 SQLite Store，
-            # 避免在途回合提交时遇到 "Cannot operate on a closed database"。
-            await ipc.stop_accepting()
-            await scheduler.stop()
-            await scheduler_runtime.stop()
-            await core_pool.evict_all()
-            await gateway.close()
-            ipc.close_stores()
+            if mcp_manager is not None:
+                try:
+                    await mcp_manager.close()
+                except Exception:
+                    logger.debug("daemon MCP close failed", exc_info=True)
 
-    # 旧版 daemon 级 SessionLogger 已关闭，核心会话日志改由 Kernel/CoreLifecycleLogger 管理。
+    mcp_task = asyncio.create_task(_mcp_lifecycle_task(), name="daemon-mcp-connect")
+
+    try:
+        while True:
+            await asyncio.sleep(1.0)
+    except asyncio.CancelledError:
+        stop_event.set()
+        raise
+    finally:
+        mcp_task.cancel()
+        await asyncio.gather(mcp_task, return_exceptions=True)
+        consumer_task.cancel()
+        await asyncio.gather(consumer_task, return_exceptions=True)
+        if remote_server_task is not None:
+            # stop_event 已 set；等 uvicorn should_exit，不要 cancel，否则 lifespan 打 CancelledError
+            await asyncio.gather(remote_server_task, return_exceptions=True)
+        if notify_task is not None:
+            notify_task.cancel()
+            await asyncio.gather(notify_task, return_exceptions=True)
+        if catalog_watch_task is not None:
+            catalog_watch_task.cancel()
+            await asyncio.gather(catalog_watch_task, return_exceptions=True)
+        # 关停顺序：先停止接受新请求并排空调度器/核心池，最后再关闭 SQLite Store，
+        # 避免在途回合提交时遇到 "Cannot operate on a closed database"。
+        await ipc.stop_accepting()
+        await scheduler.stop()
+        await scheduler_runtime.stop()
+        await core_pool.evict_all()
+        await gateway.close()
+        ipc.close_stores()
 
 
 def main() -> None:

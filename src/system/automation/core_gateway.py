@@ -19,8 +19,6 @@ from agent_core.interfaces import (
     InjectMessageCommand,
 )
 
-from .session_registry import SessionRegistry
-
 if TYPE_CHECKING:
     from system.kernel import KernelScheduler
 
@@ -207,32 +205,26 @@ class AutomationCoreGateway:
 
     def __init__(
         self,
-        core_session: CoreSession,
+        core_session: Optional[CoreSession] = None,
         *,
         kernel_scheduler: "KernelScheduler",
-        session_id: str = "cli:root",
+        session_id: str = "",
         policy: Optional[SessionCutPolicy] = None,
         session_factory: Optional[CoreSessionFactory] = None,
         owner_id: str = "root",
         source: str = "cli",
-        session_registry: Optional[SessionRegistry] = None,
+        session_registry: Optional[Any] = None,
     ):
+        _ = (session_factory, session_registry)
         self._kernel_scheduler: "KernelScheduler" = kernel_scheduler
-        self._sessions: Dict[str, CoreSession] = {session_id: core_session}
-        self._owned_sessions: set[str] = set()
-        self._active_session_id = session_id
+        self._fallback_core_session: Optional[CoreSession] = core_session
+        self._active_session_id = (session_id or "").strip()
         self._owner_id = owner_id.strip() or "root"
         self._source = source.strip() or "cli"
         self._policy = policy or SessionCutPolicy()
-        now = datetime.now()
-        self._last_activity: Dict[str, datetime] = {session_id: now}
-        self._session_factory = session_factory
-        self._session_registry = session_registry or SessionRegistry()
-        # 在 upsert_session（会重置 is_expired=0）之前先记录过期状态，供 activate_primary_session 使用
-        self._initial_session_was_expired: bool = self._session_registry.is_expired(
-            self._owner_id, self._source, session_id
-        )
-        self._session_registry.upsert_session(self._owner_id, self._source, session_id)
+        self._last_activity: Dict[str, datetime] = {}
+        if self._active_session_id:
+            self._last_activity[self._active_session_id] = datetime.now()
         # 本地输出缓冲：通过 OutputBus subscriber 接收非 submit 的结果（inject_turn 等）
         self._pending_submits: set[str] = set()
         self._push_buffers: Dict[str, deque] = {}
@@ -240,27 +232,25 @@ class AutomationCoreGateway:
 
     @property
     def config(self):
-        # 兼容 interactive.py 现有读取方式；active 在 pool 时从 entry 取 config
-        entry = self._kernel_scheduler.core_pool.get_entry(self._active_session_id)
+        entry = (
+            self._kernel_scheduler.core_pool.get_entry(self._active_session_id)
+            if self._active_session_id
+            else None
+        )
         if entry is not None:
             return getattr(entry.agent, "config", None)
-        session = self._sessions.get(self._active_session_id)
-        if session is not None:
-            return getattr(session, "config", None)
-        fallback = next(iter(self._sessions.values()), None)
-        return getattr(fallback, "config", None) if fallback else None
+        if self._fallback_core_session is not None:
+            return getattr(self._fallback_core_session, "config", None)
+        return None
 
     @property
     def raw_core_session(self) -> CoreSession:
-        session = self._sessions.get(self._active_session_id)
-        if session is not None:
-            return session
-        entry = self._kernel_scheduler.core_pool.get_entry(self._active_session_id)
-        if entry is not None:
-            return entry.agent  # AgentCore 满足 config 等基础接口
-        fallback = next(iter(self._sessions.values()), None)
-        if fallback is not None:
-            return fallback
+        if self._active_session_id:
+            entry = self._kernel_scheduler.core_pool.get_entry(self._active_session_id)
+            if entry is not None:
+                return entry.agent
+        if self._fallback_core_session is not None:
+            return self._fallback_core_session
         raise RuntimeError(f"active session not found: {self._active_session_id}")
 
     @property
@@ -275,77 +265,29 @@ class AutomationCoreGateway:
     def source(self) -> str:
         return self._source
 
-    async def activate_primary_session(self) -> None:
-        """
-        激活主会话，根据创建时记录的 is_expired 状态决定是否重放历史消息。
-
-        用于取代调用方直接调用 core_session.activate_session(session_id)，
-        确保过期会话以空上下文启动，而非全量重放历史。
-        """
-        session = self._sessions.get(self._active_session_id)
-        if session is None:
-            return
-        activate = getattr(session, "activate_session", None)
-        if not callable(activate):
-            return
-        replay_limit: Optional[int] = 0 if self._initial_session_was_expired else None
-        logger.info(
-            "activate_primary_session: session_id=%s, was_expired=%s, replay_limit=%s",
-            self._active_session_id,
-            self._initial_session_was_expired,
-            replay_limit,
-        )
-        maybe = activate(self._active_session_id, replay_messages_limit=replay_limit)
-        if inspect.isawaitable(maybe):
-            await maybe
-
     async def list_sessions(self) -> list[str]:
-        seen = set(self._sessions.keys())
+        seen: set[str] = set()
         try:
             seen.update(self._kernel_scheduler.core_pool.list_sessions())
         except Exception:
             pass
-        for sid in await asyncio.to_thread(
-            self._session_registry.list_sessions, self._owner_id, self._source
-        ):
-            seen.add(sid)
         return sorted(seen)
 
     async def ensure_session(
         self, session_id: str, *, create_if_missing: bool = True
     ) -> bool:
-        """
-        确保某个 session 已可用，但不改变当前 active_session_id。
-
-        Returns:
-            是否为新创建的 session
-        """
         session_id = session_id.strip()
         if not session_id:
             raise ValueError("session_id 不能为空")
-        existed_any = session_id in self._sessions or await asyncio.to_thread(
-            self._session_registry.session_exists,
-            self._owner_id,
-            self._source,
-            session_id,
-        )
+        existed = False
         try:
-            existed_any = existed_any or self._kernel_scheduler.core_pool.has_session(
-                session_id
-            )
+            existed = self._kernel_scheduler.core_pool.has_session(session_id)
         except Exception:
             pass
-        if session_id not in self._sessions:
-            if not create_if_missing and not existed_any:
-                raise KeyError(f"session not found: {session_id}")
-            await asyncio.to_thread(
-                self._session_registry.upsert_session,
-                self._owner_id,
-                self._source,
-                session_id,
-            )
-            self._last_activity[session_id] = datetime.now()
-        return not existed_any
+        if not existed and not create_if_missing:
+            raise KeyError(f"session not found: {session_id}")
+        self._last_activity[session_id] = datetime.now()
+        return not existed
 
     async def switch_session(
         self, session_id: str, *, create_if_missing: bool = True
@@ -353,31 +295,9 @@ class AutomationCoreGateway:
         session_id = session_id.strip()
         if not session_id:
             raise ValueError("session_id 不能为空")
-        existed_any = session_id in self._sessions or await asyncio.to_thread(
-            self._session_registry.session_exists,
-            self._owner_id,
-            self._source,
-            session_id,
+        created = await self.ensure_session(
+            session_id, create_if_missing=create_if_missing
         )
-        try:
-            existed_any = existed_any or self._kernel_scheduler.core_pool.has_session(
-                session_id
-            )
-        except Exception:
-            pass
-        created = False
-        if session_id not in self._sessions:
-            if not create_if_missing and not existed_any:
-                raise KeyError(f"session not found: {session_id}")
-            if not existed_any:
-                await asyncio.to_thread(
-                    self._session_registry.upsert_session,
-                    self._owner_id,
-                    self._source,
-                    session_id,
-                )
-                created = True
-            self._last_activity[session_id] = datetime.now()
         self._active_session_id = session_id
         await self.mark_activity(session_id)
         return created
@@ -797,30 +717,17 @@ class AutomationCoreGateway:
 
     async def mark_activity(self, session_id: Optional[str] = None) -> None:
         sid = session_id or self._active_session_id
-        now = datetime.now()
-        self._last_activity[sid] = now
-        await asyncio.to_thread(
-            self._session_registry.upsert_session, self._owner_id, self._source, sid
-        )
+        if sid:
+            self._last_activity[sid] = datetime.now()
 
     async def should_expire_session(self, session_id: Optional[str] = None) -> bool:
         sid = session_id or self._active_session_id
-        expired = await asyncio.to_thread(
-            self._session_registry.is_expired, self._owner_id, self._source, sid
-        )
-        if expired:
+        if not sid:
             return False
         now = datetime.now()
         last_activity = self._last_activity.get(sid)
         if last_activity is None:
-            registry_ts = await asyncio.to_thread(
-                self._session_registry.get_updated_at,
-                self._owner_id,
-                self._source,
-                sid,
-            )
-            last_activity = registry_ts or now
-            self._last_activity[sid] = last_activity
+            return False
         idle_seconds = (now - last_activity).total_seconds()
         if idle_seconds >= self._policy.idle_timeout_minutes * 60:
             return True
@@ -840,6 +747,8 @@ class AutomationCoreGateway:
         self, reason: str = "session_expire", *, session_id: Optional[str] = None
     ) -> None:
         sid = session_id or self._active_session_id
+        if not sid:
+            return
         try:
             await self._kernel_scheduler.core_pool.evict(sid, release_remote=True)
         except Exception as exc:
@@ -849,10 +758,7 @@ class AutomationCoreGateway:
                 reason,
                 exc,
             )
-        await asyncio.to_thread(
-            self._session_registry.mark_expired, self._owner_id, self._source, sid
-        )
-        self._last_activity[sid] = datetime.now()
+        self._last_activity.pop(sid, None)
 
     async def expire_session_if_needed(self, reason: str = "session_expire") -> bool:
         sid = self._active_session_id
@@ -1847,6 +1753,11 @@ class AutomationCoreGateway:
                 "session_id": sid,
                 "source": mem_source,
                 "user_id": mem_user_id,
+                "owner_ref": str(getattr(agent, "_owner_ref", "") or mem_user_id).strip(),
+                "os_user": str(getattr(agent, "_os_user", "") or "").strip(),
+                "memory_owner_dir": str(
+                    getattr(agent, "_memory_owner_dir", "") or ""
+                ).strip(),
             }
             if profile is not None:
                 exec_ctx["bash_workspace_admin"] = bool(
@@ -1961,116 +1872,18 @@ class AutomationCoreGateway:
             }
 
     async def delete_session(self, session_id: str) -> bool:
-        """删除指定会话。
-
-        - 删除 ChatHistoryDB 中该 session 的历史消息（如可用）
-        - 关闭并移除内存中的 CoreSession（如有）
-        - 从 SessionRegistry 中删除该会话记录
-        - 不删除长期记忆（LongTermMemory），仅清理对话历史
-
-        为避免当前交互状态混乱，不允许删除当前 active_session。
-        """
+        """从 CorePool 驱逐指定会话（Thread 归档由 AgentEndpoint.delete_thread 负责）。"""
         sid = (session_id or "").strip()
-        if not sid:
+        if not sid or sid == self._active_session_id:
             return False
-        if sid == self._active_session_id:
-            # 不直接删除当前活跃会话，避免前端仍在使用时状态不一致。
+        existed = self._kernel_scheduler.core_pool.has_session(sid)
+        if not existed:
             return False
-
-        existed_in_memory = sid in self._sessions
-        existed_in_registry = await asyncio.to_thread(
-            self._session_registry.session_exists, self._owner_id, self._source, sid
-        )
-        # 既不在内存也不在注册表中，视为不存在的会话，直接返回失败，避免误报“删除成功”。
-        if not existed_in_memory and not existed_in_registry:
-            return False
-
-        # 确保有一个 CoreSession 用于执行历史删除；对于未加载的冷会话，通过 session_factory 创建临时实例。
-        session = self._sessions.get(sid)
-        created_temp = False
-        if (
-            session is None
-            and existed_in_registry
-            and self._session_factory is not None
-        ):
-            created = self._session_factory(sid)
-            session = await created if inspect.isawaitable(created) else created
-            created_temp = True
-
-        async def _close_session_if_needed(
-            target: CoreSession | None, *, temp: bool
-        ) -> None:
-            if target is None:
-                return
-            close = getattr(target, "close", None)
-            if not callable(close):
-                return
-            try:
-                maybe = close()
-                if inspect.isawaitable(maybe):
-                    await maybe
-            except Exception as exc:
-                if temp:
-                    logger.warning(
-                        "close temp session failed during delete (session_id=%s): %s",
-                        sid,
-                        exc,
-                    )
-                else:
-                    logger.warning(
-                        "close session failed during delete (session_id=%s): %s",
-                        sid,
-                        exc,
-                    )
-
-        # 没有可用 CoreSession 时，无法保证历史已被删除；直接失败，避免“元数据删除但历史残留”。
-        if session is None:
-            logger.warning(
-                "delete_session aborted: no core session available (session_id=%s)", sid
-            )
-            return False
-
-        # 优先删除 ChatHistoryDB 中该 session 的历史；仅当删除动作成功时继续删除注册表元数据。
-        delete_history = getattr(session, "delete_session_history", None)
-        if not callable(delete_history):
-            logger.warning(
-                "delete_session aborted: delete_session_history is unavailable (session_id=%s)",
-                sid,
-            )
-            if created_temp:
-                await _close_session_if_needed(session, temp=True)
-            return False
-        try:
-            maybe = delete_history(sid)
-            if inspect.isawaitable(maybe):
-                await maybe
-        except Exception as exc:
-            logger.warning(
-                "delete_session_history failed (session_id=%s): %s", sid, exc
-            )
-            if created_temp:
-                await _close_session_if_needed(session, temp=True)
-            return False
-
-        # 若 session 在 CorePool 中，需 evict 移除
         try:
             await self._kernel_scheduler.core_pool.evict(sid, release_remote=True)
         except Exception:
             pass
-        # 若是 Gateway 本地持有的会话，从管理结构中移除并关闭
-        if sid in self._sessions:
-            owned = sid in self._owned_sessions
-            session = self._sessions.pop(sid, None)
-            self._last_activity.pop(sid, None)
-            if owned:
-                self._owned_sessions.discard(sid)
-            await _close_session_if_needed(session, temp=False)
-        elif created_temp:
-            await _close_session_if_needed(session, temp=True)
-
-        await asyncio.to_thread(
-            self._session_registry.delete_session, self._owner_id, self._source, sid
-        )
+        self._last_activity.pop(sid, None)
         self._kernel_scheduler.core_pool.clear_session_preferred_llm_provider(sid)
         return True
 
@@ -2083,20 +1896,4 @@ class AutomationCoreGateway:
                 pass
         self._subscriptions.clear()
         self._push_buffers.clear()
-        # 只关闭 gateway 自身创建的 session（_owned_sessions）；
-        # 构造函数传入的初始 session 由调用方持有，gateway 不拥有它的生命周期。
-        for session_id in list(self._owned_sessions):
-            session = self._sessions.get(session_id)
-            if session is None:
-                continue
-            try:
-                await session.close()
-            except Exception as exc:
-                logger.warning(
-                    "close owned session failed (session_id=%s): %s", session_id, exc
-                )
-            finally:
-                self._sessions.pop(session_id, None)
-                self._last_activity.pop(session_id, None)
-                self._owned_sessions.discard(session_id)
-        self._session_registry.close()
+        self._last_activity.clear()

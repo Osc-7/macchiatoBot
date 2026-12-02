@@ -416,64 +416,43 @@ class AutomationIPCServer:
             meta_dict["_ipc_permission_session_id"] = active_session
             meta_dict["_ipc_workspace_notice_forward"] = _forward_workspace_notice
 
-            # 默认优先走 Thread 入口；仅显式 thread_endpoint=false 时使用旧 session 路径。
-            use_thread_endpoint = bool(params.get("thread_endpoint", True))
-            if use_thread_endpoint:
-                from system.automation.auth.models import AuthRequired
-                from system.automation.endpoint import AgentRequest
+            # 所有对话输入均强制走已认证的 AgentEndpoint / Thread 入口，不再允许未登录回落。
+            from system.automation.auth.models import AuthRequired
+            from system.automation.endpoint import AgentRequest
 
-                auth = self._auth_contexts.get(client_id)
-                if auth is not None:
-                    runtime_metadata = {
-                        key: meta_dict.pop(key)
-                        for key in list(meta_dict)
-                        if key.startswith("_ipc_")
-                    }
-                    runtime_metadata["_endpoint_hooks"] = hooks
-                    handle = await self._endpoint().handle_input(
-                        auth,
-                        AgentRequest(
-                            text=text,
-                            thread_id=params.get("thread_id"),
-                            content_refs=(
-                                list(meta_dict.get("content_refs") or [])
-                                if isinstance(meta_dict.get("content_refs"), list)
-                                else []
-                            ),
-                            metadata=meta_dict,
-                            runtime_metadata=runtime_metadata,
-                        ),
-                    )
-                    active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
-                    result_meta = dict(handle.result_metadata or {})
-                    result_meta["thread_id"] = handle.thread_id
-                    result_meta["head_seq"] = handle.head_seq
-                    result = AgentRunResult(
-                        output_text=handle.output_text,
-                        metadata=result_meta,
-                        attachments=list(handle.attachments or []),
-                    )
-                elif params.get("thread_endpoint"):
-                    # 显式要求 thread endpoint 时，保持未登录报错语义。
-                    raise AuthRequired("未登录")
-                else:
-                    self._require_session_access(client_id, active_session)
-                    result = await self._gateway.inject_message(
-                        InjectMessageCommand(
-                            session_id=active_session,
-                            input=AgentRunInput(text=text, metadata=meta_dict),
-                        ),
-                        hooks=hooks,
-                    )
-            else:
-                self._require_session_access(client_id, active_session)
-                result = await self._gateway.inject_message(
-                    InjectMessageCommand(
-                        session_id=active_session,
-                        input=AgentRunInput(text=text, metadata=meta_dict),
+            auth = self._auth_contexts.get(client_id)
+            if auth is None:
+                raise AuthRequired("未登录")
+            runtime_metadata = {
+                key: meta_dict.pop(key)
+                for key in list(meta_dict)
+                if key.startswith("_ipc_")
+            }
+            runtime_metadata["_endpoint_hooks"] = hooks
+            handle = await self._endpoint().handle_input(
+                auth,
+                AgentRequest(
+                    text=text,
+                    thread_id=params.get("thread_id"),
+                    content_refs=(
+                        list(meta_dict.get("content_refs") or [])
+                        if isinstance(meta_dict.get("content_refs"), list)
+                        else []
                     ),
-                    hooks=hooks,
-                )
+                    metadata=meta_dict,
+                    runtime_metadata=runtime_metadata,
+                ),
+            )
+            active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
+            self._client_active_session[client_id] = active_session
+            result_meta = dict(handle.result_metadata or {})
+            result_meta["thread_id"] = handle.thread_id
+            result_meta["head_seq"] = handle.head_seq
+            result = AgentRunResult(
+                output_text=handle.output_text,
+                metadata=result_meta,
+                attachments=list(handle.attachments or []),
+            )
             if stream_closed:
                 recovery_sent = True
                 self._buffer_stream_recovery(
@@ -592,7 +571,7 @@ class AutomationIPCServer:
         )
         bucket_key = (
             f"channel:{channel_id}"
-            if channel_id in {"feishu", "dsh"}
+            if channel_id in {"feishu", "dsh", "shuiyuan", "web"}
             else client_id
         )
         self._stream_recoveries_by_client[bucket_key].append(entry)
@@ -617,7 +596,7 @@ class AutomationIPCServer:
             if channel_session is not None
             else ""
         )
-        if channel_id in {"feishu", "dsh"}:
+        if channel_id in {"feishu", "dsh", "shuiyuan", "web"}:
             ch_queue = self._stream_recoveries_by_client.get(f"channel:{channel_id}")
             if ch_queue:
                 results.extend(ch_queue)
@@ -661,23 +640,44 @@ class AutomationIPCServer:
         allow_channel_push: bool = False,
         request_ids: list[str] | None = None,
     ) -> None:
-        sid = (session_id or "").strip()
-        if not sid.startswith("thread:"):
-            return
-        from system.automation.auth.models import AuthRequired
+        from system.automation.auth.models import AuthError, AuthRequired
         from system.automation.thread_session import parse_thread_session_id
 
+        sid = (session_id or "").strip()
         auth = self._auth_contexts.get(client_id)
-        parsed = parse_thread_session_id(sid)
-        owner = parsed[0] if parsed is not None else ""
-        if auth is not None and str(getattr(auth, "owner_ref", "") or "") == owner:
+        if sid.startswith("thread:"):
+            parsed = parse_thread_session_id(sid)
+            owner = parsed[0] if parsed is not None else ""
+            if auth is not None and (
+                str(getattr(auth, "owner_ref", "") or "") == owner
+                or str(getattr(auth, "role", "") or "") == "admin"
+            ):
+                return
+            if allow_channel_push:
+                channel_session = self._channel_sessions.get(client_id)
+                if channel_session is not None and channel_session.channel_id in {
+                    "feishu",
+                    "dsh",
+                    "shuiyuan",
+                    "web",
+                }:
+                    if self._gateway.frontend_of_session(sid) == channel_session.channel_id:
+                        return
+                    checker = getattr(self._gateway, "is_push_leased_to", None)
+                    if (
+                        callable(checker)
+                        and request_ids
+                        and checker(sid, request_ids, channel_session.channel_id)
+                    ):
+                        return
+            raise AuthRequired("未登录")
+
+        # 非 thread:* session ID（如 cron/system 会话）：仅管理员或持有对应通道租约的网关可操作。
+        if auth is not None and str(getattr(auth, "role", "") or "") == "admin":
             return
         if allow_channel_push:
             channel_session = self._channel_sessions.get(client_id)
-            if channel_session is not None and channel_session.channel_id in {
-                "feishu",
-                "dsh",
-            }:
+            if channel_session is not None:
                 if self._gateway.frontend_of_session(sid) == channel_session.channel_id:
                     return
                 checker = getattr(self._gateway, "is_push_leased_to", None)
@@ -687,7 +687,9 @@ class AutomationIPCServer:
                     and checker(sid, request_ids, channel_session.channel_id)
                 ):
                     return
-        raise AuthRequired("未登录")
+        if auth is None:
+            raise AuthRequired("未登录")
+        raise AuthError("无权访问该会话")
 
     def init_thread_runtime(self):
         """Eagerly initialize AuthStore, ThreadCoordinator, wake runner and pending replay."""
@@ -1329,7 +1331,32 @@ class AutomationIPCServer:
         }:
             return await self._dispatch_thread(method, client_id, params)
 
+        # 渠道级认证即可调用的回调/推送 RPC（须先 hello 通过渠道鉴权，或已完成 thread_login）。
+        _CHANNEL_OR_AUTH_METHODS = {
+            "resolve_permission",
+            "resolve_remote_login_feishu",
+            "resolve_ask_user",
+            "submit_ask_user_fragment",
+            "poll_stream_recoveries",
+            "pending_push_sessions",
+            "poll_frontend_push",
+            "ack_push",
+            "release_push",
+            "poll_push",
+        }
         auth = self._auth_contexts.get(client_id)
+        channel_session = self._channel_sessions.get(client_id)
+        if method in _CHANNEL_OR_AUTH_METHODS:
+            if auth is None and channel_session is None:
+                from system.automation.auth.models import AuthRequired
+
+                raise AuthRequired("未登录")
+        else:
+            if auth is None:
+                from system.automation.auth.models import AuthRequired
+
+                raise AuthRequired("未登录")
+
         if auth is not None:
             if str(getattr(auth, "author_ref", "") or "").startswith("ext:") and method in {
                 "clear_context",
@@ -1359,6 +1386,23 @@ class AutomationIPCServer:
                 from system.automation.auth.models import AuthError
 
                 raise AuthError("仅管理员个人会话允许切换或释放远程工作区")
+            if method in {
+                "model_add",
+                "model_reload",
+                "mcp_attach",
+                "mcp_detach",
+                "mcp_reload",
+                "terminal_queue",
+                "terminal_automation_jobs",
+                "terminal_agent_tasks",
+                "terminal_usage_stats",
+                "terminal_spawn",
+                "terminal_create_user",
+                "terminal_list_users",
+            } and str(getattr(auth, "role", "") or "") != "admin":
+                from system.automation.auth.models import AuthError
+
+                raise AuthError(f"仅管理员可执行 {method}")
             endpoint = self._endpoint()
             active_tid = endpoint.active_thread(auth) or endpoint.existing_chat_thread(
                 auth
@@ -1441,68 +1485,6 @@ class AutomationIPCServer:
                     "expired": bool(deleted),
                     "active_session_id": endpoint.active_thread(auth),
                 }
-
-        if method == "session_get":
-            return {
-                "owner_id": self._owner_id,
-                "source": self._source,
-                "active_session_id": active_session,
-            }
-
-        if method == "session_list":
-            return {
-                "sessions": await self._gateway.list_sessions(),
-                "active_session_id": active_session,
-            }
-
-        if method == "session_switch":
-            session_id = str(params.get("session_id") or "").strip()
-            if not session_id:
-                raise ValueError("session_id 不能为空")
-            self._require_session_access(client_id, session_id)
-            create_if_missing = bool(params.get("create_if_missing", True))
-            created = await self._gateway.ensure_session(
-                session_id, create_if_missing=create_if_missing
-            )
-            self._client_active_session[client_id] = session_id
-            await self._gateway.mark_activity(session_id)
-            return {"created": created, "active_session_id": session_id}
-
-        if method == "session_expire":
-            session_id = str(params.get("session_id") or active_session).strip()
-            if not session_id:
-                raise ValueError("session_id 不能为空")
-            self._require_session_access(client_id, session_id)
-            reason = str(params.get("reason") or "manual").strip() or "manual"
-            await self._gateway.expire_session(reason=reason, session_id=session_id)
-            return {
-                "expired": True,
-                "active_session_id": self._client_active_session.get(
-                    client_id, active_session
-                ),
-            }
-
-        if method == "session_delete":
-            session_id = str(params.get("session_id") or "").strip()
-            if not session_id:
-                raise ValueError("session_id 不能为空")
-            self._require_session_access(client_id, session_id)
-            # 任一客户端仍将此会话作为 active 时，不允许删除，避免并发使用中的状态错乱。
-            if session_id in set(self._client_active_session.values()):
-                return {
-                    "deleted": False,
-                    "active_session_id": self._client_active_session.get(client_id),
-                }
-            ok = await self._gateway.delete_session(session_id)
-            # 如果客户端当前活跃会话被删除，则回退到默认会话标识；实际 CoreSession 需按需显式切换。
-            if ok and self._client_active_session.get(client_id) == session_id:
-                self._client_active_session[client_id] = (
-                    f"{self._source}:{self._owner_id}"
-                )
-            return {
-                "deleted": ok,
-                "active_session_id": self._client_active_session.get(client_id),
-            }
 
         if method == "clear_context":
             await self._gateway.clear_context_for_session(active_session)
@@ -1848,15 +1830,10 @@ class AutomationIPCServer:
         if method == "poll_frontend_push":
             # 按前端租出还没确认的结果。队列里的原件留到 ack 或 release。
             frontend = str(params.get("frontend") or "").strip()
-            if frontend in {"feishu", "dsh"}:
-                from system.automation.auth.models import AuthRequired
+            from system.automation.auth.models import AuthRequired
 
-                channel_session = self._channel_sessions.get(client_id)
-                if (
-                    channel_session is None
-                    or channel_session.channel_id != frontend
-                ):
-                    raise AuthRequired("未登录")
+            if channel_session is None or channel_session.channel_id != frontend:
+                raise AuthRequired("未登录")
             results = []
             if frontend and hasattr(self._gateway, "lease_frontend_push"):
                 for sid, request_id, result in self._gateway.lease_frontend_push(
@@ -1939,42 +1916,32 @@ class AutomationIPCServer:
 
             hooks = AgentHooks(on_trace_event=_on_trace_event)
             meta_dict: Dict[str, Any] = metadata if isinstance(metadata, dict) else {}
-            auth = self._auth_contexts.get(client_id)
-            if auth is not None:
-                from system.automation.endpoint import AgentRequest
+            from system.automation.endpoint import AgentRequest
 
-                handle = await self._endpoint().handle_input(
-                    auth,
-                    AgentRequest(
-                        text=text,
-                        thread_id=meta_dict.get("thread_id"),
-                        content_refs=(
-                            list(meta_dict.get("content_refs") or [])
-                            if isinstance(meta_dict.get("content_refs"), list)
-                            else []
-                        ),
-                        metadata=meta_dict,
-                        runtime_metadata={"_endpoint_hooks": hooks},
+            handle = await self._endpoint().handle_input(
+                auth,
+                AgentRequest(
+                    text=text,
+                    thread_id=meta_dict.get("thread_id"),
+                    content_refs=(
+                        list(meta_dict.get("content_refs") or [])
+                        if isinstance(meta_dict.get("content_refs"), list)
+                        else []
                     ),
-                )
-                active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
-                result_meta = dict(handle.result_metadata or {})
-                result_meta["thread_id"] = handle.thread_id
-                result_meta["head_seq"] = handle.head_seq
-                result = AgentRunResult(
-                    output_text=handle.output_text,
-                    metadata=result_meta,
-                    attachments=list(handle.attachments or []),
-                )
-            else:
-                self._require_session_access(client_id, active_session)
-                result = await self._gateway.inject_message(
-                    InjectMessageCommand(
-                        session_id=active_session,
-                        input=AgentRunInput(text=text, metadata=meta_dict),
-                    ),
-                    hooks=hooks,
-                )
+                    metadata=meta_dict,
+                    runtime_metadata={"_endpoint_hooks": hooks},
+                ),
+            )
+            active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
+            self._client_active_session[client_id] = active_session
+            result_meta = dict(handle.result_metadata or {})
+            result_meta["thread_id"] = handle.thread_id
+            result_meta["head_seq"] = handle.head_seq
+            result = AgentRunResult(
+                output_text=handle.output_text,
+                metadata=result_meta,
+                attachments=list(handle.attachments or []),
+            )
             usage = self._gateway.get_token_usage(session_id=active_session)
             turn_count = self._gateway.get_turn_count(session_id=active_session)
             return {
@@ -1995,7 +1962,15 @@ class AutomationIPCServer:
             t = None
         if t is not None:
             if method == "terminal_ps":
-                return {"cores": [asdict(c) for c in t.ps()]}
+                cores = [asdict(c) for c in t.ps()]
+                if auth is not None and str(getattr(auth, "role", "") or "") != "admin":
+                    prefix = f"thread:{auth.owner_ref}:"
+                    cores = [
+                        c
+                        for c in cores
+                        if str(c.get("session_id") or "").startswith(prefix)
+                    ]
+                return {"cores": cores}
 
             if method == "terminal_top":
                 return asdict(t.top())
@@ -2195,9 +2170,12 @@ class AutomationIPCClient:
 
     async def connect(self) -> None:
         # Binding lives in AuthStore; hydrate the in-memory Endpoint session BEFORE
-        # session_get so CLI immediately adopts its real active Thread ID rather than cli:root.
+        # session_get so CLI immediately adopts its real active Thread ID.
         if self.source == "cli":
             await self._ensure_thread_endpoint({})
+        if not self._thread_endpoint_ready:
+            self.active_session_id = ""
+            return
         data = await self._request("session_get", {})
         self.owner_id = str(data.get("owner_id") or self.owner_id)
         self.source = str(data.get("source") or self.source)

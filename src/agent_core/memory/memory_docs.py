@@ -53,7 +53,21 @@ def resolve_memory_doc_path(
         if not mem_cfg:
             return None, "记忆系统未配置"
         fe, uid = effective_memory_namespace_from_execution_context(ctx)
-        paths = resolve_memory_owner_paths(mem_cfg, uid, config=config, source=fe)
+        owner_dir = str(ctx.get("memory_owner_dir") or "").strip() or None
+        raw_os_user = str(ctx.get("os_user") or "").strip() or None
+        mo = str(ctx.get("memory_owner") or "").strip()
+        src = str(ctx.get("source") or "").strip()
+        effective_os_user = (
+            raw_os_user if (owner_dir or not mo or src == "principal") else None
+        )
+        paths = resolve_memory_owner_paths(
+            mem_cfg,
+            uid,
+            config=config,
+            source=fe,
+            os_user=effective_os_user,
+            owner_dir_override=owner_dir,
+        )
         return Path(paths["memory_md_path"]).resolve(), None
 
     filename = f"{name}.md"

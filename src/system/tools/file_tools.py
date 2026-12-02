@@ -132,9 +132,21 @@ def _redirect_memory_md_if_needed(path_str: str, exec_ctx: dict, config: Config)
 
         src, uid = effective_memory_namespace_from_execution_context(exec_ctx)
         mem_cfg = getattr(config, "memory", None) or MemoryConfig()
-        return resolve_memory_owner_paths(mem_cfg, uid, config=config, source=src)[
-            "memory_md_path"
-        ]
+        owner_dir = str(exec_ctx.get("memory_owner_dir") or "").strip() or None
+        raw_os_user = str(exec_ctx.get("os_user") or "").strip() or None
+        mo = str(exec_ctx.get("memory_owner") or "").strip()
+        exec_src = str(exec_ctx.get("source") or "").strip()
+        effective_os_user = (
+            raw_os_user if (owner_dir or not mo or exec_src == "principal") else None
+        )
+        return resolve_memory_owner_paths(
+            mem_cfg,
+            uid,
+            config=config,
+            source=src,
+            os_user=effective_os_user,
+            owner_dir_override=owner_dir,
+        )["memory_md_path"]
     except Exception:
         return path_str
 

@@ -75,6 +75,8 @@ def get_default_tools(
     *,
     user_id: Optional[str] = None,
     source: Optional[str] = None,
+    os_user: Optional[str] = None,
+    memory_owner_dir: Optional[str] = None,
 ) -> List[BaseTool]:
     """
     根据配置构建默认工具列表。
@@ -119,7 +121,12 @@ def get_default_tools(
         resolved_user_id = (user_id or os.getenv("SCHEDULE_USER_ID", "root")).strip() or "root"
         resolved_source = (source or os.getenv("SCHEDULE_SOURCE", "cli")).strip() or "cli"
         paths = resolve_memory_owner_paths(
-            mem_cfg, resolved_user_id, config=config, source=resolved_source
+            mem_cfg,
+            resolved_user_id,
+            config=config,
+            source=resolved_source,
+            os_user=os_user,
+            owner_dir_override=memory_owner_dir,
         )
 
         corpus = MemoryCorpus(

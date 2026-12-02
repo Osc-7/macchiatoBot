@@ -339,6 +339,7 @@ class CorePool:
                         user_id=user_id,
                         profile=profile,
                         os_user=os_user,
+                        memory_owner_dir=memory_owner_dir,
                     )
                 else:
                     cur_source = str(getattr(entry.agent, "_source", "") or "").strip()
@@ -352,6 +353,7 @@ class CorePool:
                             user_id=user_id,
                             profile=entry.profile,
                             os_user=os_user,
+                            memory_owner_dir=memory_owner_dir,
                         )
                 return entry.agent
 
@@ -1655,6 +1657,19 @@ class CorePool:
 
         source, user_id = _resolve_core_owner(session_id, source, user_id)
 
+        parsed_thread_id: Optional[str] = None
+        parsed_owner_ref: Optional[str] = None
+        if (session_id or "").startswith("thread:"):
+            from system.automation.thread_session import parse_thread_session_id
+
+            _parsed_sid = parse_thread_session_id(session_id)
+            if _parsed_sid is not None:
+                parsed_owner_ref, parsed_thread_id = _parsed_sid
+                if not (memory_owner_dir or "").strip():
+                    found_owner_dir = self._principal_memory_dir(parsed_owner_ref)
+                    if found_owner_dir is not None:
+                        memory_owner_dir = str(found_owner_dir)
+
         profile_synthesized_here = False
         if profile is None:
             profile_synthesized_here = True
@@ -1691,7 +1706,12 @@ class CorePool:
         if profile_synthesized_here and not (session_id or "").startswith("cron:"):
             try:
                 mem_paths = resolve_memory_owner_paths(
-                    self._config.memory, user_id, config=self._config, source=source
+                    self._config.memory,
+                    user_id,
+                    config=self._config,
+                    source=source,
+                    os_user=os_user,
+                    owner_dir_override=memory_owner_dir,
                 )
                 disk_ckpt = CoreCheckpointManager(mem_paths["checkpoint_path"]).read()
                 if (
@@ -1715,12 +1735,18 @@ class CorePool:
             profile=profile,
             config=self._config,
             memory_owner_id=user_id,
+            memory_source=source,
+            os_user=os_user,
+            memory_owner_dir=memory_owner_dir,
             core_pool=self,
         )
         tool_catalog = build_tool_registry(
             profile=profile,
             config=self._config,
             memory_owner_id=user_id,
+            memory_source=source,
+            os_user=os_user,
+            memory_owner_dir=memory_owner_dir,
             core_pool=self,
             filter_by_profile=False,
         )
@@ -1741,14 +1767,6 @@ class CorePool:
             and getattr(profile, "max_iterations_override", None) is not None
         ):
             max_iter = profile.max_iterations_override
-        parsed_thread_id: Optional[str] = None
-        parsed_owner_ref: Optional[str] = None
-        if (session_id or "").startswith("thread:"):
-            from system.automation.thread_session import parse_thread_session_id
-
-            _parsed_sid = parse_thread_session_id(session_id)
-            if _parsed_sid is not None:
-                parsed_owner_ref, parsed_thread_id = _parsed_sid
 
         agent = AgentCore(
             config=self._config,
@@ -1901,7 +1919,12 @@ class CorePool:
 
                     mem_cfg = self._config.memory
                     mem_paths = resolve_memory_owner_paths(
-                        mem_cfg, user_id, config=self._config, source=source
+                        mem_cfg,
+                        user_id,
+                        config=self._config,
+                        source=source,
+                        os_user=os_user,
+                        owner_dir_override=memory_owner_dir,
                     )
                     ckpt_mgr = CoreCheckpointManager(mem_paths["checkpoint_path"])
                     checkpoint = ckpt_mgr.read()
@@ -2129,6 +2152,7 @@ class CorePool:
         user_id: str,
         profile: "CoreProfile",
         os_user: Optional[str] = None,
+        memory_owner_dir: Optional[str] = None,
     ) -> None:
         """在复用 session 时热更新 profile，并按需重装工具集。"""
         current = entry.profile
@@ -2136,10 +2160,22 @@ class CorePool:
         cur_user_id = str(getattr(entry.agent, "_user_id", "") or "").strip()
         req_source = str(source or "").strip()
         req_user_id = str(user_id or "").strip()
-        # 频道热更新不能把 bash 正在使用的 Linux 账号丢掉。
-        kept_os_user = str(os_user or "").strip()
+        # 频道热更新不能把 bash / memory 正在使用的 Linux 账号或权威记忆目录丢掉。
+        kept_os_user = (
+            str(os_user or getattr(entry.agent, "_os_user", "") or "").strip() or None
+        )
         if kept_os_user:
             entry.agent._os_user = kept_os_user
+        kept_mem_dir = (
+            str(
+                memory_owner_dir
+                or getattr(entry.agent, "_memory_owner_dir", "")
+                or ""
+            ).strip()
+            or None
+        )
+        if kept_mem_dir:
+            entry.agent._memory_owner_dir = kept_mem_dir
         max_iter_override = getattr(profile, "max_iterations_override", None)
         if max_iter_override is not None:
             entry.agent._max_iterations = int(max_iter_override)
@@ -2159,12 +2195,18 @@ class CorePool:
             profile=profile,
             config=self._config,
             memory_owner_id=user_id,
+            memory_source=source,
+            os_user=kept_os_user,
+            memory_owner_dir=kept_mem_dir,
             core_pool=self,
         )
         tool_catalog = build_tool_registry(
             profile=profile,
             config=self._config,
             memory_owner_id=user_id,
+            memory_source=source,
+            os_user=kept_os_user,
+            memory_owner_dir=kept_mem_dir,
             core_pool=self,
             filter_by_profile=False,
         )

@@ -369,6 +369,9 @@ class AgentKernel:
                             "source": source,
                             "user_id": user_id,
                             "os_user": str(getattr(agent, "_os_user", "") or "").strip(),
+                            "memory_owner_dir": str(
+                                getattr(agent, "_memory_owner_dir", "") or ""
+                            ).strip(),
                             "session_id": getattr(agent, "_session_id", ""),
                             "parent_session_id": getattr(agent, "_parent_session_id", ""),
                             "_turn_profile": turn_profile,

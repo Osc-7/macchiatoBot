@@ -170,6 +170,8 @@ def _build_memory_tools(
     *,
     memory_owner_id: Optional[str] = None,
     memory_source: Optional[str] = None,
+    os_user: Optional[str] = None,
+    memory_owner_dir: Optional[str] = None,
 ) -> List[BaseTool]:
     tools: List[BaseTool] = []
     mem_cfg = getattr(config, "memory", None)
@@ -183,7 +185,14 @@ def _build_memory_tools(
 
     from agent_core.agent.memory_paths import resolve_memory_owner_paths
 
-    paths = resolve_memory_owner_paths(mem_cfg, user_id, config=config, source=source)
+    paths = resolve_memory_owner_paths(
+        mem_cfg,
+        user_id,
+        config=config,
+        source=source,
+        os_user=os_user,
+        owner_dir_override=memory_owner_dir,
+    )
 
     corpus = MemoryCorpus(
         corpus_dir=paths["corpus_dir"],
@@ -202,6 +211,8 @@ def _build_chat_history_tools(
     *,
     memory_owner_id: Optional[str] = None,
     memory_source: Optional[str] = None,
+    os_user: Optional[str] = None,
+    memory_owner_dir: Optional[str] = None,
 ) -> List[BaseTool]:
     """对话历史检索工具：chat_search、chat_context、chat_scroll。"""
     tools: List[BaseTool] = []
@@ -216,7 +227,14 @@ def _build_chat_history_tools(
 
     from agent_core.agent.memory_paths import resolve_memory_owner_paths
 
-    paths = resolve_memory_owner_paths(mem_cfg, user_id, config=config, source=source)
+    paths = resolve_memory_owner_paths(
+        mem_cfg,
+        user_id,
+        config=config,
+        source=source,
+        os_user=os_user,
+        owner_dir_override=memory_owner_dir,
+    )
     chat_db = ChatHistoryDB(
         paths["chat_history_db_path"],
         default_source=None,
@@ -452,6 +470,8 @@ def build_tool_registry(
     config: Optional[Config] = None,
     memory_owner_id: Optional[str] = None,
     memory_source: Optional[str] = None,
+    os_user: Optional[str] = None,
+    memory_owner_dir: Optional[str] = None,
     core_pool: Optional["CorePool"] = None,
     filter_by_profile: bool = True,
 ) -> VersionedToolRegistry:
@@ -471,6 +491,8 @@ def build_tool_registry(
                 memory_owner_id=memory_owner_id,
                 memory_source=memory_source
                 or (profile.frontend_id if profile else None),
+                os_user=os_user,
+                memory_owner_dir=memory_owner_dir,
             )
         )
         tools.extend(
@@ -479,6 +501,8 @@ def build_tool_registry(
                 memory_owner_id=memory_owner_id,
                 memory_source=memory_source
                 or (profile.frontend_id if profile else None),
+                os_user=os_user,
+                memory_owner_dir=memory_owner_dir,
             )
         )
     tools.extend(_build_multimodal_tools(cfg))

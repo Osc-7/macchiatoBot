@@ -657,6 +657,7 @@ class AutomationScheduler:
             write_recent_topic=bool(payload.get("write_recent_topic", False)),
             notify_thread=notify_thread,
             notify_thread_id=notify_thread_id,
+            notify_wake=bool(payload.get("notify_wake", False)),
             remote_login=remote_login,
             remote_path=remote_path,
             remote_profile=remote_profile,

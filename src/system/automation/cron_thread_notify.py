@@ -327,12 +327,12 @@ def notify_thread_of_cron_result(
     job_name: str,
     result_text: str,
     task_id: str = "",
-    wake: bool = True,
+    wake: bool = False,
     notify_thread_id: str | None = None,
     status: str = "finished",
     fanout: bool = False,
 ) -> bool:
-    """Append a cron summary to each target Thread inbox and wake idle ones."""
+    """Append a cron summary to each target Thread inbox (silent by default; wake when ``wake=True``)."""
     principal = resolve_principal_for_memory_owner(memory_owner)
     if principal is None:
         logger.debug(

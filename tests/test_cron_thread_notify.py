@@ -263,3 +263,75 @@ def test_notify_fans_out_to_every_online_thread(tmp_path: Path, monkeypatch):
     assert len(list(store.load_state(cli.thread_id).pending_inbox)) == 1
     assert len(list(store.load_state(feishu.thread_id).pending_inbox)) == 1
     store.close()
+
+
+def test_cron_notify_defaults_to_silent_inbox_and_supports_opt_in_wake(
+    tmp_path: Path, monkeypatch
+):
+    from unittest.mock import patch
+
+    from macchiato_bot_cli.daemon import _maybe_notify_thread_of_cron
+
+    auth_db = tmp_path / "auth_wake" / "principals.db"
+    auth_db.parent.mkdir(parents=True)
+    memory_dir = tmp_path / "mem_wake"
+    memory_dir.mkdir(parents=True)
+    monkeypatch.setenv("MACCHIATO_AUTH_DB", str(auth_db))
+
+    auth = AuthStore(str(auth_db))
+    principal = auth.ensure_principal(
+        display_name="静默通知测试",
+        memory_dir=str(memory_dir),
+        legacy_key="feishu:ou_silent",
+        principal_id="p_silent",
+    )
+    store = ThreadStore(str(memory_dir / "threads.db"), principal.principal_id)
+    main = store.create_thread(title="主对话", kind="chat")
+    auth.set_active_thread(principal.principal_id, main.thread_id)
+    auth.close()
+
+    # 1. Default notify_thread_of_cron_result writes wake=False and does NOT call wake
+    with patch(
+        "system.automation.thread_session.wake_thread_inbox_if_pending"
+    ) as mock_wake:
+        ok = notify_thread_of_cron_result(
+            memory_owner="feishu:ou_silent",
+            job_name="daily_memory_sync",
+            result_text="同步完成",
+            task_id="task-silent-1",
+        )
+    assert ok is True
+    mock_wake.assert_not_called()
+    pending = list(store.load_state(main.thread_id).pending_inbox)
+    assert len(pending) == 1
+    assert pending[0].wake is False
+
+    # 2. _maybe_notify_thread_of_cron defaults to wake=False; opt-in via notify_wake=True
+    task_default = make_cron_task(
+        "daily_memory_sync",
+        "sync",
+        memory_owner="feishu:ou_silent",
+    )
+    assert "notify_wake" not in (task_default.metadata or {})
+    with patch(
+        "system.automation.cron_thread_notify.notify_thread_of_cron_result"
+    ) as spy_notify:
+        _maybe_notify_thread_of_cron(task_default, "ok")
+        spy_notify.assert_called_once()
+        assert spy_notify.call_args.kwargs["wake"] is False
+
+    task_wake = make_cron_task(
+        "urgent_alert",
+        "alert",
+        memory_owner="feishu:ou_silent",
+        notify_wake=True,
+    )
+    assert task_wake.metadata["notify_wake"] is True
+    with patch(
+        "system.automation.cron_thread_notify.notify_thread_of_cron_result"
+    ) as spy_notify:
+        _maybe_notify_thread_of_cron(task_wake, "urgent")
+        spy_notify.assert_called_once()
+        assert spy_notify.call_args.kwargs["wake"] is True
+
+    store.close()

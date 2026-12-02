@@ -111,6 +111,8 @@ def _config_job_to_definition(cfg: Config, job_config: Any) -> JobDefinition:
         payload["start_time"] = job_config.start_time
     if getattr(job_config, "write_recent_topic", False):
         payload["write_recent_topic"] = True
+    if getattr(job_config, "notify_wake", False):
+        payload["notify_wake"] = True
 
     stable_owner = memory_owner or user_id
     job_name = _stable_job_name(name, stable_owner)

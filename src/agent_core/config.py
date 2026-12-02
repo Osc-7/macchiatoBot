@@ -1433,6 +1433,13 @@ class AutomationJobConfig(BaseModel):
             "moltbook 类需要留存执行记录的 full 任务可显式开启。"
         ),
     )
+    notify_wake: bool = Field(
+        default=False,
+        description=(
+            "可选：定时任务结果写入主 Thread inbox 后是否立即唤醒主会话 Agent 跑一轮汇报。"
+            "默认 false（静默入 inbox 供下次用户消息自然消费，避免与飞书活动通知卡片重复）。"
+        ),
+    )
     enabled: bool = Field(
         default=True,
         description="是否启用该任务。",

@@ -70,6 +70,7 @@ def make_cron_task(
     write_recent_topic: bool = False,
     notify_thread: bool | None = None,
     notify_thread_id: str | None = None,
+    notify_wake: bool = False,
     remote_login: str | None = None,
     remote_path: str | None = None,
     remote_profile: str | None = None,
@@ -94,6 +95,8 @@ def make_cron_task(
         metadata["notify_thread"] = bool(notify_thread)
     if notify_thread_id:
         metadata["notify_thread_id"] = str(notify_thread_id).strip()
+    if notify_wake:
+        metadata["notify_wake"] = True
     if remote_login:
         metadata["remote_login"] = remote_login
         metadata["remote_path"] = (remote_path or "~").strip() or "~"

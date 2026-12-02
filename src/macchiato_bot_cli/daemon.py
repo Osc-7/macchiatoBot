@@ -697,7 +697,7 @@ def _maybe_notify_thread_of_cron(
         job_name=job_name,
         result_text=result_text or "",
         task_id=str(task.task_id or ""),
-        wake=True,
+        wake=bool(md.get("notify_wake", False)),
         notify_thread_id=str(md.get("notify_thread_id") or "").strip() or None,
         status=status or "finished",
         fanout=bool(md.get("notify_fanout")),

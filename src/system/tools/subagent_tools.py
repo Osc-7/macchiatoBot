@@ -1296,19 +1296,25 @@ class SendMessageToAgentTool(BaseTool):
             waiter = scheduler.register_p2p_reply_waiter(message_id)
 
         try:
-            delivered = False
-            if is_thread_session(target_sid):
+            inbox_payload = {
+                "message_id": message_id,
+                "sender_session": sender_sid,
+                "message_type": msg_type,
+                "require_reply": require_reply,
+                "content": content,
+                "text": formatted,
+            }
+            wake_waiter_fn = getattr(scheduler, "wake_agent_inbox_waiter", None)
+            woke_waiter = (
+                callable(wake_waiter_fn)
+                and wake_waiter_fn(target_sid, inbox_payload) is True
+            )
+            delivered = woke_waiter
+            if not delivered and is_thread_session(target_sid):
                 delivered = deliver_thread_inbox(
                     target_sid,
                     kind="p2p",
-                    payload={
-                        "message_id": message_id,
-                        "sender_session": sender_sid,
-                        "message_type": msg_type,
-                        "require_reply": require_reply,
-                        "content": content,
-                        "text": formatted,
-                    },
+                    payload=inbox_payload,
                     wake=True,
                     dedupe_key=f"p2p:{message_id}",
                     text=formatted,
@@ -1479,18 +1485,26 @@ class ReplyToMessageTool(BaseTool):
             f"[来自 [{my_sid}] 的回复（correlation_id={corr_id}）]\n{content}"
         )
         try:
-            delivered = False
-            if is_thread_session(sender_sid):
+            reply_payload = {
+                "message_id": message_id,
+                "correlation_id": corr_id,
+                "sender_session": my_sid,
+                "message_type": "reply",
+                "require_reply": False,
+                "content": content,
+                "text": formatted,
+            }
+            wake_waiter_fn = getattr(scheduler, "wake_agent_inbox_waiter", None)
+            woke_waiter = (
+                callable(wake_waiter_fn)
+                and wake_waiter_fn(sender_sid, reply_payload) is True
+            )
+            delivered = woke_waiter
+            if not delivered and is_thread_session(sender_sid):
                 delivered = deliver_thread_inbox(
                     sender_sid,
                     kind="p2p_reply",
-                    payload={
-                        "message_id": message_id,
-                        "correlation_id": corr_id,
-                        "sender_session": my_sid,
-                        "content": content,
-                        "text": formatted,
-                    },
+                    payload=reply_payload,
                     wake=True,
                     dedupe_key=f"p2p_reply:{message_id}",
                     text=formatted,
@@ -1595,6 +1609,41 @@ class WaitForAgentMessageTool(BaseTool):
             if kwargs.get("timeout_seconds") is not None
             else getattr(cfg.agent, "subagent_wait_timeout_seconds", 300)
         )
+        # Fast path: if a P2P message already landed in this Thread's durable inbox
+        # before wait_for_agent_message was invoked, claim and return it immediately
+        # so sibling Agents never lose a wakeup due to timing races.
+        parsed = parse_thread_session_id(my_sid)
+        if parsed is not None:
+            owner_ref, thread_id = parsed
+            store = resolve_thread_store(owner_ref)
+            if store is not None:
+                try:
+                    turn_id = int(exec_ctx.get("turn_id") or 0)
+                except (TypeError, ValueError):
+                    turn_id = 0
+                try:
+                    pending = store.pop_pending_inbox(
+                        thread_id,
+                        kinds=("p2p", "p2p_reply"),
+                        consumed_turn_id=turn_id,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "wait_for_agent_message: pop_pending_inbox failed for %s: %s",
+                        my_sid,
+                        exc,
+                    )
+                    pending = None
+                if pending is not None:
+                    payload = dict(pending.payload or {})
+                    payload.setdefault("inbox_id", pending.inbox_id)
+                    payload.setdefault("kind", pending.kind)
+                    return ToolResult(
+                        success=True,
+                        data=payload,
+                        message="收到来自其他 Agent 的 P2P 消息",
+                    )
+
         fut = scheduler.register_agent_inbox_waiter(my_sid)
         try:
             payload = await asyncio.wait_for(fut, timeout=timeout_s)
@@ -1604,6 +1653,9 @@ class WaitForAgentMessageTool(BaseTool):
                 message="收到来自其他 Agent 的 P2P 消息",
             )
         except asyncio.TimeoutError:
+            cancel_fn = getattr(scheduler, "cancel_agent_inbox_waiter", None)
+            if callable(cancel_fn):
+                cancel_fn(my_sid, expected=fut)
             return ToolResult(
                 success=False,
                 message=f"等待 P2P 消息超时 ({int(timeout_s)}s)",

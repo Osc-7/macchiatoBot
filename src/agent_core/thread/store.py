@@ -1011,6 +1011,43 @@ class ThreadStore:
             )
             return int(cur.lastrowid)
 
+    def pop_pending_inbox(
+        self,
+        thread_id: str,
+        *,
+        kinds: tuple[str, ...] | list[str] | None = None,
+        consumed_turn_id: int = 0,
+    ) -> InboxItem | None:
+        """Atomically claim and return the oldest unconsumed inbox item (optionally filtered by kind)."""
+        kind_list = [str(k).strip() for k in (kinds or []) if str(k).strip()]
+        with self._write() as cur:
+            self._thread_for_cursor(cur, thread_id)
+            if kind_list:
+                marks = ",".join("?" for _ in kind_list)
+                row = cur.execute(
+                    f"SELECT * FROM inbox WHERE thread_id=? AND consumed_turn_id IS NULL "
+                    f"AND kind IN ({marks}) ORDER BY inbox_id ASC LIMIT 1",
+                    [thread_id, *kind_list],
+                ).fetchone()
+            else:
+                row = cur.execute(
+                    "SELECT * FROM inbox WHERE thread_id=? AND consumed_turn_id IS NULL "
+                    "ORDER BY inbox_id ASC LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+            if row is None:
+                return None
+            inbox_id = int(row["inbox_id"])
+            cur.execute(
+                "UPDATE inbox SET consumed_turn_id=? WHERE inbox_id=? AND consumed_turn_id IS NULL",
+                (int(consumed_turn_id), inbox_id),
+            )
+            updated_row = cur.execute(
+                "SELECT * FROM inbox WHERE inbox_id=?",
+                (inbox_id,),
+            ).fetchone()
+            return self._inbox(updated_row if updated_row is not None else row)
+
     def search(
         self, query: str, *, thread_ids: list[str] | None = None, top_k: int = 5
     ) -> list[SearchHit]:

@@ -452,6 +452,38 @@ class KernelScheduler:
         self._agent_inbox_waiters[session_id] = fut
         return fut
 
+    def wake_agent_inbox_waiter(
+        self, session_id: str, payload: Dict[str, Any]
+    ) -> bool:
+        """若目标 session 正阻塞在 wait_for_agent_message，立即唤醒并交付消息，返回 True。"""
+        sid = (session_id or "").strip()
+        if not sid:
+            return False
+        fut = self._agent_inbox_waiters.pop(sid, None)
+        if fut is None or fut.done():
+            return False
+        fut.set_result(dict(payload))
+        return True
+
+    def cancel_agent_inbox_waiter(
+        self,
+        session_id: str,
+        *,
+        expected: Optional[asyncio.Future[Dict[str, Any]]] = None,
+    ) -> None:
+        """超时或取消时清理 waiter，避免悬挂引用。"""
+        sid = (session_id or "").strip()
+        if not sid:
+            return
+        cur = self._agent_inbox_waiters.get(sid)
+        if cur is None:
+            return
+        if expected is not None and cur is not expected:
+            return
+        self._agent_inbox_waiters.pop(sid, None)
+        if not cur.done():
+            cur.cancel()
+
     def _maybe_wake_agent_inbox_waiter(self, request: KernelRequest) -> None:
         """P2P 注入即将被本 session 处理时，先唤醒 wait_for_agent_message。"""
         if (request.frontend_id or "").strip() != P2P_REQUEST_FRONTEND_TAG:
@@ -464,19 +496,16 @@ class KernelScheduler:
 
         if not isinstance(raw, AgentMessage):
             return
-        sid = request.session_id
-        fut = self._agent_inbox_waiters.pop(sid, None)
-        if fut is None or fut.done():
-            return
         agent_msg = raw
-        fut.set_result(
+        self.wake_agent_inbox_waiter(
+            request.session_id,
             {
                 "message_id": agent_msg.message_id,
                 "sender_session": agent_msg.sender_session,
                 "message_type": agent_msg.message_type,
                 "content": request.text or "",
                 "require_reply": agent_msg.require_reply,
-            }
+            },
         )
 
     def _cancel_subagent_and_inbox_waiters(self) -> None:

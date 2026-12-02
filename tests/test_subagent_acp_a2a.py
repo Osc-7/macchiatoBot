@@ -1140,3 +1140,102 @@ async def test_create_subagent_infers_runner_and_enforces_sub_mode_anti_recursio
         }.issubset(full_tools)
     finally:
         await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_for_agent_message_live_wake_prequeued_inbox_and_timeout_cleanup(
+    thread_env,
+):
+    from unittest.mock import MagicMock
+
+    from system.kernel.scheduler import KernelScheduler
+    from system.tools.subagent_tools import (
+        ReplyToMessageTool,
+        SendMessageToAgentTool,
+        WaitForAgentMessageTool,
+    )
+
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    t_b = store.create_thread(title="thread-b", kind="chat")
+    sid_a = parent_sid
+    sid_b = make_thread_session_id(owner_ref, t_b.thread_id)
+
+    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    pool = CorePool(config=cfg)
+    sched = KernelScheduler(kernel=MagicMock(), core_pool=pool)
+    pool.set_scheduler(sched)
+
+    send_tool = SendMessageToAgentTool(core_pool=pool, scheduler=sched)
+    reply_tool = ReplyToMessageTool(core_pool=pool, scheduler=sched)
+    wait_tool = WaitForAgentMessageTool(core_pool=pool, scheduler=sched)
+
+    # 1. Live wake: B waits first, A sends -> B wakes immediately with 0 duplicate inbox items
+    wait_task = asyncio.create_task(
+        wait_tool.execute(
+            timeout_seconds=5.0,
+            __execution_context__={"session_id": sid_b, "turn_id": 7},
+        )
+    )
+    await asyncio.sleep(0.02)
+    s1 = await send_tool.execute(
+        target=sid_b,
+        content="live ping from A",
+        require_reply=False,
+        __execution_context__={"session_id": sid_a},
+    )
+    assert s1.success is True
+    w1 = await wait_task
+    assert w1.success is True
+    assert w1.data["content"] == "live ping from A"
+    assert w1.data["sender_session"] == sid_a
+    # No duplicate pending inbox row left behind
+    assert store.load_state(t_b.thread_id).pending_inbox == []
+
+    # 2. Pre-queued race protection: A sends BEFORE B calls wait_for_agent_message
+    s2 = await send_tool.execute(
+        target=sid_b,
+        content="early ping before wait",
+        require_reply=False,
+        __execution_context__={"session_id": sid_a},
+    )
+    assert s2.success is True
+    assert len(store.load_state(t_b.thread_id).pending_inbox) == 1
+
+    w2 = await wait_tool.execute(
+        timeout_seconds=5.0,
+        __execution_context__={"session_id": sid_b, "turn_id": 8},
+    )
+    assert w2.success is True
+    assert w2.data["content"] == "early ping before wait"
+    # Atomically marked consumed -> next turn will NOT see it twice
+    assert store.load_state(t_b.thread_id).pending_inbox == []
+
+    # 3. Reply wake: A waits via wait_for_agent_message, B sends reply_to_message -> A wakes live
+    wait_reply_task = asyncio.create_task(
+        wait_tool.execute(
+            timeout_seconds=5.0,
+            __execution_context__={"session_id": sid_a, "turn_id": 9},
+        )
+    )
+    await asyncio.sleep(0.02)
+    r_res = await reply_tool.execute(
+        correlation_id=s2.data["message_id"],
+        sender_session_id=sid_a,
+        content="async reply from B",
+        __execution_context__={"session_id": sid_b},
+    )
+    assert r_res.success is True
+    w3 = await wait_reply_task
+    assert w3.success is True
+    assert w3.data["content"] == "async reply from B"
+    assert w3.data["correlation_id"] == s2.data["message_id"]
+    assert store.load_state(parent_tid).pending_inbox == []
+
+    # 4. Timeout cleans up waiter entry from scheduler
+    w_to = await wait_tool.execute(
+        timeout_seconds=0.05,
+        __execution_context__={"session_id": sid_b},
+    )
+    assert w_to.success is False
+    assert w_to.error == "WAIT_INBOX_TIMEOUT"
+    assert sid_b not in sched._agent_inbox_waiters

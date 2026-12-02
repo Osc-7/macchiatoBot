@@ -74,6 +74,16 @@ def _resolve_scheduler(
     return None
 
 
+def _caller_role_from_exec_ctx(exec_ctx: dict[str, Any]) -> Optional[str]:
+    """Extract trusted caller role from Kernel-injected ``__execution_context__``."""
+    explicit = str(exec_ctx.get("caller_role") or "").strip().lower()
+    if explicit:
+        return explicit
+    if exec_ctx.get("bash_workspace_admin") is True:
+        return "admin"
+    return None
+
+
 def _resolve_child_thread_id(raw_id: Any, *, owner_ref: Optional[str] = None) -> str:
     """Accept either a bare thread_id (``t_xxx``) or a full ``thread:{owner}:{tid}``."""
     val = str(raw_id or "").strip()
@@ -310,6 +320,7 @@ class CreateSubagentTool(BaseTool):
             handle = await manager.spawn(
                 parent_sid,
                 spec,
+                caller_role=_caller_role_from_exec_ctx(exec_ctx),
                 caller_os_user=exec_ctx.get("os_user"),
                 caller_memory_dir=exec_ctx.get("memory_owner_dir"),
                 caller_channel_id=exec_ctx.get("source"),
@@ -481,6 +492,7 @@ class CreateParallelSubagentsTool(BaseTool):
                 h = await manager.spawn(
                     parent_sid,
                     spec,
+                    caller_role=_caller_role_from_exec_ctx(exec_ctx),
                     caller_os_user=exec_ctx.get("os_user"),
                     caller_memory_dir=exec_ctx.get("memory_owner_dir"),
                     caller_channel_id=exec_ctx.get("source"),
@@ -596,7 +608,9 @@ class ListAgentsTool(BaseTool):
                 )
             parsed = parse_thread_session_id(caller_sid)
             owner_ref = parsed[0] if parsed else ""
-            role = manager._resolve_caller_role(owner_ref, caller_sid)
+            role = manager._resolve_caller_role(
+                owner_ref, caller_sid, _caller_role_from_exec_ctx(exec_ctx)
+            )
             ext_agents = await manager.list_external_agents(caller_role=role)
             rows = [a.to_dict() for a in ext_agents]
             return ToolResult(
@@ -754,6 +768,10 @@ class GetSubagentStatusTool(BaseTool):
         except PermissionError as exc:
             return ToolResult(
                 success=False, message=str(exc), error="FORBIDDEN_NOT_YOUR_SUB"
+            )
+        except Exception as exc:
+            return ToolResult(
+                success=False, message=str(exc), error="SUBAGENT_STATUS_ERROR"
             )
 
 
@@ -942,6 +960,10 @@ class WaitSubagentTool(BaseTool):
             return ToolResult(
                 success=False, message=str(exc), error="FORBIDDEN_NOT_YOUR_SUB"
             )
+        except Exception as exc:
+            return ToolResult(
+                success=False, message=str(exc), error="WAIT_SUBAGENT_ERROR"
+            )
 
 
 # =============================================================================
@@ -1043,6 +1065,10 @@ class CancelSubagentTool(BaseTool):
         except PermissionError as exc:
             return ToolResult(
                 success=False, message=str(exc), error="FORBIDDEN_NOT_YOUR_SUB"
+            )
+        except Exception as exc:
+            return ToolResult(
+                success=False, message=str(exc), error="CANCEL_SUBAGENT_ERROR"
             )
 
 
@@ -1206,6 +1232,7 @@ class SendMessageToAgentTool(BaseTool):
                                 content,
                                 require_reply=require_reply,
                                 timeout_seconds=timeout_s,
+                                caller_role=_caller_role_from_exec_ctx(exec_ctx),
                                 caller_os_user=exec_ctx.get("os_user"),
                                 caller_memory_dir=exec_ctx.get("memory_owner_dir"),
                                 caller_channel_id=exec_ctx.get("source"),
@@ -1287,7 +1314,7 @@ class SendMessageToAgentTool(BaseTool):
                     text=formatted,
                 )
                 if delivered:
-                    await wake_thread_inbox_if_pending(
+                    wake_thread_inbox_if_pending(
                         target_sid,
                         scheduler=scheduler,
                         core_pool=self._core_pool,
@@ -1469,7 +1496,7 @@ class ReplyToMessageTool(BaseTool):
                     text=formatted,
                 )
                 if delivered:
-                    await wake_thread_inbox_if_pending(
+                    wake_thread_inbox_if_pending(
                         sender_sid,
                         scheduler=scheduler,
                         core_pool=self._core_pool,

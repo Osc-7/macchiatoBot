@@ -367,7 +367,7 @@ class ThreadStore:
             if replace:
                 merged = dict(patch or {})
             else:
-                merged = self._parse_meta_json(row)
+                merged = dict(row.meta)
                 merged.update(patch or {})
             cur.execute(
                 "UPDATE threads SET meta_json=?, updated_at=? WHERE thread_id=? AND owner_ref=?",

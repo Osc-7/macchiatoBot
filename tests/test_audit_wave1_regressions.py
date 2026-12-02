@@ -287,8 +287,6 @@ def test_wave1_turn_buffer_pydantic_commit_and_context_builder_replay(tmp_path: 
 def test_wave1_cron_owner_resolution_and_subagent_child_thread(
     tmp_path: Path, monkeypatch
 ) -> None:
-    from system.tools.subagent_tools import _open_subagent_thread
-
     auth_db = tmp_path / "auth.db"
     mem_p = tmp_path / "mem_p"
     mem_s = tmp_path / "mem_s"
@@ -306,17 +304,19 @@ def test_wave1_cron_owner_resolution_and_subagent_child_thread(
     assert resolve_principal_for_memory_owner(s.space_id).space_id == s.space_id
     assert resolve_principal_for_memory_owner("feishu:oc_grp9").space_id == s.space_id
 
-    # Real ThreadStore child thread creation for subagent (legacy_key bug fix)
+    # Real ThreadStore child thread creation for subagent
     p_store = ThreadStore(str(mem_p / "threads.db"), p.principal_id)
     try:
         parent = p_store.create_thread(title="main")
         set_thread_runtime(store_for=lambda ref: p_store if ref == p.principal_id else None)
-        child_tid = _open_subagent_thread(
-            f"thread:{p.principal_id}:{parent.thread_id}", "sub-123", "run analysis"
+        child_meta = p_store.create_thread(
+            parent_thread_id=parent.thread_id,
+            kind="subagent",
+            title="run analysis",
+            meta={"runner": "native", "run_status": "running"},
         )
-        assert child_tid is not None
-        child_meta = p_store.get_thread(child_tid)
         assert child_meta is not None and child_meta.parent_thread_id == parent.thread_id
+        assert child_meta.meta.get("runner") == "native"
         # Space cron notification also works
         s_store = ThreadStore(str(mem_s / "threads.db"), s.space_id)
         try:

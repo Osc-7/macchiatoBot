@@ -464,24 +464,39 @@ class _ACPSession:
         # policy == "broker": bridge into macchiatoBot's wait_registry
         try:
             from agent_core.permissions.wait_registry import (
-                create_permission_wait,
-                has_permission_notify_hook,
+                cancel_permission_wait,
+                has_permission_notify_channel,
+                notify_permission_pending,
+                register_permission_wait,
             )
 
-            if not has_permission_notify_hook():
+            if not has_permission_notify_channel(self.parent_session_id):
                 opt_id = _pick_permission_option(options, allow=False)
                 return (
                     {"outcome": {"outcome": "selected", "optionId": opt_id}}
                     if opt_id
                     else {"outcome": {"outcome": "cancelled"}}
                 )
-            _pid, decision = await create_permission_wait(
-                summary=f"[ACP:{self.agent_name}] {summary}",
-                kind="acp_tool",
-                details=json.dumps(tool_call, ensure_ascii=False)[:1000],
-                session_id=self.parent_session_id,
-                timeout_seconds=120.0,
-            )
+            pid, fut = register_permission_wait()
+            payload = {
+                "permission_id": pid,
+                "kind": "acp_tool",
+                "summary": f"[ACP:{self.agent_name}] {summary}",
+                "details": tool_call,
+                "session_id": self.parent_session_id,
+                "timeout_seconds": 120.0,
+            }
+            notify_permission_pending(pid, payload)
+            try:
+                decision = await asyncio.wait_for(fut, timeout=120.0)
+            except asyncio.TimeoutError:
+                cancel_permission_wait(pid, reason="timeout")
+                opt_id = _pick_permission_option(options, allow=False)
+                return (
+                    {"outcome": {"outcome": "selected", "optionId": opt_id}}
+                    if opt_id
+                    else {"outcome": {"outcome": "cancelled"}}
+                )
             opt_id = _pick_permission_option(options, allow=bool(decision.allowed))
             if opt_id:
                 return {"outcome": {"outcome": "selected", "optionId": opt_id}}

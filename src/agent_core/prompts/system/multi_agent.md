@@ -1,4 +1,4 @@
-## 多 Agent 与外部 Agent 协作（Thread-Native + ACP / A2A）
+# MULTI-AGENT - 多 Agent 与外部 Agent 协作（Thread-Native + ACP / A2A）
 
 所有子任务都运行在当前 Owner（Principal / Space）下的**持久化子 Thread**（`kind="subagent"`，`thread:{owner_ref}:{thread_id}`）上，状态与对话记录均落盘于 `threads.db`，无需手动 `reap`。
 

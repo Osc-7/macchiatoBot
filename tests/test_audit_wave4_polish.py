@@ -590,14 +590,17 @@ async def test_registry_evicted_thread_parent_and_p2p_cross_principal_blocked() 
     )
     # Parent thread entry evicted -> get_entry returns None
     fake_pool.get_entry.return_value = None
-    assert memory_namespace_key("sub:c1", child_entry, fake_pool) == ("principal", "p_alice")
+    assert memory_namespace_key("thread:p_alice:t_child", child_entry, fake_pool) == (
+        "principal",
+        "p_alice",
+    )
 
     fake_scheduler = MagicMock()
     fake_scheduler._core_pool = fake_pool
     fake_scheduler.has_p2p_reply_waiter.return_value = False
 
-    send_tool = SendMessageToAgentTool(fake_scheduler)
-    reply_tool = ReplyToMessageTool(fake_scheduler)
+    send_tool = SendMessageToAgentTool(scheduler=fake_scheduler)
+    reply_tool = ReplyToMessageTool(scheduler=fake_scheduler)
 
     # Cross-principal Thread -> Thread blocked
     res = await send_tool.execute(
@@ -632,10 +635,10 @@ async def test_registry_evicted_thread_parent_and_p2p_cross_principal_blocked() 
 
     # Same-principal Thread -> Thread allowed
     with patch(
-        "system.automation.thread_session.deliver_thread_inbox",
+        "system.tools.subagent_tools.deliver_thread_inbox",
         return_value=True,
     ) as mock_deliver, patch(
-        "system.automation.thread_session.wake_thread_inbox_if_pending"
+        "system.tools.subagent_tools.wake_thread_inbox_if_pending"
     ):
         res_ok = await send_tool.execute(
             session_id="thread:p_alice:t_2",

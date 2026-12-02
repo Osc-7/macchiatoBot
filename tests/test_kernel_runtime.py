@@ -29,13 +29,21 @@ def test_memory_owner_agent_msg_uses_session_id_not_frontend_tag() -> None:
     """P2P 的 frontend_id=agent_msg 不得作为 acquire source（避免 session-agent_msg:* 误日志）。"""
     req = KernelRequest.create(
         text="hi",
-        session_id="sub:abc-uuid",
+        session_id="thread:p_alice:t_sub1",
         frontend_id=P2P_REQUEST_FRONTEND_TAG,
         metadata={METADATA_KEY_AGENT_MESSAGE: {}},
     )
     src, uid = memory_owner_for_kernel_acquire(req)
-    assert src == "subagent"
-    assert uid == "abc-uuid"
+    assert src == "principal"
+    assert uid == "p_alice"
+
+    req_space = KernelRequest.create(
+        text="hi",
+        session_id="thread:s_grp1:t_sub2",
+        frontend_id=P2P_REQUEST_FRONTEND_TAG,
+        metadata={METADATA_KEY_AGENT_MESSAGE: {}},
+    )
+    assert memory_owner_for_kernel_acquire(req_space) == ("space", "s_grp1")
 
     req2 = KernelRequest.create(
         text="hi",

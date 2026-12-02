@@ -1,0 +1,1142 @@
+"""End-to-end tests for Thread-native SubagentManager + Native / Zed ACP / A2A runners."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import httpx
+import pytest
+
+from agent_core.config import (
+    A2AAgentConfig,
+    ACPAgentConfig,
+    Config,
+    LLMConfig,
+    MultiAgentConfig,
+)
+from agent_core.interfaces import AgentRunResult
+from agent_core.permissions.wait_registry import (
+    PermissionDecision,
+    resolve_permission,
+    set_permission_notify_hook,
+)
+from agent_core.thread.store import ThreadStore
+from system.automation.thread_session import (
+    clear_thread_runtime,
+    make_thread_session_id,
+    remember_thread_store,
+    set_thread_runtime,
+)
+from system.kernel.core_pool import CorePool
+from system.multi_agent import SubagentManager, SubagentSpec
+from system.multi_agent.runners.a2a_runner import A2ARunner
+from system.multi_agent.runners.acp_runner import ACPRunner
+from system.tools.subagent_tools import (
+    CancelSubagentTool,
+    CreateParallelSubagentsTool,
+    CreateSubagentTool,
+    GetSubagentStatusTool,
+    ListAgentsTool,
+    SendMessageToAgentTool,
+    WaitSubagentTool,
+)
+
+# ---------------------------------------------------------------------------
+# Helpers: mock ACP stdio server script & mock scheduler
+# ---------------------------------------------------------------------------
+
+_MOCK_ACP_SERVER_CODE = r"""
+import json, sys
+
+session_counter = 0
+turn_counter = 0
+pending_out_id = 1000
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def rpc_call_client(method, params):
+    global pending_out_id
+    pending_out_id += 1
+    req_id = pending_out_id
+    send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        msg = json.loads(line)
+        if msg.get("id") == req_id:
+            return msg
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": False},
+                "authMethods": [{"id": "tok-auth", "name": "Token"}],
+            },
+        })
+    elif method == "authenticate":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"authenticated": True}})
+    elif method == "session/new":
+        session_counter += 1
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": f"acp_sess_{session_counter}"},
+        })
+    elif method == "session/prompt":
+        turn_counter += 1
+        sid = params.get("sessionId")
+        prompt_blocks = params.get("prompt") or []
+        text = "".join(b.get("text", "") for b in prompt_blocks if isinstance(b, dict))
+
+        if "ASK_PERM" in text:
+            perm_res = rpc_call_client(
+                "session/request_permission",
+                {
+                    "sessionId": sid,
+                    "toolCall": {"title": "Run build command", "kind": "execute"},
+                    "options": [
+                        {"optionId": "opt_allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "opt_deny", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = ((perm_res or {}).get("result") or {}).get("outcome") or {}
+            chosen = outcome.get("optionId") or outcome.get("outcome")
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"perm={chosen}"},
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+
+        if "FS_TEST" in text:
+            w_res = rpc_call_client(
+                "fs/write_text_file",
+                {"path": "hello.txt", "content": "from-acp-agent"},
+            )
+            r_res = rpc_call_client(
+                "fs/read_text_file",
+                {"path": "hello.txt"},
+            )
+            esc_res = rpc_call_client(
+                "fs/read_text_file",
+                {"path": "../escape.txt"},
+            )
+            content = ((r_res or {}).get("result") or {}).get("content", "")
+            esc_code = ((esc_res or {}).get("error") or {}).get("code")
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": f"read={content};esc={esc_code}",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+
+        if "SLEEP_FOREVER" in text:
+            # Wait for session/cancel notification
+            while True:
+                line = sys.stdin.readline()
+                if not line:
+                    break
+                m2 = json.loads(line)
+                if m2.get("method") == "session/cancel":
+                    send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+                    break
+            continue
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"tc-{turn_counter}",
+                    "title": "Inspect workspace",
+                    "kind": "read",
+                    "status": "completed",
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "plan",
+                    "entries": [{"content": "step 1", "status": "completed"}],
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"ACP[{sid}:t{turn_counter}] "},
+                },
+            },
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"echo:{text}"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"""
+
+
+def _make_mock_native_scheduler(reply_fn=None):
+    """Lightweight scheduler stub for testing NativeRunner on child Threads."""
+    submitted: list[Any] = []
+    cancelled: list[str] = []
+
+    async def _submit(req):
+        submitted.append(req)
+        return req
+
+    async def _wait_result(req, timeout_seconds=None):
+        _ = timeout_seconds
+        if reply_fn is not None:
+            out = await reply_fn(req)
+        else:
+            out = f"native-reply:{req.text[-40:]}"
+        return AgentRunResult(output_text=out)
+
+    async def _cancel(sid):
+        cancelled.append(sid)
+        return True
+
+    sched = MagicMock()
+    sched.submit = AsyncMock(side_effect=_submit)
+    sched.wait_result = AsyncMock(side_effect=_wait_result)
+    sched.cancel_session_tasks = AsyncMock(side_effect=_cancel)
+    sched.inject_turn = MagicMock()
+    sched.submitted = submitted
+    sched.cancelled = cancelled
+    return sched
+
+
+@pytest.fixture
+def thread_env(tmp_path: Path):
+    owner_ref = "p_test_admin"
+    store = ThreadStore(str(tmp_path / "threads.db"), owner_ref)
+    parent = store.create_thread(title="main-chat", kind="chat")
+    parent_sid = make_thread_session_id(owner_ref, parent.thread_id)
+    set_thread_runtime(
+        coordinator=None,
+        store_for=lambda ref: store if ref == owner_ref else None,
+    )
+    remember_thread_store(owner_ref, store)
+    try:
+        yield owner_ref, store, parent.thread_id, parent_sid
+    finally:
+        clear_thread_runtime()
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 1. ThreadStore child-thread metadata & external turn persistence
+# ---------------------------------------------------------------------------
+
+
+def test_thread_store_meta_json_and_child_listing(tmp_path: Path):
+    store = ThreadStore(str(tmp_path / "threads.db"), "p_u1")
+    parent = store.create_thread(title="root")
+    c1 = store.create_thread(
+        kind="subagent",
+        parent_thread_id=parent.thread_id,
+        title="sub-1",
+        meta={"runner": "acp", "agent_name": "claude-code", "run_status": "running"},
+    )
+    assert c1.meta["runner"] == "acp"
+    updated = store.update_thread_meta(
+        c1.thread_id, {"run_status": "completed", "result_text": "done!"}
+    )
+    assert updated.meta["runner"] == "acp"
+    assert updated.meta["run_status"] == "completed"
+    assert updated.meta["result_text"] == "done!"
+
+    children = store.list_child_threads(parent.thread_id, kinds=["subagent"])
+    assert [c.thread_id for c in children] == [c1.thread_id]
+    # Normal chat listing stays clean
+    assert [s.thread_id for s in store.list_threads()] == [parent.thread_id]
+    store.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. NativeRunner + SubagentManager lifecycle, inbox, wait, cancel, recovery
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_native_subagent_persists_child_thread_and_delivers_parent_inbox(
+    thread_env, tmp_path: Path
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    sched = _make_mock_native_scheduler()
+    pool = CorePool(config=cfg)
+    pool.set_scheduler(sched)
+    mgr = SubagentManager(core_pool=pool, scheduler=sched, config=cfg)
+
+    handle = await mgr.spawn(
+        parent_sid,
+        SubagentSpec(task="inspect thread locking"),
+        caller_role="admin",
+        thread_store=store,
+    )
+    assert handle.runner == "native"
+    assert handle.session_id == make_thread_session_id(owner_ref, handle.thread_id)
+
+    # Wait for background task to finish without calling wait_subagent -> parent inbox gets notification
+    live_task = mgr._live[handle.thread_id].task
+    assert live_task is not None
+    await live_task
+
+    status = mgr.get_status(
+        owner_ref,
+        handle.thread_id,
+        caller_parent_thread_id=parent_tid,
+        include_full_result=True,
+        thread_store=store,
+    )
+    assert status["status"] == "completed"
+    assert "native-reply:" in status["result"]
+
+    # Parent Thread inbox received the subagent completion event
+    parent_state = store.load_state(parent_tid)
+    assert any(item.kind == "subagent" for item in parent_state.pending_inbox)
+    await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_subagent_suppresses_duplicate_parent_inbox_notification(
+    thread_env,
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+
+    async def _slow_reply(req):
+        await asyncio.sleep(0.08)
+        return "slow-native-done"
+
+    sched = _make_mock_native_scheduler(reply_fn=_slow_reply)
+    pool = CorePool(config=cfg)
+    pool.set_scheduler(sched)
+    mgr = SubagentManager(core_pool=pool, scheduler=sched, config=cfg)
+
+    h = await mgr.spawn(
+        parent_sid,
+        SubagentSpec(task="slow work"),
+        caller_role="admin",
+        thread_store=store,
+    )
+    wait_res = await mgr.wait(
+        owner_ref,
+        parent_tid,
+        [h.thread_id],
+        wait_mode="any",
+        timeout_seconds=5.0,
+        thread_store=store,
+    )
+    assert wait_res["primary"]["status"] == "completed"
+    assert wait_res["primary"]["result"] == "slow-native-done"
+
+    await asyncio.sleep(0.05)
+    # Consumed synchronously by wait -> zero duplicate inbox wake!
+    assert store.load_state(parent_tid).pending_inbox == []
+    await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_recover_orphaned_runs_marks_stale_running_subagents_failed(
+    thread_env,
+):
+    owner_ref, store, parent_tid, _ = thread_env
+    orphan = store.create_thread(
+        kind="subagent",
+        parent_thread_id=parent_tid,
+        title="crashed-sub",
+        meta={"runner": "acp", "run_status": "running"},
+    )
+    mgr = SubagentManager(config=Config(llm=LLMConfig(api_key="k", model="m")))
+    count = mgr.recover_orphaned_runs(store)
+    assert count == 1
+    meta = store.get_thread(orphan.thread_id)
+    assert meta is not None
+    assert meta.meta["run_status"] == "failed"
+    assert "daemon 重启" in meta.meta["error"]
+    await mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Zed ACP Outbound Runner (real stdio subprocess JSON-RPC 2.0)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_acp_runner_handshake_multiturn_fs_jail_permissions_and_cancel(
+    thread_env, tmp_path: Path
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    acp_script = tmp_path / "mock_acp_agent.py"
+    acp_script.write_text(_MOCK_ACP_SERVER_CODE, encoding="utf-8")
+    work_dir = tmp_path / "acp_work"
+    work_dir.mkdir()
+    # Secret outside cwd to verify fs jail rejects ../escape.txt
+    (tmp_path / "escape.txt").write_text("TOP_SECRET", encoding="utf-8")
+
+    cfg = Config(
+        llm=LLMConfig(api_key="k", model="m"),
+        multi_agent=MultiAgentConfig(
+            acp_agents={
+                "mock-coder": ACPAgentConfig(
+                    command=[sys.executable, str(acp_script)],
+                    description="Mock Zed ACP coding agent",
+                    default_cwd=str(work_dir),
+                    auth_method_id="tok-auth",
+                    permission_policy="broker",
+                    allowed_roles=["admin"],
+                    idle_timeout_seconds=60,
+                    timeout_seconds=30,
+                )
+            }
+        ),
+    )
+    pool = CorePool(config=cfg)
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+
+    try:
+        # 1. Role enforcement: non-admin rejected
+        with pytest.raises(PermissionError):
+            await mgr.spawn(
+                parent_sid,
+                SubagentSpec(task="hello", agent_name="mock-coder", runner="acp"),
+                caller_role="user",
+                thread_store=store,
+            )
+
+        # 2. External discovery lists mock-coder for admin, hides for user
+        ext_admin = await mgr.list_external_agents(caller_role="admin")
+        assert [a.name for a in ext_admin] == ["mock-coder"]
+        assert await mgr.list_external_agents(caller_role="user") == []
+
+        # 3. Spawn initial ACP turn + wait
+        h = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="implement feature X", agent_name="mock-coder", runner="acp"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert h.runner == "acp"
+        w1 = await mgr.wait(
+            owner_ref, parent_tid, [h.thread_id], timeout_seconds=15.0, thread_store=store
+        )
+        p1 = w1["primary"]
+        assert p1["status"] == "completed"
+        assert p1["external_session_id"] == "acp_sess_1"
+        assert "ACP[acp_sess_1:t1] echo:implement feature X" in p1["result"]
+        assert any(a["name"] == "acp_plan.json" for a in p1.get("artifacts", []))
+
+        # 4. Warm multi-turn follow-up reuses the EXACT same ACP subprocess & sessionId!
+        f2 = await mgr.send_followup(
+            parent_sid,
+            h.thread_id,
+            "add edge-case tests",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f2["status"] == "completed"
+        assert f2["external_session_id"] == "acp_sess_1"
+        assert "ACP[acp_sess_1:t2] echo:add edge-case tests" in f2["result"]
+
+        # 5. FS jail test: allows inside cwd, rejects ../escape.txt (-32001)
+        f3 = await mgr.send_followup(
+            parent_sid,
+            h.thread_id,
+            "FS_TEST",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f3["result"] == "read=from-acp-agent;esc=-32001"
+        assert (work_dir / "hello.txt").read_text(encoding="utf-8") == "from-acp-agent"
+
+        # 6. Permission broker bridge: resolves via wait_registry
+        def _approve_hook(pid: str, payload: Any) -> None:
+            _ = payload
+            resolve_permission(pid, PermissionDecision(allowed=True))
+
+        set_permission_notify_hook(_approve_hook)
+        try:
+            f4 = await mgr.send_followup(
+                parent_sid,
+                h.thread_id,
+                "ASK_PERM",
+                require_reply=True,
+                timeout_seconds=15.0,
+                caller_role="admin",
+                thread_store=store,
+            )
+            assert f4["result"] == "perm=opt_allow"
+        finally:
+            set_permission_notify_hook(None)
+
+        # 7. Transcript persisted in child Thread events table & FTS searchable!
+        events = store.events_after(h.thread_id, 0)
+        assert any(e.kind == "user_message" and "implement feature X" in e.text for e in events)
+        assert any(e.kind == "tool_trace" and "Inspect workspace" in e.text for e in events)
+        assert any(e.kind == "assistant_message" and "acp_sess_1:t2" in e.text for e in events)
+
+        # 8. Cancellation test on a sleeping ACP turn
+        h_cancel = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="SLEEP_FOREVER", agent_name="mock-coder", runner="acp"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        await asyncio.sleep(0.2)
+        cancelled = await mgr.cancel(
+            owner_ref, parent_tid, h_cancel.thread_id, thread_store=store
+        )
+        assert cancelled["status"] == "cancelled"
+    finally:
+        await mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Linux Foundation A2A Outbound Runner (AgentCard + SSE + input-required + cancel)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a2a_runner_discovery_sse_input_required_followup_and_cancel(
+    thread_env,
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    seen_calls: list[dict[str, Any]] = []
+    poll_counts: dict[str, int] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("Authorization") == "Bearer secret-a2a-tok"
+        if request.url.path == "/.well-known/agent-card.json":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "ResearchBot",
+                    "description": "Remote research specialist",
+                    "url": "https://a2a.example.test/rpc",
+                    "protocolVersion": "0.3.0",
+                    "capabilities": {"streaming": True},
+                    "skills": [
+                        {
+                            "id": "paper-search",
+                            "name": "Paper Search",
+                            "description": "Find arXiv papers",
+                        }
+                    ],
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        params = body["params"]
+        seen_calls.append({"method": method, "params": params})
+
+        if method == "message/stream":
+            msg = params["message"]
+            text = msg["parts"][0]["text"]
+            ctx_id = msg.get("contextId") or "ctx-1"
+            if "NEED_BUDGET" in text and not msg.get("taskId"):
+                # Return input-required via SSE
+                ev = {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "kind": "status-update",
+                        "taskId": "task-flight-1",
+                        "contextId": ctx_id,
+                        "status": {
+                            "state": "input-required",
+                            "message": {
+                                "role": "agent",
+                                "parts": [{"kind": "text", "text": "What is your max budget?"}],
+                            },
+                        },
+                        "final": True,
+                    },
+                }
+                sse = f"data: {json.dumps(ev)}\n\n"
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/event-stream"},
+                    content=sse.encode("utf-8"),
+                )
+            if msg.get("taskId") == "task-flight-1":
+                # Follow-up completes the remote task with text + JSON artifact
+                ev1 = {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "kind": "artifact-update",
+                        "taskId": "task-flight-1",
+                        "contextId": ctx_id,
+                        "artifact": {
+                            "artifactId": "art-1",
+                            "name": "flights.json",
+                            "parts": [{"kind": "data", "data": {"best_price": 420}}],
+                        },
+                    },
+                }
+                ev2 = {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "kind": "status-update",
+                        "taskId": "task-flight-1",
+                        "contextId": ctx_id,
+                        "status": {
+                            "state": "completed",
+                            "message": {
+                                "role": "agent",
+                                "parts": [{"kind": "text", "text": f"Booked under: {text}"}],
+                            },
+                        },
+                        "final": True,
+                    },
+                }
+                sse = f"data: {json.dumps(ev1)}\n\ndata: {json.dumps(ev2)}\n\n"
+                return httpx.Response(
+                    200,
+                    headers={"Content-Type": "text/event-stream"},
+                    content=sse.encode("utf-8"),
+                )
+            if "NO_STREAM_POLL" in text:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "error": {"code": -32601, "message": "Method not found"},
+                    },
+                )
+
+        if method == "message/send":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "kind": "task",
+                        "id": "task-poll-1",
+                        "contextId": params["message"]["contextId"],
+                        "status": {"state": "working"},
+                    },
+                },
+            )
+
+        if method == "tasks/get":
+            tid = params["id"]
+            poll_counts[tid] = poll_counts.get(tid, 0) + 1
+            if poll_counts[tid] < 2:
+                return httpx.Response(
+                    200,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": {
+                            "kind": "task",
+                            "id": tid,
+                            "status": {"state": "working"},
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "kind": "task",
+                        "id": tid,
+                        "status": {
+                            "state": "completed",
+                            "message": {
+                                "role": "agent",
+                                "parts": [{"kind": "text", "text": "poll-finished-ok"}],
+                            },
+                        },
+                    },
+                },
+            )
+
+        if method == "tasks/cancel":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"id": params["id"], "status": {"state": "canceled"}},
+                },
+            )
+
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    cfg = Config(
+        llm=LLMConfig(api_key="k", model="m"),
+        multi_agent=MultiAgentConfig(
+            a2a_agents={
+                "research-bot": A2AAgentConfig(
+                    url="https://a2a.example.test",
+                    auth_type="bearer",
+                    auth_token="secret-a2a-tok",
+                    streaming=True,
+                    allowed_roles=["admin"],
+                )
+            }
+        ),
+    )
+    a2a_runner = A2ARunner(
+        config=cfg,
+        client_factory=lambda: httpx.AsyncClient(transport=transport),
+    )
+    pool = CorePool(config=cfg)
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+    mgr.register_runner(a2a_runner)
+
+    try:
+        # 1. AgentCard discovery via list_external_agents
+        ext = await mgr.list_external_agents(caller_role="admin")
+        assert len(ext) == 1
+        assert ext[0].name == "research-bot"
+        assert ext[0].skills[0]["id"] == "paper-search"
+
+        # 2. SSE streaming hits input-required -> waiting_input
+        h = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="NEED_BUDGET find flights", agent_name="research-bot", runner="a2a"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w = await mgr.wait(
+            owner_ref, parent_tid, [h.thread_id], timeout_seconds=10.0, thread_store=store
+        )
+        assert w["primary"]["status"] == "waiting_input"
+        assert "max budget" in w["primary"]["result"]
+        assert w["primary"]["external_task_id"] == "task-flight-1"
+
+        # 3. Follow-up resumes the SAME remote taskId + contextId and collects JSON artifact
+        res2 = await mgr.send_followup(
+            parent_sid,
+            h.thread_id,
+            "$500 direct only",
+            require_reply=True,
+            timeout_seconds=10.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert res2["status"] == "completed"
+        assert "Booked under: $500 direct only" in res2["result"]
+        assert any(
+            a["name"] == "flights.json" and a["data"]["best_price"] == 420
+            for a in res2["artifacts"]
+        )
+
+        # 4. Fallback from unsupported message/stream (-32601) to message/send + tasks/get polling
+        h_poll = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="NO_STREAM_POLL", agent_name="research-bot", runner="a2a"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w_poll = await mgr.wait(
+            owner_ref, parent_tid, [h_poll.thread_id], timeout_seconds=10.0, thread_store=store
+        )
+        assert w_poll["primary"]["status"] == "completed"
+        assert w_poll["primary"]["result"] == "poll-finished-ok"
+        assert poll_counts["task-poll-1"] == 2
+    finally:
+        await mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Subagent Tools integration (create / parallel / list / status / wait / send / cancel)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_subagent_tools_end_to_end_and_cross_principal_blocked(
+    thread_env,
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    sched = _make_mock_native_scheduler()
+    pool = CorePool(config=cfg)
+    pool.set_scheduler(sched)
+    mgr = SubagentManager(core_pool=pool, scheduler=sched, config=cfg)
+    pool._subagent_manager = mgr
+
+    exec_ctx = {"session_id": parent_sid, "source": "cli", "user_id": owner_ref}
+
+    # Create parallel subagents
+    par_tool = CreateParallelSubagentsTool(core_pool=pool)
+    par_res = await par_tool.execute(
+        tasks=[{"task": "part A"}, {"task": "part B"}],
+        __execution_context__=exec_ctx,
+    )
+    assert par_res.success
+    tids = par_res.data["thread_ids"]
+    assert len(tids) == 2
+
+    # Wait all
+    wait_tool = WaitSubagentTool(core_pool=pool)
+    w_res = await wait_tool.execute(
+        thread_ids=tids,
+        wait_mode="all",
+        timeout_seconds=5.0,
+        __execution_context__=exec_ctx,
+    )
+    assert w_res.success
+    assert all(c["status"] == "completed" for c in w_res.data["children"])
+
+    # list_agents(scope="my_children")
+    list_tool = ListAgentsTool(core_pool=pool)
+    l_res = await list_tool.execute(
+        scope="my_children", __execution_context__=exec_ctx
+    )
+    assert l_res.success
+    assert l_res.data["count"] == 2
+
+    # get_subagent_status
+    st_tool = GetSubagentStatusTool(core_pool=pool)
+    s_res = await st_tool.execute(
+        thread_id=tids[0], include_full_result=True, __execution_context__=exec_ctx
+    )
+    assert s_res.success
+    assert s_res.data["status"] == "completed"
+
+    # Follow-up on idle child Thread via send_message_to_agent
+    send_tool = SendMessageToAgentTool(core_pool=pool)
+    f_res = await send_tool.execute(
+        target=tids[0],
+        content="follow-up question",
+        require_reply=True,
+        __execution_context__=exec_ctx,
+    )
+    assert f_res.success
+    assert "follow-up question" in f_res.data["reply_content"]
+
+    # Cross-principal P2P MUST be denied
+    cross_res = await send_tool.execute(
+        target="thread:p_other_user:t_victim",
+        content="steal secrets",
+        require_reply=False,
+        __execution_context__=exec_ctx,
+    )
+    assert not cross_res.success
+    assert cross_res.error == "FORBIDDEN_CROSS_PRINCIPAL_P2P"
+    await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_a2a_runner_cancel_sends_tasks_cancel_rpc(thread_env):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    cancel_calls: list[dict[str, Any]] = []
+    poll_gate = asyncio.Event()
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/agent-card.json":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "SlowBot",
+                    "url": "https://a2a.example.test/rpc",
+                    "capabilities": {"streaming": False},
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        req_id = body["id"]
+        if method == "message/send":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "id": "task-slow-99",
+                        "contextId": "ctx-slow-99",
+                        "status": {"state": "working"},
+                    },
+                },
+            )
+        if method == "tasks/get":
+            poll_gate.set()
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "id": "task-slow-99",
+                        "contextId": "ctx-slow-99",
+                        "status": {"state": "working"},
+                    },
+                },
+            )
+        if method == "tasks/cancel":
+            cancel_calls.append(body)
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "id": "task-slow-99",
+                        "status": {"state": "canceled"},
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    cfg = Config(
+        llm=LLMConfig(api_key="k", model="m"),
+        multi_agent=MultiAgentConfig(
+            a2a_agents={
+                "slow-bot": A2AAgentConfig(
+                    url="https://a2a.example.test",
+                    streaming=False,
+                    poll_interval_seconds=0.05,
+                    allowed_roles=["admin"],
+                )
+            }
+        ),
+    )
+    pool = CorePool(config=cfg)
+    a2a_runner = A2ARunner(
+        config=cfg,
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler)
+        ),
+    )
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+    mgr.register_runner(a2a_runner)
+    try:
+        h = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="run forever", agent_name="slow-bot", runner="a2a"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        await asyncio.wait_for(poll_gate.wait(), timeout=5.0)
+        res = await mgr.cancel(owner_ref, parent_tid, h.thread_id, thread_store=store)
+        assert res["status"] == "cancelled"
+        assert len(cancel_calls) == 1
+        assert cancel_calls[0]["params"]["id"] == "task-slow-99"
+    finally:
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_create_subagent_infers_runner_and_enforces_sub_mode_anti_recursion(
+    thread_env, tmp_path: Path
+):
+    from system.tools import _build_subagent_tools
+
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    work_dir = tmp_path / "infer_ws"
+    work_dir.mkdir()
+    script_path = tmp_path / "mock_acp_infer.py"
+    script_path.write_text(_MOCK_ACP_SERVER_CODE, encoding="utf-8")
+
+    def _a2a_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/agent-card.json":
+            return httpx.Response(
+                200,
+                json={"name": "EchoA2A", "url": "https://infer.test/rpc", "capabilities": {"streaming": False}},
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "id": "task-infer-1",
+                    "contextId": "ctx-infer-1",
+                    "status": {
+                        "state": "completed",
+                        "message": {"role": "agent", "parts": [{"kind": "text", "text": "inferred-a2a-ok"}]},
+                    },
+                },
+            },
+        )
+
+    cfg = Config(
+        llm=LLMConfig(api_key="k", model="m"),
+        multi_agent=MultiAgentConfig(
+            acp_agents={
+                "mock-coder": ACPAgentConfig(
+                    command=[sys.executable, "-u", str(script_path)],
+                    cwd=str(work_dir),
+                    allowed_roles=["admin"],
+                )
+            },
+            a2a_agents={
+                "echo-a2a": A2AAgentConfig(
+                    url="https://infer.test",
+                    streaming=False,
+                    allowed_roles=["admin"],
+                )
+            },
+        ),
+    )
+    pool = CorePool(config=cfg)
+    a2a_runner = A2ARunner(
+        config=cfg,
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(_a2a_handler)
+        ),
+    )
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+    mgr.register_runner(a2a_runner)
+    pool._subagent_manager = mgr
+    exec_ctx = {
+        "session_id": parent_sid,
+        "source": "cli",
+        "user_id": owner_ref,
+        "caller_role": "admin",
+    }
+
+    try:
+        # Auto-infer ACP when only agent="mock-coder" is passed
+        create_tool = CreateSubagentTool(core_pool=pool)
+        r_acp = await create_tool.execute(
+            task="inferred acp task",
+            agent="mock-coder",
+            __execution_context__=exec_ctx,
+        )
+        assert r_acp.success
+        assert r_acp.data["runner"] == "acp"
+
+        # Auto-infer A2A when only agent="echo-a2a" is passed
+        r_a2a = await create_tool.execute(
+            task="inferred a2a task",
+            agent="echo-a2a",
+            __execution_context__=exec_ctx,
+        )
+        assert r_a2a.success
+        assert r_a2a.data["runner"] == "a2a"
+
+        # Wait for both
+        wait_tool = WaitSubagentTool(core_pool=pool)
+        w = await wait_tool.execute(
+            thread_ids=[r_acp.data["thread_id"], r_a2a.data["thread_id"]],
+            wait_mode="all",
+            timeout_seconds=15.0,
+            __execution_context__=exec_ctx,
+        )
+        assert w.success
+        assert all(c["status"] == "completed" for c in w.data["children"])
+
+        # Unknown agent returns clean error
+        r_bad = await create_tool.execute(
+            task="nope", agent="nonexistent-agent", __execution_context__=exec_ctx
+        )
+        assert not r_bad.success
+        assert r_bad.error == "INVALID_SUBAGENT_SPEC"
+
+        # list_agents(scope="external") respects caller role
+        list_tool = ListAgentsTool(core_pool=pool)
+        ext_admin = await list_tool.execute(scope="external", __execution_context__=exec_ctx)
+        assert ext_admin.success
+        assert {a["name"] for a in ext_admin.data["agents"]} == {
+            "mock-coder",
+            "echo-a2a",
+        }
+        ext_user = await list_tool.execute(
+            scope="external",
+            __execution_context__={**exec_ctx, "caller_role": "user"},
+        )
+        assert ext_user.success
+        assert ext_user.data["agents"] == []
+
+        # Anti-recursion check: sub mode excludes spawn/wait/cancel/status tools
+        from agent_core.kernel_interface import CoreProfile
+
+        sub_tools = {
+            t.name for t in _build_subagent_tools(CoreProfile.default_sub(), core_pool=pool)
+        }
+        assert "create_subagent" not in sub_tools
+        assert "create_parallel_subagents" not in sub_tools
+        assert "wait_subagent" not in sub_tools
+        assert "cancel_subagent" not in sub_tools
+        assert "get_subagent_status" not in sub_tools
+        assert {"send_message_to_agent", "reply_to_message", "list_agents", "wait_for_agent_message"}.issubset(
+            sub_tools
+        )
+
+        # Full mode includes lifecycle tools and NEVER re-introduces retired reap_subagent
+        full_tools = {
+            t.name for t in _build_subagent_tools(CoreProfile.default_full(), core_pool=pool)
+        }
+        assert "reap_subagent" not in full_tools
+        assert {
+            "create_subagent",
+            "create_parallel_subagents",
+            "wait_subagent",
+            "cancel_subagent",
+            "get_subagent_status",
+        }.issubset(full_tools)
+    finally:
+        await mgr.close()

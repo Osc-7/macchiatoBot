@@ -115,7 +115,6 @@ def _build_subagent_profile(ctx: RunnerContext) -> CoreProfile:
         max_iterations_override=max_iters,
         max_total_tokens=max_tokens,
         max_context_tokens=max_ctx_tokens,
-        session_expired_seconds=300,
     )
     profile.deny_tools = parent_deny
     profile.tool_template = parent_template

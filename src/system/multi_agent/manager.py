@@ -426,8 +426,9 @@ class SubagentManager:
                 error="子任务已取消",
             )
             self._persist_outcome(ctx.thread_store, live, outcome)
+            if self._live.get(live.child_thread_id) is live:
+                self._live.pop(live.child_thread_id, None)
             self._resolve_waiters(live.child_thread_id, ctx.thread_store)
-            self._live.pop(live.child_thread_id, None)
             return
         except Exception as exc:
             logger.warning(
@@ -450,6 +451,8 @@ class SubagentManager:
             )
 
         self._persist_outcome(ctx.thread_store, live, outcome)
+        if self._live.get(live.child_thread_id) is live:
+            self._live.pop(live.child_thread_id, None)
         woke_waiters = self._resolve_waiters(live.child_thread_id, ctx.thread_store)
         if woke_waiters:
             live.consumed_by_wait = True
@@ -459,7 +462,6 @@ class SubagentManager:
             and not live.consumed_by_wait
             and not live.cancelled_by_parent
         )
-        self._live.pop(live.child_thread_id, None)
 
         if should_notify_parent:
             await self._deliver_parent_inbox(live, outcome, turn_seq=turn_seq)
@@ -560,7 +562,7 @@ class SubagentManager:
             text=text,
         )
         if delivered:
-            await wake_thread_inbox_if_pending(
+            wake_thread_inbox_if_pending(
                 live.parent_session_id,
                 scheduler=self._effective_scheduler(),
                 core_pool=self._core_pool,

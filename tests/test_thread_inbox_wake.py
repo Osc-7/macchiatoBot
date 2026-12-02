@@ -177,12 +177,16 @@ def test_p2p_to_thread_uses_inbox_not_inject(tmp_path: Path) -> None:
     owner = "p_p2p"
     store = ThreadStore(str(tmp_path / "threads.db"), owner)
     thread = store.create_thread(title="home", kind="chat")
+    child = store.create_thread(
+        parent_thread_id=thread.thread_id, kind="subagent", title="worker"
+    )
     set_thread_runtime(store_for=lambda _owner: store)
     sid = make_thread_session_id(owner, thread.thread_id)
+    child_sid = make_thread_session_id(owner, child.thread_id)
 
     class _Pool:
         def get_entry(self, entry_sid: str):
-            if entry_sid == "sub:child":
+            if entry_sid == child_sid:
                 return type("_E", (), {"parent_session_id": sid, "profile": None})()
             return None
 
@@ -198,13 +202,13 @@ def test_p2p_to_thread_uses_inbox_not_inject(tmp_path: Path) -> None:
             self.injected += 1
 
     sched = _Sched()
-    tool = SendMessageToAgentTool(sched)  # type: ignore[arg-type]
+    tool = SendMessageToAgentTool(scheduler=sched)  # type: ignore[arg-type]
     result = asyncio.run(
         tool.execute(
             session_id=sid,
             content="ping",
             require_reply=False,
-            __execution_context__={"session_id": "sub:child"},
+            __execution_context__={"session_id": child_sid},
         )
     )
     assert result.success is True

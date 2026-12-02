@@ -130,7 +130,19 @@ TurnProfile 由 owner 和 Thread kind 决定 Core 权限，Channel 只叠加额�
 - 跨渠道的记忆目录、workspace、tmp、overflow 和路径 ACL 统一由 `OwnerContext` 归一化到 `principal/<principal_id>` 或 `space/<space_id>`（水源独立 Principal 落在各自隔离目录）。
 - 后台通知（Cron、bash job、subagent）通过 `ThreadCoordinator` 提交子线程并向父 Thread 追加 inbox 事件，不直接覆盖父 turn。
 
-## 8. 命令
+## 8. Thread-Native Subagent 与外部 Agent（Zed ACP / A2A）
+
+Subagent 不再使用进程内 `sub:*` 临时会话或 `_zombies` 僵尸表，而是直接建立为同一 `owner_ref` 下的持久化子 Thread（`kind="subagent"`，`parent_thread_id` 指向父 Thread）：
+
+- **统一编排**：`SubagentManager`（`src/system/multi_agent/manager.py`）管理子 Thread 的创建、元数据状态机（`threads.meta_json`）、结果持久化、父 Thread inbox 通知、`wait_subagent` 去重、多轮跟进（`send_message_to_agent`）与启动孤儿恢复（`recover_orphaned_runs`）。
+- **三种可插拔 Runner**（`src/system/multi_agent/runners/`）：
+  - `native`（`NativeRunner`）：在子 Thread `thread:{owner_ref}:{child_tid}` 上运行内置 `AgentCore`（`mode="sub"`），继承父级 `OwnerContext`、权限策略与远程 workspace。
+  - `acp`（`ACPRunner`，Zed Agent Client Protocol）：通过本地子进程 stdio JSON-RPC 2.0 驱动外部编码 CLI（Claude Code、Codex、Gemini CLI、OpenCode 等），支持 warm 多轮复用、`fs/read_text_file` / `fs/write_text_file` 工作区沙箱、以及 `session/request_permission` 桥接到 macchiatoBot 审批流。
+  - `a2a`（`A2ARunner`，Linux Foundation Agent2Agent Protocol）：通过 HTTP JSON-RPC + SSE 调用远端 A2A Agent（自动发现 `/.well-known/agent-card.json`、支持 `message/stream` 失败降级 `message/send` + `tasks/get` 轮询、`input-required` 多轮交互与 `tasks/cancel`）。
+- **统一持久化与检索**：无论是 Native、ACP 还是 A2A，子任务的对话历史、工具轨迹、思考与产物都会通过 `ThreadStore` 落盘到子 Thread 的 `events` 表并进入 FTS 检索；完成后无需 `reap_subagent`（已退役），结果可随时通过 `get_subagent_status` / `chat_search` 查阅，空闲子 Thread 可直接用 `send_message_to_agent` 发起下一轮。
+- **配置与权限**：外部 Agent 在 `config/config.yaml` 的 `multi_agent.acp_agents` / `multi_agent.a2a_agents` 中声明，按 `allowed_roles` 控制可见性与调用权限；跨 Principal 的 P2P 与子任务访问均被拒绝。
+
+## 9. 命令
 
 ```text
 macchiato principal bootstrap --name NAME [--uid N] [--host-id ID]

@@ -8,7 +8,7 @@
  */
 import { labConfig, mbotIdentity } from "../lib/lab/config.js";
 import { toLabEvents } from "../lib/lab/events.js";
-import { MbotLink } from "../lib/lab/wire.js";
+import { MbotLink, authenticateDsh } from "../lib/lab/wire.js";
 
 const text = process.argv.slice(2).join(" ") || "跑一个 pwd，然后把结果告诉我";
 const config = labConfig();
@@ -23,16 +23,32 @@ const stamp = () => `${((Date.now() - started) / 1000).toFixed(2)}s`;
 
 const link = await MbotLink.open(config.socket);
 try {
-	const switched = await link.request(
-		"session_switch",
-		{ client_id: identity.clientId, session_id: identity.sessionId },
-		{ timeoutMs: 30_000 },
+	const auth = await authenticateDsh(link, {
+		clientId: identity.clientId,
+		config,
+		threadTitle: identity.threadTitle,
+		ensureThread: true,
+		timeoutMs: 30_000,
+	});
+	console.log(`auth     ${JSON.stringify({ ownerRef: auth.ownerRef, threadId: auth.threadId })}`);
+	const sid = auth.kernelSessionId || identity.sessionId;
+	const usage = await link.request(
+		"get_token_usage",
+		{ client_id: identity.clientId, session_id: sid },
+		{ timeoutMs: 15_000 },
 	);
-	console.log(`switch   ${JSON.stringify(switched)}`);
-	const usage = await link.request("get_token_usage", { session_id: identity.sessionId }, { timeoutMs: 15_000 });
 	console.log(`usage0   ${JSON.stringify(usage?.usage ?? null)}\n`);
 
-	const frames = link.stream("run_turn_stream", { client_id: identity.clientId, text }, { idleMs: 180_000 });
+	const frames = link.stream(
+		"run_turn_stream",
+		{
+			client_id: identity.clientId,
+			text,
+			thread_endpoint: true,
+			...(auth.threadId ? { thread_id: auth.threadId } : {}),
+		},
+		{ idleMs: 180_000 },
+	);
 	let deltas = 0;
 	for await (const event of toLabEvents(frames)) {
 		switch (event.type) {

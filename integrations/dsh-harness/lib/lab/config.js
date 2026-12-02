@@ -12,8 +12,9 @@
  *   LAB_MBOT_VERBOSE=1    把事件流打到 stderr
  */
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /**
  * macchiatoBot 的 checkout 目录，用来定位 unix socket 和默认配置目录。
@@ -27,6 +28,26 @@ function defaultRoot() {
 
 const DEFAULT_ROOT = defaultRoot();
 
+function readDshChannelToken(rootDir) {
+	const env = process.env;
+	const explicit = (env.LAB_MBOT_CHANNEL_TOKEN || env.MACCHIATO_DSH_IPC_TOKEN || "").trim();
+	if (explicit) return explicit;
+	const candidates = [];
+	if (env.MACCHIATO_AUTH_DB) {
+		candidates.push(join(dirname(env.MACCHIATO_AUTH_DB), ".dsh_ipc.token"));
+	}
+	candidates.push(join(rootDir, "data/auth/.dsh_ipc.token"));
+	for (const path of candidates) {
+		try {
+			const val = readFileSync(path, "utf8").trim();
+			if (val) return val;
+		} catch {
+			/* ignore */
+		}
+	}
+	return null;
+}
+
 /** `机器:路径` → `{login, path}`；没有冒号则视为本机路径。 */
 export function parseWorkspace(raw) {
 	const text = String(raw ?? "").trim();
@@ -38,8 +59,12 @@ export function parseWorkspace(raw) {
 
 export function labConfig() {
 	const env = process.env;
+	const rootDir = env.MB_ROOT || DEFAULT_ROOT;
 	return {
-		socket: env.LAB_MBOT_SOCK || join(env.MB_ROOT || DEFAULT_ROOT, "data/automation/automation.sock"),
+		socket: env.LAB_MBOT_SOCK || join(rootDir, "data/automation/automation.sock"),
+		channelToken: readDshChannelToken(rootDir),
+		hostId: (env.MACCHIATO_HOST_ID || "local").trim() || "local",
+		externalId: (env.LAB_MBOT_EXTERNAL_ID || "").trim(),
 		workspace: parseWorkspace(env.LAB_MBOT_WORKSPACE),
 		owner: env.LAB_MBOT_OWNER || "dsh",
 		canned: env.LAB_MBOT_MODE === "canned",
@@ -62,12 +87,12 @@ export function labConfig() {
 }
 
 /**
- * DSH 会话 ↔ mbot 会话的稳定映射。
+ * DSH 会话 ↔ mbot Principal/Thread 的稳定映射。
  *
- * 不用落盘：session_id 由 DSH 的会话 id 哈希出来，进程重启/会话重开都指向同一个
- * mbot 会话，`session_switch` 自己会 create_if_missing，重连即续上。
+ * 每个 DSH 会话对应 Principal 下的一个独立 Thread（标题 `dsh-<sha1>`），
+ * 通过 `hello("dsh", token)` + `thread_login` + `thread_list`/`thread_new` 解析。
  */
 export function mbotIdentity(dshSessionId, cfg) {
 	const digest = createHash("sha1").update(String(dshSessionId)).digest("hex").slice(0, 12);
-	return { clientId: `${cfg.owner}:${dshSessionId}`, sessionId: `dsh-${digest}` };
+	return { clientId: `${cfg.owner}:${dshSessionId}`, sessionId: `dsh-${digest}`, threadTitle: `dsh-${digest}` };
 }

@@ -510,9 +510,20 @@ async def run_interactive_loop(agent: Any) -> str:
             return True
         if sub == "whoami":
             active = getattr(agent, "active_session_id", "unknown")
-            owner = getattr(agent, "owner_id", "root")
+            raw_owner_ref = getattr(agent, "_owner_ref", None)
+            owner_ref = raw_owner_ref.strip() if isinstance(raw_owner_ref, str) else ""
+            raw_role = getattr(agent, "_auth_role", None)
+            role = raw_role.strip() if isinstance(raw_role, str) else ""
             source = getattr(agent, "source", "cli")
-            print(hint(f"  user={owner}  source={source}  session={active}"))
+            if owner_ref:
+                print(
+                    hint(
+                        f"  principal={owner_ref}  role={role or 'user'}  channel={source}  thread={active}"
+                    )
+                )
+            else:
+                owner = getattr(agent, "owner_id", "root")
+                print(hint(f"  user={owner}  source={source}  session={active}"))
             print(thin_separator())
             return True
         if sub in {"list", "ls"}:
@@ -535,7 +546,7 @@ async def run_interactive_loop(agent: Any) -> str:
                 print(thin_separator())
                 return True
             target = parts[2].strip()
-            if getattr(agent, "_thread_endpoint_ready", False) is True:
+            if inspect.iscoroutinefunction(getattr(agent, "thread_switch", None)):
                 try:
                     await _call_method("thread_switch", target)
                 except Exception as exc:
@@ -559,7 +570,7 @@ async def run_interactive_loop(agent: Any) -> str:
             return True
         if sub == "new":
             title = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
-            if getattr(agent, "_thread_endpoint_ready", False) is True:
+            if inspect.iscoroutinefunction(getattr(agent, "thread_new", None)):
                 payload = await _call_method("thread_new", title)
                 tid = (
                     str(payload.get("thread_id") or "").strip()
@@ -1100,7 +1111,7 @@ async def run_interactive_loop(agent: Any) -> str:
                     if len(parts_n) > 1 and parts_n[1].strip()
                     else None
                 )
-                if getattr(agent, "_thread_endpoint_ready", False) is True:
+                if inspect.iscoroutinefunction(getattr(agent, "thread_new", None)):
                     payload = await _call_method("thread_new", title)
                     tid = (
                         str(payload.get("thread_id") or "").strip()

@@ -14,7 +14,7 @@
  * 所有状态都落在 ~/.dsh/lab-mbot-*.json，与 WS 文件通道同源。
  */
 import { labConfig, mbotIdentity } from "./lab/config.js";
-import { MbotLink } from "./lab/wire.js";
+import { MbotLink, authenticateDsh } from "./lab/wire.js";
 import {
 	bindingsPath,
 	deleteBinding,
@@ -202,7 +202,19 @@ export function apply(ctx) {
 			let link;
 			try {
 				link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
-				const result = await link.request("get_token_usage", { session_id: identity.sessionId }, { timeoutMs: 10_000 });
+				const auth = await authenticateDsh(link, {
+					clientId: identity.clientId,
+					config,
+					threadTitle: identity.threadTitle,
+					ensureThread: true,
+					timeoutMs: 10_000,
+				});
+				const sid = auth.kernelSessionId || identity.sessionId;
+				const result = await link.request(
+					"get_token_usage",
+					{ client_id: identity.clientId, session_id: sid },
+					{ timeoutMs: 10_000 },
+				);
 				const usage = result?.usage ?? {};
 				/* 会话从 daemon 内存里淘汰后，get_token_usage 会回到全 0（历史仍在 DSH 的日志里） */
 				if (Number(usage.call_count) === 0 && Number(usage.total_tokens) === 0) {

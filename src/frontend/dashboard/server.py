@@ -479,58 +479,117 @@ class DashboardBackend:
     def _backup_dir(self) -> Path:
         return self.resolve_config_path().parent / ".dashboard_backups"
 
-    # ── Chat history: read directly from the daemon's canonical DB ──
-    def _daemon_chat_db_path(self, session_id: str | None = None) -> Path | None:
-        """Locate the daemon's chat_history.db for a given session.
+    # ── Chat history: read from the authenticated Principal's ThreadStore ──
+    def _resolve_web_principal(self, username: str):
+        uname = (username or "").strip()
+        if not uname:
+            return None
+        try:
+            from system.automation.auth.store import AuthStore, default_auth_db_path
 
-        Session IDs follow the pattern ``{frontend}:{owner_id}`` (e.g.
-        ``cli:root``, ``feishu:ou_xxx``, ``web:admin``).  The canonical DB
-        lives under ``data/memory/{frontend}/{owner_id}/chat_history.db``.
-        """
-        project_root = Path(
-            os.environ.get("MACCHIATO_PROJECT_ROOT", "/home/ubuntu/macchiatoBot")
-        )
-
-        if session_id:
-            parts = session_id.split(":", 1)
-            if len(parts) == 2:
-                frontend, owner_id = parts
-                daemon_db = (
-                    project_root
-                    / "data"
-                    / "memory"
-                    / frontend
-                    / owner_id
-                    / "chat_history.db"
-                )
-                if daemon_db.exists():
-                    return daemon_db
-
-        # Fallback to legacy cli/root for backward compatibility
-        fallback = project_root / "data" / "memory" / "cli" / "root" / "chat_history.db"
-        return fallback if fallback.exists() else None
+            db_path = Path(default_auth_db_path())
+            if not db_path.is_file():
+                return None
+            store = AuthStore(str(db_path))
+            try:
+                binding = store.find_binding("web", uname)
+                if binding is not None:
+                    return store.get_principal(binding.principal_id)
+                if self._is_admin(uname):
+                    row = store._conn.execute(
+                        "SELECT principal_id FROM principals WHERE status='active' AND role='admin' ORDER BY created_at ASC LIMIT 1"
+                    ).fetchone()
+                    if row is not None:
+                        return store.get_principal(str(row["principal_id"]))
+                return None
+            finally:
+                store.close()
+        except Exception:
+            return None
 
     def get_chat_history(
-        self, session_id: str, limit: int = 100
+        self, session_id: str, limit: int = 100, *, username: str = ""
     ) -> List[Dict[str, str]]:
-        """Return user/assistant messages for a session from the daemon's DB."""
-        db_path = self._daemon_chat_db_path(session_id)
-        if not db_path:
+        """Read visible user/assistant chat messages from the Principal's threads.db."""
+        from agent_core.thread.store import ThreadStore
+
+        sid = (session_id or "").strip()
+        if not sid:
             return []
+        owner_ref = ""
+        tid = sid
+        if sid.startswith("thread:"):
+            parts = sid.split(":", 2)
+            if len(parts) == 3:
+                owner_ref, tid = parts[1].strip(), parts[2].strip()
+        principal = None
+        if owner_ref:
+            try:
+                from system.automation.auth.store import AuthStore, default_auth_db_path
+
+                store = AuthStore(default_auth_db_path())
+                try:
+                    principal = store.get_owner(owner_ref)
+                finally:
+                    store.close()
+            except Exception:
+                principal = None
+        if principal is None:
+            principal = self._resolve_web_principal(username or "admin")
+        if principal is None:
+            return []
+        owner_id = str(
+            getattr(principal, "principal_id", None)
+            or getattr(principal, "space_id", "")
+            or ""
+        ).strip()
+        mem_dir = str(getattr(principal, "memory_dir", "") or "").strip()
+        if not owner_id or not mem_dir:
+            return []
+        tdb = Path(mem_dir) / "threads.db"
+        if not tdb.is_file():
+            return []
+        tstore = ThreadStore(str(tdb), owner_id)
         try:
-            with sqlite3.connect(str(db_path)) as conn:
-                conn.row_factory = sqlite3.Row
-                cur = conn.execute(
-                    "SELECT role, content, timestamp FROM messages"
-                    " WHERE session_id = ? AND role IN ('user', 'assistant')"
-                    " ORDER BY id DESC LIMIT ?",
-                    (session_id, limit),
-                )
-                rows = [dict(row) for row in cur.fetchall()]
-                rows.reverse()
-                return rows
+            if tstore.get_thread(tid) is None:
+                return []
+            rows: List[Dict[str, str]] = []
+            for ev in tstore.read_events(tid, after_seq=0):
+                if ev.kind == "user_message":
+                    rows.append(
+                        {
+                            "role": "user",
+                            "content": str(ev.payload.get("text") or ""),
+                            "timestamp": ev.created_at,
+                        }
+                    )
+                elif ev.kind == "assistant_message":
+                    rows.append(
+                        {
+                            "role": "assistant",
+                            "content": str(ev.payload.get("text") or ""),
+                            "timestamp": ev.created_at,
+                        }
+                    )
+            cap = max(1, min(1000, int(limit or 100)))
+            return rows[-cap:]
         except Exception:
             return []
+        finally:
+            tstore.close()
+
+    async def get_chat_history_async(
+        self, session_id: str, limit: int = 100, *, username: str = ""
+    ) -> List[Dict[str, Any]]:
+        """Fetch Thread message history over authenticated IPC (falling back to local ThreadStore)."""
+        try:
+            client = await self._with_client(username=username)
+            try:
+                return await client.thread_history(session_id, limit=limit)
+            finally:
+                await client.close()
+        except Exception:
+            return self.get_chat_history(session_id, limit=limit, username=username)
 
     def _validate_backup_name(self, backup_name: str) -> str:
         name = backup_name.strip()
@@ -619,33 +678,54 @@ class DashboardBackend:
         return f"web:{username.strip()}" if username.strip() else "web:root"
 
     @classmethod
-    def _session_matches_user(cls, session_id: str, username: str) -> bool:
+    def _session_matches_user(
+        cls,
+        session_id: str,
+        username: str,
+        *,
+        owner_ref: str = "",
+    ) -> bool:
         sid = (session_id or "").strip()
         if not sid or "/" in sid or "\\" in sid or ".." in sid:
             return False
+        if owner_ref and (
+            sid.startswith(f"thread:{owner_ref}:") or sid == f"thread:{owner_ref}"
+        ):
+            return True
+        # Bare thread IDs (t_*) are further verified against the Principal's ThreadStore on the daemon.
+        if sid.startswith("t_") and ":" not in sid:
+            return True
         prefix = cls._web_session_prefix(username)
         return sid == prefix or sid.startswith(f"{prefix}:")
+
+    def _owner_ref_for_user(self, username: str) -> str:
+        principal = self._resolve_web_principal(username)
+        if principal is None:
+            return ""
+        return str(getattr(principal, "principal_id", "") or "").strip()
 
     def _filter_sessions_for_user(
         self, sessions: list[str], username: str
     ) -> list[str]:
         if self._is_admin(username):
             return list(sessions)
-        prefix = self._web_session_prefix(username)
-        filtered = [s for s in sessions if self._session_matches_user(s, username)]
-        # Ensure the user's default session always appears in the dropdown
-        # even if it hasn't been created yet on the gateway.
-        if prefix not in filtered:
-            filtered.append(prefix)
-        return filtered
+        owner_ref = self._owner_ref_for_user(username)
+        return [
+            s
+            for s in sessions
+            if self._session_matches_user(s, username, owner_ref=owner_ref)
+        ]
 
     def _filter_cores_for_user(self, cores: list[dict], username: str) -> list[dict]:
         if self._is_admin(username):
             return list(cores)
+        owner_ref = self._owner_ref_for_user(username)
         return [
             c
             for c in cores
-            if self._session_matches_user(str(c.get("session_id") or ""), username)
+            if self._session_matches_user(
+                str(c.get("session_id") or ""), username, owner_ref=owner_ref
+            )
         ]
 
     def _assert_session_access(self, session_id: str | None, username: str) -> None:
@@ -653,57 +733,62 @@ class DashboardBackend:
         if not username or self._is_admin(username):
             return
         sid = (session_id or "").strip()
-        if not sid or not self._session_matches_user(sid, username):
+        owner_ref = self._owner_ref_for_user(username)
+        if not sid or not self._session_matches_user(
+            sid, username, owner_ref=owner_ref
+        ):
             raise HTTPException(status_code=403, detail="Access denied to this session")
 
     async def _with_client(
         self, username: str = "", timeout_seconds: float | None = None
     ) -> AutomationIPCClient:
-        owner_id = username.strip() or "root"
-        source = "web" if username.strip() else "dashboard"
+        owner_id = username.strip() or "admin"
+        is_admin = self._is_admin(owner_id)
         kwargs: Dict[str, Any] = {
-            "source": source,
+            "source": "web",
             "owner_id": owner_id,
-            "username": username,
+            "username": owner_id,
             "client_id": f"dashboard-{owner_id}",
         }
         if timeout_seconds is not None:
             kwargs["timeout_seconds"] = timeout_seconds
         client = AutomationIPCClient(**kwargs)
-        await client.connect()
-        if username.strip() and not self._is_admin(username):
-            # Pin non-admin IPC clients to their own web:{username} session so they
-            # can never default onto cli:root.
-            try:
-                await client.switch_session(
-                    session_id=self._web_session_prefix(username),
-                    create_if_missing=True,
-                )
-            except Exception:
-                pass
+        await client._ensure_thread_endpoint(
+            {
+                "web_username": owner_id,
+                "dashboard_role": "admin" if is_admin else "user",
+            }
+        )
         return client
 
     async def kernel_snapshot(self, username: str = "") -> Dict[str, Any]:
         client = await self._with_client(username=username)
+        is_admin = not username.strip() or self._is_admin(username)
         try:
             top = await client.terminal_top()
-            queue = await client.terminal_queue()
+            queue: Dict[str, Any] = {}
+            users: Dict[str, Any] = {}
+            if is_admin:
+                try:
+                    queue = await client.terminal_queue()
+                except Exception:
+                    queue = {}
+                try:
+                    users = await client.terminal_list_users(frontend="cli")
+                except Exception:
+                    users = {}
             cores = await client.terminal_ps()
-            users = await client.terminal_list_users(frontend="cli")
             sessions = await client.list_sessions()
             models = await client.list_models()
             token_usage = await client.get_token_usage()
             turn_count = await client.get_turn_count()
             dangerous_mode = await client.get_dangerous_mode()
             active_session_id = client.active_session_id
-            # Filter visibility for non-admin users
-            if not self._is_admin(username):
+            if not is_admin:
                 sessions = self._filter_sessions_for_user(sessions, username)
                 cores = self._filter_cores_for_user(cores, username)
-                # If the active session is outside the user's scope, pin it to the
-                # user's default web session so the frontend dropdown stays consistent.
-                if not active_session_id.startswith(self._web_session_prefix(username)):
-                    active_session_id = self._web_session_prefix(username)
+                if not active_session_id and sessions:
+                    active_session_id = sessions[0]
             return {
                 "connected": True,
                 "top": top,
@@ -781,12 +866,14 @@ class DashboardBackend:
     ) -> Dict[str, Any]:
         client = await self._with_client(username=username)
         try:
-            if session_id:
-                await client.switch_session(session_id=session_id)
-            elif username:
-                await client.switch_session(
-                    session_id=self._web_session_prefix(username)
+            explicit_tid: str | None = None
+            if session_id and not session_id.startswith("web:"):
+                explicit_tid = (
+                    session_id.split(":", 2)[2]
+                    if session_id.startswith("thread:") and session_id.count(":") >= 2
+                    else session_id
                 )
+                await client.switch_session(session_id=explicit_tid)
             text, resume_error = await prepare_resume_input(client, text)
             slash_reply = resume_error or await _maybe_handle_slash(client, text)
             if slash_reply is not None:
@@ -800,9 +887,10 @@ class DashboardBackend:
                     "token_usage": usage,
                     "turn_count": turn_count,
                 }
-            result = await client.run_turn(
-                AgentRunInput(text=text, metadata={"source": "dashboard"})
-            )
+            meta: Dict[str, Any] = {"source": "dashboard"}
+            if explicit_tid:
+                meta["thread_id"] = explicit_tid
+            result = await client.run_turn(AgentRunInput(text=text, metadata=meta))
             usage = await client.get_token_usage()
             turn_count = await client.get_turn_count()
             return {
@@ -823,12 +911,14 @@ class DashboardBackend:
         # Use a long timeout so ask_user / permission waits do not kill the IPC stream.
         client = await self._with_client(username=username, timeout_seconds=7200.0)
         try:
-            if session_id:
-                await client.switch_session(session_id=session_id)
-            elif username:
-                await client.switch_session(
-                    session_id=self._web_session_prefix(username)
+            explicit_tid: str | None = None
+            if session_id and not session_id.startswith("web:"):
+                explicit_tid = (
+                    session_id.split(":", 2)[2]
+                    if session_id.startswith("thread:") and session_id.count(":") >= 2
+                    else session_id
                 )
+                await client.switch_session(session_id=explicit_tid)
 
             text, resume_error = await prepare_resume_input(client, text)
             slash_reply = resume_error or await _maybe_handle_slash(client, text)
@@ -913,8 +1003,11 @@ class DashboardBackend:
 
             async def _runner() -> None:
                 try:
+                    stream_meta: Dict[str, Any] = {"source": "dashboard"}
+                    if explicit_tid:
+                        stream_meta["thread_id"] = explicit_tid
                     holder["result"] = await client.run_turn(
-                        AgentRunInput(text=text, metadata={"source": "dashboard"}),
+                        AgentRunInput(text=text, metadata=stream_meta),
                         hooks=hooks,
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -1004,11 +1097,13 @@ class DashboardBackend:
             if not isinstance(recoveries, list):
                 return []
             if username and not self._is_admin(username):
-                prefix = self._web_session_prefix(username)
+                owner_ref = self._owner_ref_for_user(username)
                 recoveries = [
                     r
                     for r in recoveries
-                    if str(r.get("session_id") or "").startswith(prefix)
+                    if self._session_matches_user(
+                        str(r.get("session_id") or ""), username, owner_ref=owner_ref
+                    )
                 ]
             if session_id:
                 recoveries = [
@@ -1436,7 +1531,7 @@ class DashboardBackend:
 
     async def ping_daemon(self) -> Dict[str, Any]:
         try:
-            client = AutomationIPCClient(source="dashboard", owner_id="root")
+            client = AutomationIPCClient(source="web", owner_id="admin")
             ok = await client.ping()
             return {"connected": bool(ok)}
         except Exception as exc:  # noqa: BLE001
@@ -1867,7 +1962,12 @@ def create_dashboard_app(
             raise HTTPException(status_code=400, detail="session_id is required")
         service._assert_session_access(session_id, username)
         try:
-            history = service.get_chat_history(session_id, limit=limit_num)
+            if hasattr(service, "get_chat_history_async"):
+                history = await service.get_chat_history_async(
+                    session_id, limit=limit_num, username=username
+                )
+            else:
+                history = service.get_chat_history(session_id, limit=limit_num)
             return JSONResponse({"history": history})
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc

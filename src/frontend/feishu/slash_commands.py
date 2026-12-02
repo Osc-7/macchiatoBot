@@ -372,39 +372,7 @@ async def _handle_permission_mode_command(
 def _can_toggle_dangerous_mode(client: Any) -> bool:
     if getattr(client, "allow_dangerous_toggle", False) is True:
         return True
-    if _string_attr(client, "_auth_role") == "admin":
-        return True
-    cfg = get_config().feishu
-
-    # 统一用户名检查（dashboard / 未来多端共用）
-    username = _string_attr(client, "username")
-    if username:
-        allow_usernames = {
-            str(v).strip()
-            for v in getattr(cfg, "dangerous_mode_allowed_usernames", []) or []
-            if str(v).strip()
-        }
-        if username in allow_usernames:
-            return True
-
-    # 飞书特有 ID 检查（向后兼容，未来统一用户名后废弃）
-    allow_open_ids = {
-        str(v).strip()
-        for v in getattr(cfg, "dangerous_mode_allowed_open_ids", []) or []
-        if str(v).strip()
-    }
-    allow_user_ids = {
-        str(v).strip()
-        for v in getattr(cfg, "dangerous_mode_allowed_user_ids", []) or []
-        if str(v).strip()
-    }
-    open_id = _string_attr(client, "feishu_open_id")
-    user_id = _string_attr(client, "feishu_user_id")
-    if open_id and open_id in allow_open_ids:
-        return True
-    if user_id and user_id in allow_user_ids:
-        return True
-    return False
+    return _string_attr(client, "_auth_role") == "admin"
 
 
 def _parse_ttl_seconds(value: str) -> Optional[int]:
@@ -1349,9 +1317,11 @@ async def try_handle_slash_command(
             )
         return True, f"已请求切换: {sub}"
 
-    # /new [id] -> /session new [id]
+    # /new [id] -> /thread new [title]
     if cmd_lower == "new":
-        if getattr(client, "_thread_endpoint_ready", False) is True:
+        import inspect
+
+        if inspect.iscoroutinefunction(getattr(client, "thread_new", None)):
             title = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
             created = await client.thread_new(title)
             thread_id = str(created.get("thread_id") or "")
@@ -1383,9 +1353,16 @@ async def try_handle_slash_command(
         return True, f"当前会话: {active}"
 
     if sub == "whoami":
-        owner = getattr(client, "owner_id", "root")
+        owner_ref = _string_attr(client, "_owner_ref")
+        role = _string_attr(client, "_auth_role")
         source = getattr(client, "source", "feishu")
         active = getattr(client, "active_session_id", "unknown")
+        if owner_ref:
+            return (
+                True,
+                f"principal={owner_ref} role={role or 'user'} channel={source} thread={active}",
+            )
+        owner = getattr(client, "owner_id", "root")
         return True, f"user={owner} source={source} session={active}"
 
     if sub in ("list", "ls"):
@@ -1403,10 +1380,12 @@ async def try_handle_slash_command(
         return True, "\n".join(lines)
 
     if sub == "switch":
+        import inspect
+
         if len(parts) < 3 or not parts[2].strip():
             return True, "用法: /session switch <id>"
         target = parts[2].strip()
-        if getattr(client, "_thread_endpoint_ready", False) is True:
+        if inspect.iscoroutinefunction(getattr(client, "thread_switch", None)):
             await client.thread_switch(target)
             client.active_session_id = target
             return True, f"已切换到 Thread: {target}"
@@ -1420,7 +1399,9 @@ async def try_handle_slash_command(
         return True, f"已切换到会话: {target}"
 
     if sub == "new":
-        if getattr(client, "_thread_endpoint_ready", False) is True:
+        import inspect
+
+        if inspect.iscoroutinefunction(getattr(client, "thread_new", None)):
             title = parts[2].strip() if len(parts) > 2 and parts[2].strip() else None
             created = await client.thread_new(title)
             thread_id = str(created.get("thread_id") or "")

@@ -9,7 +9,7 @@ import { labConfig, mbotIdentity } from "./config.js";
 import { extractBackgroundJob, trackJob } from "./job-watch.js";
 import { cannedEvents, toLabEvents } from "./events.js";
 import { messageText, turnText } from "./text.js";
-import { MbotError, MbotLink, abortError } from "./wire.js";
+import { MbotError, MbotLink, abortError, authenticateDsh } from "./wire.js";
 import { resolveSessionWorkspace } from "./workspace-model.js";
 
 /** agent → 当前回合的 LabTurn（跨 step 复用同一条连接）。 */
@@ -74,12 +74,17 @@ export class LabTurn {
 		const identity = mbotIdentity(this.agent.session.id, this.config);
 		this.clientId = identity.clientId;
 		this.sessionId = identity.sessionId;
+		this.threadId = "";
 		this.link = await MbotLink.open(this.config.socket);
-		await this.link.request(
-			"session_switch",
-			{ client_id: this.clientId, session_id: this.sessionId },
-			{ timeoutMs: 30_000 },
-		);
+		const auth = await authenticateDsh(this.link, {
+			clientId: this.clientId,
+			config: this.config,
+			threadTitle: identity.threadTitle,
+			ensureThread: true,
+			timeoutMs: 30_000,
+		});
+		this.threadId = auth.threadId;
+		if (auth.kernelSessionId) this.sessionId = auth.kernelSessionId;
 		await this.#ensureWorkspace();
 		await this.#switchModel();
 		this.usageBefore = await this.#usageSnapshot();
@@ -91,7 +96,12 @@ export class LabTurn {
 		this.#log(`turn ${this.turn} → ${this.sessionId} · ${text.slice(0, 80)}`);
 		const frames = this.link.stream(
 			"run_turn_stream",
-			{ client_id: this.clientId, text },
+			{
+				client_id: this.clientId,
+				text,
+				thread_endpoint: true,
+				...(this.threadId ? { thread_id: this.threadId } : {}),
+			},
 			{
 				signal: this.signal,
 				idleMs: () => (this.pendingTools > 0 ? this.config.toolMs : this.config.stallMs),
@@ -195,7 +205,7 @@ export class LabTurn {
 		try {
 			const result = await this.link.request(
 				"get_token_usage",
-				{ session_id: this.sessionId },
+				{ client_id: this.clientId, session_id: this.sessionId },
 				{ timeoutMs: 15_000 },
 			);
 			return result?.usage ?? null;

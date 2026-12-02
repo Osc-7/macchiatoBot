@@ -688,6 +688,7 @@ async def test_try_handle_slash_command_dangerously_on_off_status(monkeypatch):
 
     monkeypatch.setattr(slash_commands_module, "get_config", lambda: _Cfg())
     client = MagicMock()
+    client._auth_role = "admin"
     client.feishu_open_id = "ou_allowed"
     client.feishu_user_id = "u_1"
     state = {

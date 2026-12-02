@@ -11,7 +11,7 @@
  * `tool_exec(bash)`，于是终端里也能直接操作 sii2/g1/a100。
  */
 import { labConfig, parseWorkspace } from "../lib/lab/config.js";
-import { MbotLink } from "../lib/lab/wire.js";
+import { MbotLink, authenticateDsh } from "../lib/lab/wire.js";
 
 const args = process.argv.slice(2);
 if (args.length === 0 || args[0] === "-h" || args[0] === "--help") {
@@ -34,7 +34,13 @@ const sessionId = `dsh-sh-${stamp.slice(-12)}`;
 let link;
 try {
 	link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
-	await link.request("session_switch", { client_id: clientId, session_id: sessionId }, { timeoutMs: 20_000 });
+	await authenticateDsh(link, {
+		clientId,
+		config,
+		threadTitle: sessionId,
+		ensureThread: true,
+		timeoutMs: 20_000,
+	});
 	if (workspace.login) {
 		const used = await link.request(
 			"remote_workspace_use",

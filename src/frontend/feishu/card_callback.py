@@ -171,6 +171,8 @@ async def resolve_ask_user_via_daemon_ipc(
     if not await ipc.ping():
         logger.error("card ask_user: automation_daemon IPC unreachable")
         return "error", "无法连接 automation_daemon，请确认已启动", None
+    if hasattr(ipc, "hello_channel"):
+        await ipc.hello_channel()
 
     ok, detail, card_dict = await ipc.submit_ask_user_fragment(
         batch_id=bid,
@@ -235,6 +237,8 @@ async def resolve_card_via_daemon_ipc(
     if not await ipc.ping():
         logger.error("card permission: automation_daemon IPC unreachable")
         return "error", "无法连接 automation_daemon，请确认已启动", None
+    if hasattr(ipc, "hello_channel"):
+        await ipc.hello_channel()
 
     ok = await ipc.resolve_permission(
         permission_id=pid,
@@ -282,6 +286,8 @@ async def resolve_remote_login_via_daemon_ipc(
     if not await ipc.ping():
         logger.error("card remote_login: automation_daemon IPC unreachable")
         return "error", "无法连接 automation_daemon，请确认已启动", None
+    if hasattr(ipc, "hello_channel"):
+        await ipc.hello_channel()
 
     try:
         kind, msg, card_dict = await ipc.resolve_remote_login_feishu(

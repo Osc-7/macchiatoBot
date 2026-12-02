@@ -303,9 +303,34 @@ class AgentEndpoint:
                 thread_scope_id=uname,
             )
         if session.channel_id == "dsh":
-            ext = (identity.external_id if identity is not None else "").strip()
             if identity is not None and (identity.channel_id or "").strip() != "dsh":
                 raise AuthError("身份频道与连接频道不匹配")
+            if identity is not None and identity.chat_type != "p2p":
+                chat_id = (identity.chat_id or "").strip()
+                if not chat_id:
+                    raise AuthRequired("群会话缺少 chat_id")
+                space = self._ensure_group_space(identity.channel_id, chat_id)
+                binding = self._auth.find_binding(
+                    identity.channel_id, identity.external_id
+                )
+                author = (
+                    binding.principal_id
+                    if binding is not None
+                    else f"ext:{identity.channel_id}:{identity.external_id}"
+                )
+                return AuthContext(
+                    principal_id=author,
+                    owner_ref=space.space_id,
+                    channel_id=identity.channel_id,
+                    endpoint_id=chat_id,
+                    binding_id=binding.binding_id if binding is not None else "",
+                    role="user",
+                    author_ref=author,
+                    os_user=space.os_user,
+                    memory_dir=space.memory_dir,
+                    thread_scope_id=chat_id,
+                )
+            ext = (identity.external_id if identity is not None else "").strip()
             binding = self._auth.find_binding("dsh", ext) if ext else None
             if binding is None and session.peer_uid is not None:
                 cli_ext = f"{session.host_id}:{session.peer_uid}"

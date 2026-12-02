@@ -41,6 +41,14 @@ const server = createServer((socket) => {
 		for (const line of chunk.split("\n")) {
 			if (!line.trim()) continue;
 			const request = JSON.parse(line);
+			if (request.method === "hello") {
+				socket.write(JSON.stringify({ id: request.id, ok: true, result: { channel_id: "dsh" } }) + "\n");
+				continue;
+			}
+			if (request.method === "thread_login") {
+				socket.write(JSON.stringify({ id: request.id, ok: true, result: { owner_ref: "p_test", active_thread_id: "t_test" } }) + "\n");
+				continue;
+			}
 			if (request.method !== "tool_exec") continue;
 			polls += 1;
 			const terminal = polls >= 2;

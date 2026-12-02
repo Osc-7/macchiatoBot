@@ -257,3 +257,82 @@ export class MbotLink {
 		}
 	}
 }
+
+/** Cache DSH threadTitle → daemon thread_id within this process. */
+const DSH_THREAD_CACHE = new Map();
+
+/**
+ * Channel-level IPC authentication (`hello("dsh", channel_token)`),
+ * sufficient for daemon-wide callback RPCs like `resolve_permission`.
+ */
+export async function authenticateDshChannel(link, { clientId, config, timeoutMs = 15_000 }) {
+	return link.request(
+		"hello",
+		{
+			client_id: clientId,
+			channel_id: "dsh",
+			channel_token: config?.channelToken ?? null,
+			host_id: config?.hostId || "local",
+			endpoint_id: clientId,
+		},
+		{ timeoutMs },
+	);
+}
+
+/**
+ * Full Principal + Thread authentication for DSH:
+ *   1. `hello("dsh", channel_token)`
+ *   2. `thread_login(external_id)` (binds to explicit DSH binding or same-UID CLI Principal)
+ *   3. Optional per-DSH-session Thread resolution (`thread_list` / `thread_new` + `thread_switch`)
+ */
+export async function authenticateDsh(
+	link,
+	{ clientId, config, externalId, threadTitle = "", ensureThread = false, timeoutMs = 30_000 },
+) {
+	await authenticateDshChannel(link, { clientId, config, timeoutMs });
+	const login = await link.request(
+		"thread_login",
+		{
+			client_id: clientId,
+			external_id: externalId ?? config?.externalId ?? "",
+			endpoint_id: clientId,
+		},
+		{ timeoutMs },
+	);
+	const ownerRef = String(login?.owner_ref ?? "").trim();
+	let threadId = String(login?.active_thread_id ?? "").trim();
+	if (ensureThread && threadTitle) {
+		let resolved = DSH_THREAD_CACHE.get(threadTitle) || "";
+		if (resolved) {
+			try {
+				await link.request("thread_switch", { client_id: clientId, thread_id: resolved }, { timeoutMs });
+				threadId = resolved;
+			} catch {
+				DSH_THREAD_CACHE.delete(threadTitle);
+				resolved = "";
+			}
+		}
+		if (!resolved) {
+			const listed = await link.request("thread_list", { client_id: clientId, limit: 200 }, { timeoutMs });
+			const threads = Array.isArray(listed?.threads) ? listed.threads : [];
+			const found = threads.find((item) => String(item?.title ?? "") === threadTitle);
+			if (found?.thread_id) {
+				resolved = String(found.thread_id);
+				await link.request("thread_switch", { client_id: clientId, thread_id: resolved }, { timeoutMs });
+			} else {
+				const created = await link.request(
+					"thread_new",
+					{ client_id: clientId, title: threadTitle },
+					{ timeoutMs },
+				);
+				resolved = String(created?.thread_id ?? "").trim();
+			}
+			if (resolved) {
+				DSH_THREAD_CACHE.set(threadTitle, resolved);
+				threadId = resolved;
+			}
+		}
+	}
+	const kernelSessionId = ownerRef && threadId ? `thread:${ownerRef}:${threadId}` : threadId;
+	return { ownerRef, threadId, kernelSessionId, login };
+}

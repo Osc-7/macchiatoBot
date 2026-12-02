@@ -9,7 +9,7 @@
  * 每条连接的请求是串行的（daemon 一个连接一次处理一条），所以这里用
  * promise 链做互斥，避免并发请求互相吃掉应答。
  */
-import { MbotError, MbotLink } from "./wire.js";
+import { MbotError, MbotLink, authenticateDsh } from "./wire.js";
 import { labConfig, mbotIdentity } from "./config.js";
 
 /** key（通常是会话 id）→ 已绑定的远程通道。 */
@@ -111,7 +111,14 @@ export async function remoteChannel({ key, login, path, force = false }) {
 	const config = labConfig();
 	const identity = mbotIdentity(key, config);
 	const link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
-	await link.request("session_switch", { client_id: identity.clientId, session_id: identity.sessionId }, { timeoutMs: 30_000 });
+	const auth = await authenticateDsh(link, {
+		clientId: identity.clientId,
+		config,
+		threadTitle: identity.threadTitle,
+		ensureThread: true,
+		timeoutMs: 30_000,
+	});
+	const resolvedSessionId = auth.kernelSessionId || identity.sessionId;
 	const used = await link.request(
 		"remote_workspace_use",
 		{ client_id: identity.clientId, login, path: path || "/root", profile: "dev" },
@@ -121,7 +128,7 @@ export async function remoteChannel({ key, login, path, force = false }) {
 		link.close();
 		throw new MbotError(`${login} 拒绝工作区 ${path}`, { code: "WORKSPACE_REMOTE_FAILED" });
 	}
-	const channel = new RemoteChannel(link, identity.clientId, identity.sessionId, signature);
+	const channel = new RemoteChannel(link, identity.clientId, resolvedSessionId, signature);
 	POOL.set(key, channel);
 	return channel;
 }

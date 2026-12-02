@@ -193,7 +193,11 @@ class FeishuContentResolver(ContentResolver):
         source = str(extra.get("source") or "feishu").strip() or "feishu"
         user_id = str(extra.get("user_id") or "unknown").strip() or "unknown"
         os_user = str(extra.get("os_user") or "").strip() or None
-        uploads_dir = self._workspace_upload_dir(source, user_id, os_user=os_user)
+        uploads_dir = (
+            self._workspace_upload_dir(source, user_id, os_user=os_user)
+            if os_user
+            else self._workspace_upload_dir(source, user_id)
+        )
         file_name_hint = str(extra.get("file_name") or "").strip()
         preferred_name = file_name_hint or file_name
         normalized_mime = self._normalize_mime(mime, preferred_name or file_name)

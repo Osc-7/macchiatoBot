@@ -16,7 +16,7 @@
 import { appendFileSync } from "node:fs";
 import { LlmAdapter, LlmError } from "@deepseek-ai/dsh-llm";
 import { labConfig } from "./lab/config.js";
-import { MbotLink } from "./lab/wire.js";
+import { MbotLink, authenticateDsh } from "./lab/wire.js";
 
 /** daemon 侧的档位变体用 `<模型>__<档位>` 命名。 */
 const EFFORT_SEP = "__";
@@ -67,6 +67,7 @@ class ModelDirectory {
 		if (this.cache !== null && Date.now() - this.loadedAt < maxAgeMs) return this.cache;
 		const link = await MbotLink.open(this.config.socket, { timeoutMs: 5_000 });
 		try {
+			await authenticateDsh(link, { clientId: "dsh:catalog", config: this.config, timeoutMs: 8_000 });
 			const result = await link.request("model_list", { client_id: "dsh:catalog" }, { timeoutMs: 8_000 });
 			const models = Array.isArray(result?.models) ? result.models : [];
 			if (models.length > 0) {

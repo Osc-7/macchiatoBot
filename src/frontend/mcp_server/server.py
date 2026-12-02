@@ -30,17 +30,38 @@ class ScheduleToolsMCPServer:
         server_version: str = "0.1.0",
     ):
         self._config = config or get_config()
-        # 基于 CoreProfile 默认 full 权限构建系统级工具注册表
+        # 基于默认管理员 Principal 解析工具注册表（避免硬编码遗留 cli:root）。
         from agent_core.kernel_interface import CoreProfile
 
+        owner_id = "mcp"
+        os_user: Optional[str] = None
+        memory_owner_dir: Optional[str] = None
+        try:
+            from system.automation.cron_thread_notify import (
+                resolve_default_admin_principal,
+            )
+
+            admin = resolve_default_admin_principal()
+            if admin is not None:
+                owner_id = admin.principal_id
+                os_user = (admin.os_user or "").strip() or None
+                memory_owner_dir = (admin.memory_dir or "").strip() or None
+        except Exception:
+            pass
+
         base_profile = CoreProfile.default_full(
-            frontend_id="cli",
-            dialog_window_id="root",
+            frontend_id="principal",
+            dialog_window_id=owner_id,
             tools_config=self._config.tools,
         )
         registry: VersionedToolRegistry = build_tool_registry(
             profile=base_profile,
             config=self._config,
+            memory_owner_id=owner_id,
+            memory_source="principal",
+            os_user=os_user,
+            memory_owner_dir=memory_owner_dir,
+            include_legacy_chat_tools=False,
         )
         # 允许调用方额外注入自定义工具
         if tools:

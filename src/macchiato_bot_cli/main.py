@@ -103,14 +103,13 @@ async def main_async(args: Optional[List[str]] = None):
     _load_config()
 
     user_id = os.getenv("SCHEDULE_USER_ID", "root").strip() or "root"
-    source = os.getenv("SCHEDULE_SOURCE", "cli").strip() or "cli"
     ipc_socket = (
         os.getenv("SCHEDULE_AUTOMATION_SOCKET", "").strip() or default_socket_path()
     )
 
     ipc_client = AutomationIPCClient(
         owner_id=user_id,
-        source=source,
+        source="cli",
         socket_path=ipc_socket,
     )
     if not await ipc_client.ping():

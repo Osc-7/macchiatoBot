@@ -46,6 +46,10 @@ const server = createServer((socket) => {
 		for (const line of chunk.split("\n")) {
 			if (!line.trim()) continue;
 			const request = JSON.parse(line);
+			if (request.method === "hello") {
+				socket.write(JSON.stringify({ id: request.id, ok: true, result: { channel_id: "dsh" } }) + "\n");
+				continue;
+			}
 			if (request.method !== "resolve_permission") continue;
 			received.push(request.params);
 			socket.write(JSON.stringify({ id: request.id, ok: true, result: { ok: true } }) + "\n");

@@ -45,7 +45,14 @@ const server = createServer((socket) => {
 			if (!line.trim()) continue;
 			const request = JSON.parse(line);
 			const { id, method } = request;
-			if (method === "session_switch") send({ id, ok: true, result: { created: true, active_session_id: "fake" } });
+			if (method === "hello") send({ id, ok: true, result: { channel_id: String(request.params?.channel_id || "dsh") } });
+			else if (method === "thread_login")
+				send({ id, ok: true, result: { owner_ref: "p_fake", role: "admin", active_thread_id: "t_fake" } });
+			else if (method === "thread_list")
+				send({ id, ok: true, result: { threads: [{ thread_id: "t_fake", title: "dsh-fake" }] } });
+			else if (method === "thread_new") send({ id, ok: true, result: { thread_id: "t_fake" } });
+			else if (method === "thread_switch") send({ id, ok: true, result: { thread_id: String(request.params?.thread_id || "t_fake") } });
+			else if (method === "session_switch") send({ id, ok: true, result: { created: true, active_session_id: "fake" } });
 			else if (method === "model_switch") send({ id, ok: true, result: { ok: true, info: { name: String(request.params?.name) } } });
 			else if (method === "model_list")
 				send({

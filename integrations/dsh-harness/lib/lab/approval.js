@@ -12,7 +12,7 @@
  *
  * 失败一律 fail closed（拒绝），与「没人处理就超时拒绝」的现有行为一致。
  */
-import { MbotError, MbotLink } from "./wire.js";
+import { MbotError, MbotLink, authenticateDshChannel } from "./wire.js";
 import { labConfig } from "./config.js";
 
 /** mbot 侧默认等 300 秒；留 5 秒余量，先把「用户没理」变成主动拒绝而不是超时。 */
@@ -122,9 +122,12 @@ export async function requestApproval({ agent, permissionId, payload, signal, lo
 	let link;
 	try {
 		link = await replyLink(config.socket);
+		const clientId = `${config.owner || "dsh"}:approval`;
+		await authenticateDshChannel(link, { clientId, config, timeoutMs: 10_000 });
 		await link.request(
 			"resolve_permission",
 			{
+				client_id: clientId,
 				permission_id: permissionId,
 				allowed,
 				clarify_requested: false,

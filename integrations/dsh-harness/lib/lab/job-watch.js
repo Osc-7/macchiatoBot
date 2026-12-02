@@ -12,7 +12,7 @@
  *
  * 护栏：同一 job 只汇报一次、最多同时跟 8 个、超过 6 小时放弃、轮询失败不打断。
  */
-import { MbotLink } from "./wire.js";
+import { MbotLink, authenticateDsh } from "./wire.js";
 import { labConfig, mbotIdentity } from "./config.js";
 
 /** job_id → 已汇报/已跟踪，避免重复 */
@@ -88,6 +88,7 @@ export function trackJob({ agent, jobId, command = "", clientId, log = () => {} 
 		let link;
 		try {
 			link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
+			await authenticateDsh(link, { clientId: identity.clientId, config, timeoutMs: 10_000 });
 			const response = await link.request(
 				"tool_exec",
 				{ client_id: identity.clientId, tool: "bash", args: { job_status: jobId } },

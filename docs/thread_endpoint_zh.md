@@ -4,36 +4,34 @@
 
 ## 1. 目标
 
-一个人对应一个 Principal。CLI、飞书和 DSH 只是 LoginBinding，不再用 `source + user_id` 当作身份。
+一个人对应一个 Principal。CLI、飞书、DSH、Dashboard（`web`）和水源（`shuiyuan`）均通过渠道认证 + `LoginBinding` 进入，不再用 `source + user_id` 当作身份。水源用户各自建立独立的受限 `role="user"` Principal。
 
-可恢复、可跨入口共享的对话状态是 Thread。Thread 由追加事件日志和派生 checkpoint 组成。AgentCore、CorePool、CoreEntry、CoreSession 和 AgentKernel 保持原名和执行职责。
+可恢复、可跨入口共享的对话状态是 Thread。Thread 由追加事件日志和派生 checkpoint 组成，存放于 owner 目录的 `threads.db`。`OwnerContext` 统一承载 `owner_ref`、`os_user`、`memory_dir` 和规范化命名空间，确保跨渠道共享同一份记忆、工作区与 ACL。AgentCore、CorePool、CoreEntry、CoreSession 和 AgentKernel 保持原名和执行职责。
 
-AgentEndpoint 是前端进入 daemon 的入口，负责认证、选择 active Thread 和受理输入。ThreadCoordinator 保证同一个 Thread 同时只有一个 turn 可以提交。
-
-不在本轮范围内的事项：Dashboard 接入和多 daemon 部署。普通 CLI/飞书输入经 IPC 的 `run_turn_stream` 进入 AgentEndpoint，跨进程 lease 只给进程外的 DSH worker 使用。
+AgentEndpoint 是前端进入 daemon 的统一入口，负责渠道/Principal 认证、选择 active Thread 和受理输入。ThreadCoordinator 保证同一个 Thread 同时只有一个 turn 可以提交。所有 IPC 接口（除 `ping`、`hello`、`thread_login`、`thread_bind_redeem` 外）均强制要求已完成认证。
 
 ## 2. 分层
 
 ```text
-CLI / 飞书网关 / DSH 网关
+CLI / 飞书网关 / 水源连接器 / DSH 网关 / Dashboard / MCP / Cron
         |
         v
-Automation IPC（hello / login / thread_* / run_turn）
+Automation IPC（严格认证：hello / thread_login / thread_* / run_turn_stream）
         |
         v
-AgentEndpoint          认证、active Thread、TurnProfile
+AgentEndpoint          认证、active Thread、OwnerContext、TurnProfile
         |
         v
 ThreadCoordinator      每 Thread 一个队列，turn 状态，inbox 唤醒
         |
         v
-KernelScheduler + CorePool（键为 thread_id；阶段一可等于 session_id）
+KernelScheduler + CorePool（键为 thread:{owner_ref}:{thread_id}）
         |
         v
 AgentCore.run_loop + TurnBuffer
         |
         v
-AgentKernel            工具、权限、远程路由、上下文压缩
+AgentKernel            工具、权限、路径授权、远程路由、上下文压缩
         |
         v
 ThreadStore            events / turns / checkpoint / journal / inbox
@@ -41,12 +39,11 @@ ThreadStore            events / turns / checkpoint / journal / inbox
 
 | 模块 | 路径 | 负责 |
 |---|---|---|
-| Thread 模型与存储 | `src/agent_core/thread/` | 事件日志、turn、checkpoint、journal、inbox、迁移 |
-| 认证 | `src/system/automation/auth/` | Principal、Space、LoginBinding、绑定码、channel token |
+| Thread 模型与存储 | `src/agent_core/thread/` | 事件日志、turn、checkpoint、journal、inbox、合并维护（`maintenance.py`） |
+| 身份与 Owner 上下文 | `src/agent_core/kernel_interface/owner.py`、`src/system/automation/auth/` | `OwnerContext`、Principal、Space、LoginBinding、绑定码、channel token |
 | 入口与调度 | `src/system/automation/endpoint.py`、`thread_coordinator.py` | 认证后的输入、单写者队列、输出路由信息 |
-| 飞书入口 | `src/frontend/feishu/ipc_bridge.py`、`slash_commands.py` | open_id 只作为外部身份，通过 IPC 走 AgentEndpoint |
-| DSH | `src/frontend/dsh/` | work item 映射为子 Thread，结果写入父 inbox |
-| CLI 管理命令 | `src/macchiato_bot_cli/thread_admin.py` | `migrate threads`、`principal bootstrap/merge/cleanup` |
+| 前端入口 | `src/frontend/feishu/`、`shuiyuan_integration/`、`dashboard/`、`mcp_server/`、`integrations/dsh-harness/` | 各自渠道凭本机 token 完成 `hello` + `thread_login` 后经 IPC 进入 AgentEndpoint |
+| CLI 管理命令 | `src/macchiato_bot_cli/thread_admin.py` | `principal bootstrap/merge/cleanup` |
 
 前端仍然只解析输入、展示输出和转发回调。身份由服务端决定，请求体里没有 `principal_id`。
 
@@ -122,22 +119,20 @@ TurnProfile 由 owner 和 Thread kind 决定 Core 权限，Channel 只叠加额�
 
 `macchiato principal merge --from --into` 把源 Principal 的 Thread 行复制到目标库，并把它标成 `merged`。长期记忆文件按节追加，不做语义合并。
 
-## 7. 与现有运行时的衔接
+## 7. 运行时唯一轨道
 
-普通 Endpoint turn 使用 `thread:{owner_ref}:{thread_id}` 作为 CorePool session key，`owner_ref` 由 Principal 或 Space 决定。`threads.db` 放在 owner 目录里。
+所有对话与后台任务均运行在单轨 Principal/Space + Thread 模型之上（旧版 `ChatHistoryDB`、`checkpoint.json`、`SessionRegistry`、`CoreSessionAdapter`、`tools/factory.py` 与 `thread/importer.py` 均已退役）：
 
-- 已有 `threads.db` 时，CorePool 加载 Core 后用其中的 ThreadCheckpoint 覆盖内存上下文。
-- 还没有 `threads.db` 时，继续使用现有的 `checkpoint.json` 和 ChatHistoryDB。现有 kernel、gateway 和 IPC 测试不依赖新库。
-- AgentCore 在 TurnBuffer 存在时把本轮消息写入 buffer，由 ThreadCoordinator 统一原子提交到 `threads.db`（不再双写 `ChatHistoryDB`）。
-- 配置了 ThreadStore 的 Core 使用 `chat_search` / `chat_context` / `chat_scroll` 的 Thread 实现。
-- `macchiato migrate threads` 把旧 owner 目录、`chat_history.db`、`checkpoint.json` 导入 Principal 和 Thread。导入后新入口以 Thread 为准。旧模块仍留给尚未迁移的 daemon 路径和现有测试，不在运行中的请求里再推断 `feishu:` 前缀作为身份。
-
-后台通知的新路径是 `ThreadCoordinator.post_event`。`inject_turn` 仍是 KernelScheduler 的内部实现，供协调器投递 system turn。bash job 和子任务要写父 Thread 时，应追加 inbox，而不是直接改父 turn。
+- 普通与后台 Endpoint turn 统一使用 `thread:{owner_ref}:{thread_id}` 作为 CorePool session key，`owner_ref` 由 Principal 或 Space 决定，`threads.db` 放在 owner 目录里。
+- CorePool 启动恢复（`restore_from_checkpoints`）仅扫描 `threads.db` 中近期活跃的 open Thread，并用其中的 `ThreadCheckpoint` 恢复内存上下文。
+- AgentCore 在 `TurnBuffer` 中暂存本轮事件，由 `ThreadCoordinator` 统一原子提交到 `threads.db`。
+- `chat_search` / `chat_context` / `chat_scroll` 均由 `ThreadStore` 驱动；`thread_history` IPC 供 Dashboard 等前端按 owner 隔离读取对话历史。
+- 跨渠道的记忆目录、workspace、tmp、overflow 和路径 ACL 统一由 `OwnerContext` 归一化到 `principal/<principal_id>` 或 `space/<space_id>`（水源独立 Principal 落在各自隔离目录）。
+- 后台通知（Cron、bash job、subagent）通过 `ThreadCoordinator` 提交子线程并向父 Thread 追加 inbox 事件，不直接覆盖父 turn。
 
 ## 8. 命令
 
 ```text
-macchiato migrate threads [--memory-base DIR] [--auth-db PATH] [--dry-run]
 macchiato principal bootstrap --name NAME [--uid N] [--host-id ID]
 macchiato principal merge --from PRINCIPAL --into PRINCIPAL [--auth-db PATH]
 macchiato principal cleanup [--auth-db PATH] [--apply] [--drop-legacy KEY]

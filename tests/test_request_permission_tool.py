@@ -7,14 +7,10 @@ import json
 
 import pytest
 
-from agent_core.agent.readable_ephemeral_grants import (
-    clear_ephemeral_readable_grants_for_tests,
+from agent_core.agent.path_grants import (
+    clear_ephemeral_path_grants_for_tests,
+    load_user_path_prefixes,
 )
-from agent_core.agent.readable_roots_store import load_user_readable_prefixes
-from agent_core.agent.writable_ephemeral_grants import (
-    clear_ephemeral_writable_grants_for_tests,
-)
-from agent_core.agent.writable_roots_store import load_user_writable_prefixes
 from agent_core.config import CommandToolsConfig, Config, LLMConfig
 from agent_core.permissions.bash_danger_approvals import (
     clear_bash_danger_grant_for_tests,
@@ -36,8 +32,7 @@ def cleanup_permission_hooks():
         yield
     finally:
         set_permission_notify_hook(None)
-        clear_ephemeral_readable_grants_for_tests()
-        clear_ephemeral_writable_grants_for_tests()
+        clear_ephemeral_path_grants_for_tests()
         clear_bash_danger_grant_for_tests()
 
 
@@ -269,7 +264,7 @@ async def test_request_permission_ephemeral_skips_acl_file(patched_get_config):
     assert result.data.get("persist_acl") is False
     acl_file = tmp_path / "acl" / "cli" / "alice" / "writable_roots.json"
     assert not acl_file.exists()
-    clear_ephemeral_writable_grants_for_tests()
+    clear_ephemeral_path_grants_for_tests(access_mode="write")
     set_permission_notify_hook(None)
 
 
@@ -316,8 +311,8 @@ async def test_request_permission_file_read_persists_readable_acl(
     result = await task
     assert result.success
     assert result.data.get("access_mode") == "read"
-    prefixes = load_user_readable_prefixes(
-        str(tmp_path / "acl"), "cli", "alice", config=_c
+    prefixes = load_user_path_prefixes(
+        str(tmp_path / "acl"), "cli", "alice", access_mode="read"
     )
     assert str(outside.resolve()) in prefixes
 
@@ -367,7 +362,7 @@ async def test_request_permission_file_read_ephemeral_skips_readable_acl_file(
     assert result.data.get("access_mode") == "read"
     acl_file = tmp_path / "acl" / "cli" / "alice" / "readable_roots.json"
     assert not acl_file.exists()
-    clear_ephemeral_readable_grants_for_tests()
+    clear_ephemeral_path_grants_for_tests(access_mode="read")
     set_permission_notify_hook(None)
 
 
@@ -426,11 +421,11 @@ async def test_request_permission_applies_multiple_path_grants(
     result = await task
     assert result.success
     assert len(result.data["path_grants"]) == 2
-    assert str(readable.resolve()) in load_user_readable_prefixes(
-        str(tmp_path / "acl"), "cli", "alice", config=_c
+    assert str(readable.resolve()) in load_user_path_prefixes(
+        str(tmp_path / "acl"), "cli", "alice", access_mode="read"
     )
-    assert str(writable.resolve()) in load_user_writable_prefixes(
-        str(tmp_path / "acl"), "cli", "alice", config=_c
+    assert str(writable.resolve()) in load_user_path_prefixes(
+        str(tmp_path / "acl"), "cli", "alice", access_mode="write"
     )
 
 

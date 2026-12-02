@@ -14,10 +14,10 @@ import asyncio
 
 import pytest
 
-from agent_core.agent.writable_ephemeral_grants import (
-    clear_ephemeral_writable_grants_for_tests,
+from agent_core.agent.path_grants import (
+    clear_ephemeral_path_grants_for_tests,
+    load_user_path_prefixes,
 )
-from agent_core.agent.writable_roots_store import load_user_writable_prefixes
 from agent_core.bash_runtime import BashRuntime, BashRuntimeConfig
 from agent_core.bash_security import (
     BashSecurity,
@@ -60,7 +60,7 @@ def permission_config(monkeypatch, tmp_path):
         yield cfg
     finally:
         set_permission_notify_hook(None)
-        clear_ephemeral_writable_grants_for_tests()
+        clear_ephemeral_path_grants_for_tests(access_mode="write")
 
 
 def _auto_resolve(decision_or_factory):
@@ -516,11 +516,11 @@ class TestBashToolExecution:
             )
             assert result.success
             assert outside.read_text(encoding="utf-8").strip() == "ok"
-            prefixes = load_user_writable_prefixes(
+            prefixes = load_user_path_prefixes(
                 permission_config.command_tools.acl_base_dir,
                 "cli",
                 "alice",
-                config=permission_config,
+                access_mode="write",
             )
             assert str(outside_dir.resolve()) in prefixes
         finally:

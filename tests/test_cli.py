@@ -25,28 +25,30 @@ from frontend.cli.interactive import (
     print_help,
     run_interactive_loop,
 )
-from system.tools import get_default_tools
+from agent_core.kernel_interface import CoreProfile
+from system.tools import build_tool_registry
 
 
-class TestGetDefaultTools:
-    """测试获取默认工具功能"""
+class TestBuildToolRegistry:
+    """测试 build_tool_registry 构造默认工具集"""
 
-    def test_get_default_tools_returns_list(self):
-        """测试返回工具列表"""
-        tools = get_default_tools()
+    def _tools(self, config: Config | None = None) -> list[BaseTool]:
+        cfg = config or Config(llm=LLMConfig(api_key="x", model="x"))
+        profile = CoreProfile.full_from_config(cfg)
+        reg = build_tool_registry(profile=profile, config=cfg)
+        return list(reg._tools.values())
+
+    def test_build_tool_registry_returns_tools(self):
+        tools = self._tools()
         assert isinstance(tools, list)
         assert len(tools) > 0
 
-    def test_get_default_tools_all_are_base_tool(self):
-        """测试所有工具都是 BaseTool 实例"""
-        tools = get_default_tools()
-        for tool in tools:
+    def test_build_tool_registry_all_are_base_tool(self):
+        for tool in self._tools():
             assert isinstance(tool, BaseTool)
 
-    def test_get_default_tools_contains_expected_tools(self):
-        """测试包含预期的工具"""
-        tools = get_default_tools()
-        tool_names = [t.name for t in tools]
+    def test_build_tool_registry_contains_expected_tools(self):
+        tool_names = [t.name for t in self._tools()]
 
         expected_tools = [
             "parse_time",
@@ -65,40 +67,37 @@ class TestGetDefaultTools:
         for expected in expected_tools:
             assert expected in tool_names, f"缺少工具: {expected}"
 
-    def test_get_default_tools_includes_file_tools_when_enabled(self):
+    def test_build_tool_registry_includes_file_tools_when_enabled(self):
         """当 file_tools.enabled 时，应包含 read_file, write_file, modify_file"""
         config = Config(
             llm=LLMConfig(api_key="x", model="x"),
             file_tools=FileToolsConfig(enabled=True, allow_read=True),
         )
-        tools = get_default_tools(config=config)
-        tool_names = [t.name for t in tools]
+        tool_names = [t.name for t in self._tools(config)]
         assert "read_file" in tool_names
         assert "write_file" in tool_names
         assert "modify_file" in tool_names
 
-    def test_get_default_tools_no_bash_in_registry(self):
-        """BashTool 由 AgentCore 自注册，不在 get_default_tools 返回中"""
+    def test_build_tool_registry_no_bash_in_registry(self):
+        """BashTool 由 AgentCore 自注册，不在 build_tool_registry 返回中"""
         config = Config(
             llm=LLMConfig(api_key="x", model="x"),
             command_tools=CommandToolsConfig(enabled=True, allow_run=True),
         )
-        tools = get_default_tools(config=config)
-        tool_names = [t.name for t in tools]
+        tool_names = [t.name for t in self._tools(config)]
         assert "bash" not in tool_names
         assert "run_command" not in tool_names
 
-    def test_get_default_tools_includes_attach_media_when_enabled(self):
+    def test_build_tool_registry_includes_attach_media_when_enabled(self):
         """当 multimodal.enabled 时，应包含 attach_media"""
         config = Config(
             llm=LLMConfig(api_key="x", model="x"),
             multimodal=MultimodalConfig(enabled=True),
         )
-        tools = get_default_tools(config=config)
-        tool_names = [t.name for t in tools]
+        tool_names = [t.name for t in self._tools(config)]
         assert "attach_media" in tool_names
 
-    def test_get_default_tools_includes_attach_image_to_reply_when_multimodal_enabled(
+    def test_build_tool_registry_includes_attach_image_to_reply_when_multimodal_enabled(
         self,
     ):
         """当 multimodal.enabled 时，应包含 attach_image_to_reply"""
@@ -106,11 +105,10 @@ class TestGetDefaultTools:
             llm=LLMConfig(api_key="x", model="x"),
             multimodal=MultimodalConfig(enabled=True),
         )
-        tools = get_default_tools(config=config)
-        tool_names = [t.name for t in tools]
+        tool_names = [t.name for t in self._tools(config)]
         assert "attach_image_to_reply" in tool_names
 
-    def test_get_default_tools_includes_canvas_tool_when_enabled(self):
+    def test_build_tool_registry_includes_canvas_tool_when_enabled(self):
         """当 canvas.enabled 时，应包含 sync_canvas"""
         config = Config(
             llm=LLMConfig(api_key="x", model="x"),
@@ -118,8 +116,7 @@ class TestGetDefaultTools:
                 enabled=True, api_key="dummy_canvas_key_12345"
             ),
         )
-        tools = get_default_tools(config=config)
-        tool_names = [t.name for t in tools]
+        tool_names = [t.name for t in self._tools(config)]
         assert "sync_canvas" in tool_names
 
 

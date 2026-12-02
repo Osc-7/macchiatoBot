@@ -16,7 +16,6 @@ from agent_core.remote.workspace_notice import (
 from agent_core.remote.workspace_state import (
     activate_remote_workspace,
     clear_remote_workspace_state,
-    format_remote_workspace_prompt_suffix,
     get_remote_workspace_state,
     release_remote_workspace,
 )
@@ -158,18 +157,6 @@ def test_restored_notice_variants():
     assert offline.startswith(WORKSPACE_STATUS_PREFIX)
     assert "离线" in offline
     assert "/remote-release" in offline
-
-
-def test_remote_prompt_suffix_is_empty_notice_moved_to_history():
-    state = activate_remote_workspace(
-        session_id="feishu:abc",
-        login="personal",
-        requested_path="~/Project",
-        profile="dev",
-        ttl_seconds=None,
-    )
-
-    assert format_remote_workspace_prompt_suffix(state) == ""
 
 
 def test_format_remote_workspace_switch_notice():

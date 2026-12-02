@@ -19,13 +19,10 @@ from agent_core.remote.workspace_state import (
     activate_remote_workspace,
     clear_remote_workspace_state,
 )
-from agent_core.agent.readable_ephemeral_grants import add_ephemeral_readable_prefix
-from agent_core.agent.readable_ephemeral_grants import (
-    clear_ephemeral_readable_grants_for_tests,
-)
-from agent_core.agent.readable_roots_store import append_user_readable_prefix
-from agent_core.agent.writable_ephemeral_grants import (
-    clear_ephemeral_writable_grants_for_tests,
+from agent_core.agent.path_grants import (
+    add_ephemeral_path_prefix,
+    append_user_path_prefix,
+    clear_ephemeral_path_grants_for_tests,
 )
 from agent_core.agent.workspace_paths import (
     ensure_workspace_data_memory_symlink,
@@ -104,8 +101,7 @@ def _permission_cleanup():
         yield
     finally:
         set_permission_notify_hook(None)
-        clear_ephemeral_readable_grants_for_tests()
-        clear_ephemeral_writable_grants_for_tests()
+        clear_ephemeral_path_grants_for_tests()
         clear_remote_workspace_state()
 
 
@@ -301,11 +297,12 @@ class TestReadFileTool:
         external_dir.mkdir(parents=True)
         external = external_dir / "note.txt"
         external.write_text("shared-read", encoding="utf-8")
-        append_user_readable_prefix(
+        append_user_path_prefix(
             config.command_tools.acl_base_dir,
             "feishu",
             "r1",
             str(external_dir),
+            access_mode="read",
             config=config,
         )
         tool = ReadFileTool(config=config)
@@ -323,7 +320,9 @@ class TestReadFileTool:
         external_dir.mkdir(parents=True)
         external = external_dir / "note.txt"
         external.write_text("ephemeral-read", encoding="utf-8")
-        add_ephemeral_readable_prefix("feishu", "r1", str(external_dir), config=config)
+        add_ephemeral_path_prefix(
+            "feishu", "r1", str(external_dir), access_mode="read", config=config
+        )
         tool = ReadFileTool(config=config)
         result = await tool.execute(
             path=str(external),

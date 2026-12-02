@@ -41,7 +41,7 @@ from agent_core.mcp.http_transport import (
     connect_http_mcp_with_retries,
 )
 from agent_core.mcp.pool import SharedMCPPool
-from agent_core.thread.importer import merge_principal_threads
+from agent_core.thread.maintenance import merge_principal_threads
 from agent_core.thread.store import ThreadStore
 from macchiato_bot_cli.thread_admin import main_thread_admin
 from system.automation.auth.cleanup import cleanup_principals_db

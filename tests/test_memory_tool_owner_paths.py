@@ -18,7 +18,6 @@ from agent_core.kernel_interface import CoreProfile
 from agent_core.memory.memory_docs import resolve_memory_doc_path
 from system.kernel.core_pool import CorePool
 from system.tools import build_tool_registry
-from system.tools.factory import get_default_tools
 from system.tools.file_tools import _redirect_memory_md_if_needed
 
 
@@ -81,20 +80,6 @@ def test_build_tool_registry_and_factory_honor_principal_memory_dir_and_os_user(
     store_os = reg_os.get("memory_store")
     assert store_os is not None
     assert Path(store_os._corpus.root).resolve() == expected_corpus
-
-    # Factory get_default_tools respects os_user & memory_owner_dir too
-    factory_tools = {
-        t.name: t
-        for t in get_default_tools(
-            cfg,
-            user_id=principal_id,
-            source="principal",
-            os_user=os_user,
-            memory_owner_dir=str(auth_mem_dir),
-        )
-    }
-    assert Path(factory_tools["memory_store"]._corpus.root).resolve() == expected_corpus
-    assert Path(factory_tools["memory_search"]._corpus.root).resolve() == expected_corpus
 
 
 def test_memory_docs_and_file_redirect_honor_owner_dir_and_os_user(

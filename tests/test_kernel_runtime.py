@@ -98,36 +98,20 @@ def test_subagent_memory_owner_inherits_parent_namespace() -> None:
 
 
 @pytest.mark.asyncio
-async def test_evict_shutdown_calls_flush_checkpoint() -> None:
-    """shutdown=True 时应在 close 前刷新 checkpoint，避免恢复时 elapsed 误判。"""
+async def test_evict_shutdown_calls_kernel_kill_and_closes() -> None:
+    """shutdown=True 时应通过 kernel.kill 释放资源且保留远端绑定。"""
     agent = MagicMock()
-    agent.flush_checkpoint_for_shutdown = MagicMock()
     pool = CorePool()
     profile = CoreProfile.default_full(frontend_id="cli", dialog_window_id="root")
-    pool._pool["cli:root"] = CoreEntry(agent=agent, profile=profile)
+    pool._pool["thread:p_1:t_1"] = CoreEntry(agent=agent, profile=profile)
     pool._kernel = MagicMock()
     pool._kernel.kill = AsyncMock(return_value=None)
     pool._summarizer = None
 
-    await pool.evict("cli:root", shutdown=True)
+    await pool.evict("thread:p_1:t_1", shutdown=True)
 
-    agent.flush_checkpoint_for_shutdown.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_evict_normal_does_not_call_flush_checkpoint() -> None:
-    agent = MagicMock()
-    agent.flush_checkpoint_for_shutdown = MagicMock()
-    pool = CorePool()
-    profile = CoreProfile.default_full(frontend_id="cli", dialog_window_id="root")
-    pool._pool["cli:root"] = CoreEntry(agent=agent, profile=profile)
-    pool._kernel = MagicMock()
-    pool._kernel.kill = AsyncMock(return_value=None)
-    pool._summarizer = None
-
-    await pool.evict("cli:root", shutdown=False)
-
-    agent.flush_checkpoint_for_shutdown.assert_not_called()
+    pool._kernel.kill.assert_awaited_once()
+    assert "thread:p_1:t_1" not in pool._pool
 
 
 def test_scan_expired_pins_session_with_active_goals() -> None:
@@ -328,10 +312,10 @@ async def test_evict_shutdown_releases_remote_workspace(
 
 
 @pytest.mark.asyncio
-async def test_evict_shutdown_flushes_checkpoint_before_releasing_remote(
+async def test_evict_idle_preserves_remote_and_shutdown_releases_remote(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """shutdown 路径：checkpoint flush 必须发生在远程绑定被清掉之前，快照才带 remote_workspace。"""
+    """空闲 evict 保留远程工作区绑定；shutdown=True 释放内存远程工作区。"""
     from agent_core.remote.workspace_state import (
         activate_remote_workspace,
         clear_remote_workspace_state,
@@ -340,39 +324,40 @@ async def test_evict_shutdown_flushes_checkpoint_before_releasing_remote(
 
     clear_remote_workspace_state()
     activate_remote_workspace(
-        session_id="cli:root",
+        session_id="thread:p_1:t_1",
         login="laptop",
         requested_path="~/Project",
         ttl_seconds=None,
     )
+    close_ws = AsyncMock()
     monkeypatch.setattr(
         "agent_core.remote.worker_registry.get_remote_worker_registry",
-        lambda: SimpleNamespace(close_workspace=AsyncMock()),
+        lambda: SimpleNamespace(close_workspace=close_ws),
     )
     monkeypatch.setattr(
         "agent_core.mcp.session_overlay.get_mcp_session_overlay",
         lambda: SimpleNamespace(detach_all_remote=AsyncMock()),
     )
 
-    seen: dict[str, Any] = {}
-
-    def _flush() -> None:
-        seen["snapshot"] = snapshot_remote_workspace("cli:root")
-
     agent = MagicMock()
     agent.close = AsyncMock()
-    agent.flush_checkpoint_for_shutdown = _flush
     pool = CorePool()
-    profile = CoreProfile.default_full(frontend_id="cli", dialog_window_id="root")
-    pool._pool["cli:root"] = CoreEntry(agent=agent, profile=profile)
+    profile = CoreProfile.default_full(frontend_id="cli", dialog_window_id="p_1")
+    pool._pool["thread:p_1:t_1"] = CoreEntry(agent=agent, profile=profile)
     pool._kernel = MagicMock()
     pool._kernel.kill = AsyncMock(return_value=None)
     pool._summarizer = None
 
-    await pool.evict("cli:root", shutdown=True)
+    await pool.evict("thread:p_1:t_1", shutdown=False)
+    snap_idle = snapshot_remote_workspace("thread:p_1:t_1")
+    assert snap_idle is not None
+    assert snap_idle["login"] == "laptop"
 
-    assert seen["snapshot"] is not None
-    assert seen["snapshot"]["login"] == "laptop"
+    pool._pool["thread:p_1:t_1"] = CoreEntry(agent=agent, profile=profile)
+    await pool.evict("thread:p_1:t_1", shutdown=True)
+    assert snapshot_remote_workspace("thread:p_1:t_1") is None
+    close_ws.assert_awaited()
+    clear_remote_workspace_state()
 
 
 def _remote_checkpoint_snapshot(**overrides: Any) -> dict[str, Any]:
@@ -978,9 +963,6 @@ async def test_agent_prepare_turn_populates_recall_result(tmp_path) -> None:
         return False  # 不实际执行 recall，只验证被调用
 
     agent._recall_policy.should_recall = mock_should_recall  # type: ignore[method-assign]
-    # mock ChatHistoryDB.write_message 避免真实 IO
-    if agent._chat_history_db is not None:
-        agent._chat_history_db.write_message = MagicMock(return_value=1)  # type: ignore[method-assign]
 
     turn_id = await agent.prepare_turn("测试消息")
 
@@ -1591,131 +1573,6 @@ async def test_cancel_session_tasks_clears_mark_when_lock_waiter_aborted() -> No
     assert result.output_text == "done"
 
     await scheduler.stop()
-
-
-def _write_cli_root_checkpoint(
-    mem_dir, *, session_id: str, last_active_at: float, goals: list | None = None
-):
-    from agent_core.agent.checkpoint import CoreCheckpoint, CoreCheckpointManager
-
-    owner = mem_dir / "cli" / "root"
-    owner.mkdir(parents=True, exist_ok=True)
-    mgr = CoreCheckpointManager(str(owner / "checkpoint.json"))
-    mgr.write(
-        CoreCheckpoint(
-            session_id=session_id,
-            owner_id="root",
-            source="cli",
-            running_summary=None,
-            recent_messages=[],
-            last_active_at=last_active_at,
-            remaining_ttl_seconds=1800.0,
-            turn_count=0,
-            last_history_id=0,
-            token_usage={},
-            active_goals=list(goals or []),
-        )
-    )
-    return mgr
-
-
-@pytest.mark.asyncio
-async def test_restore_from_checkpoints_skips_ttl_expired_even_with_goals(
-    tmp_path,
-) -> None:
-    """残留 goal 不得把过期 Core 拉回进程池（否则每次 restart 都写空 cli:root 日志）。"""
-    mem = tmp_path / "memory"
-    shutdown_at = 2_000_000.0
-    (mem).mkdir()
-    (mem / ".kernel_last_shutdown_at").write_text(str(shutdown_at), encoding="utf-8")
-    mgr = _write_cli_root_checkpoint(
-        mem,
-        session_id="sess-stale-goal",
-        last_active_at=1.0,
-        goals=[{"id": "g1", "title": "残留", "status": "active", "steps": []}],
-    )
-    cfg = SimpleNamespace(
-        memory=SimpleNamespace(memory_base_dir=str(mem)),
-        agent=SimpleNamespace(session_expired_seconds=1800),
-    )
-    pool = CorePool(config=cfg)  # type: ignore[arg-type]
-    pool.acquire = AsyncMock()
-
-    restored = await pool.restore_from_checkpoints()
-    assert restored == 0
-    pool.acquire.assert_not_called()
-    loaded = mgr.read()
-    assert loaded is not None
-    assert loaded.expired is True
-    assert loaded.active_goals
-
-
-def test_checkpoint_preferred_llm_provider_roundtrip_and_legacy(tmp_path) -> None:
-    """checkpoint 记录会话 /model 选择；旧版文件缺字段时读为 None。"""
-    import json
-
-    from agent_core.agent.checkpoint import CoreCheckpoint, CoreCheckpointManager
-
-    mgr = CoreCheckpointManager(str(tmp_path / "checkpoint.json"))
-    mgr.write(
-        CoreCheckpoint(
-            session_id="s1",
-            owner_id="root",
-            source="cli",
-            running_summary=None,
-            recent_messages=[],
-            last_active_at=1.0,
-            remaining_ttl_seconds=1800.0,
-            turn_count=0,
-            last_history_id=0,
-            token_usage={},
-            preferred_llm_provider="kimi_k25",
-            remote_workspace={
-                "session_id": "s1",
-                "login": "laptop",
-                "requested_path": "~/Project",
-                "profile": "dev",
-                "expires_at": None,
-            },
-        )
-    )
-    loaded = mgr.read()
-    assert loaded is not None
-    assert loaded.preferred_llm_provider == "kimi_k25"
-    assert loaded.remote_workspace is not None
-    assert loaded.remote_workspace["login"] == "laptop"
-
-    raw = json.loads((tmp_path / "checkpoint.json").read_text(encoding="utf-8"))
-    raw.pop("preferred_llm_provider")
-    raw.pop("remote_workspace")
-    (tmp_path / "checkpoint.json").write_text(json.dumps(raw), encoding="utf-8")
-    legacy = mgr.read()
-    assert legacy is not None
-    assert legacy.preferred_llm_provider is None
-    assert legacy.remote_workspace is None
-
-
-@pytest.mark.asyncio
-async def test_restore_from_checkpoints_restores_unexpired_session(tmp_path) -> None:
-    mem = tmp_path / "memory"
-    shutdown_at = 10_000.0
-    mem.mkdir()
-    (mem / ".kernel_last_shutdown_at").write_text(str(shutdown_at), encoding="utf-8")
-    _write_cli_root_checkpoint(
-        mem, session_id="sess-fresh", last_active_at=shutdown_at - 10.0
-    )
-    cfg = SimpleNamespace(
-        memory=SimpleNamespace(memory_base_dir=str(mem)),
-        agent=SimpleNamespace(session_expired_seconds=1800),
-    )
-    pool = CorePool(config=cfg)  # type: ignore[arg-type]
-    pool.acquire = AsyncMock()
-
-    restored = await pool.restore_from_checkpoints()
-    assert restored == 1
-    pool.acquire.assert_awaited_once()
-    assert pool.acquire.await_args.kwargs["user_id"] == "root"
-    assert pool.acquire.await_args.args[0] == "sess-fresh"
 
 
 @pytest.mark.asyncio

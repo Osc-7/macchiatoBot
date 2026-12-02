@@ -554,11 +554,16 @@ class AgentEndpoint:
         meta = store.get_thread(tid)
         if meta is None:
             raise AuthError("THREAD_FORBIDDEN")
-        events = store.read_events(tid, after_seq=0)
+        events = store.events_after(tid, 0)
         rows: list[dict[str, Any]] = []
         for ev in events:
             if ev.kind == "user_message":
-                text = str(ev.payload.get("text") or "")
+                text = str(
+                    ev.text
+                    or ev.payload.get("content")
+                    or ev.payload.get("text")
+                    or ""
+                )
                 rows.append(
                     {
                         "seq": ev.seq,
@@ -568,7 +573,12 @@ class AgentEndpoint:
                     }
                 )
             elif ev.kind == "assistant_message":
-                text = str(ev.payload.get("text") or "")
+                text = str(
+                    ev.text
+                    or ev.payload.get("content")
+                    or ev.payload.get("text")
+                    or ""
+                )
                 rows.append(
                     {
                         "seq": ev.seq,

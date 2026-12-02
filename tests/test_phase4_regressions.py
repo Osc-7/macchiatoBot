@@ -398,8 +398,8 @@ async def test_core_pool_load_preserves_restored_thread_context_and_hot_update_s
         assert any("第一句记住我" in str(m.get("content", "")) for m in msgs)
         assert agent._session_id == sid
         # Thread core MUST NOT open legacy ChatHistoryDB / checkpoint.json
-        assert agent._chat_history_db is None
-        assert agent._checkpoint_manager is None
+        assert not hasattr(agent, "_chat_history_db")
+        assert not hasattr(agent, "_checkpoint_manager")
 
         # Switching CLI -> Feishu frontend_id or toggling /auto MUST NOT rebuild tool_registry!
         reg_before = agent._tool_registry

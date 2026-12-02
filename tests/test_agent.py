@@ -131,15 +131,15 @@ class TestAgentCoreInit:
         assert agent._config is mock_config
         assert agent._max_iterations == 10
         assert agent._timezone == "America/New_York"
-        # 2 custom + 3 chat + 5 goal + search_tools + call_tool + request_permission + ask_user（meta 全 Core 注册）
-        assert len(agent.tool_registry) == 14
+        # 2 custom + 5 goal + search_tools + call_tool + request_permission + ask_user（meta 全 Core 注册）
+        assert len(agent.tool_registry) == 11
 
     def test_init_without_tools(self, mock_config):
         """测试不传入工具时初始化"""
         agent = AgentCore(config=mock_config)
 
-        # 3 chat + 5 goal + search_tools + call_tool + request_permission + ask_user
-        assert len(agent.tool_registry) == 12
+        # 5 goal + search_tools + call_tool + request_permission + ask_user
+        assert len(agent.tool_registry) == 9
         assert isinstance(agent.context, ConversationContext)
 
     def test_tool_registry_property(self, agent):
@@ -166,8 +166,8 @@ class TestToolRegistration:
         agent.register_tool(new_tool)
 
         assert agent.tool_registry.has("tool_c")
-        # 2 original + 1 new + 3 chat + 5 goal + meta（含 request_permission、ask_user）
-        assert len(agent.tool_registry) == 15
+        # 2 original + 1 new + 5 goal + meta（含 request_permission、ask_user）
+        assert len(agent.tool_registry) == 12
 
     def test_unregister_tool(self, agent):
         """测试注销工具"""
@@ -175,8 +175,8 @@ class TestToolRegistration:
 
         assert result is True
         assert not agent.tool_registry.has("tool_a")
-        # 2 original - 1 removed + 3 chat + 5 goal + meta
-        assert len(agent.tool_registry) == 13
+        # 2 original - 1 removed + 5 goal + meta
+        assert len(agent.tool_registry) == 10
 
     def test_unregister_nonexistent_tool(self, agent):
         """测试注销不存在的工具"""
@@ -1068,51 +1068,6 @@ class TestAgentIntegration:
 
         # 上下文应该包含 4 条消息（2 轮对话）
         assert len(agent.context) == 4
-
-    @pytest.mark.asyncio
-    async def test_cross_window_sync_resets_prompt_token_hint_for_timely_compression(
-        self, mock_config
-    ):
-        """跨窗口同步到新增消息后，_last_prompt_tokens 应重置为 None 以确保后续压缩检查基于实际上下文重估。"""
-        agent = AgentCore(config=mock_config, source="cli", user_id="root")
-        await agent.activate_session("cli:shared")
-        # 模拟另一窗口写入了同一 session 的新增消息
-        agent._chat_history_db.write_message(
-            session_id="cli:shared",
-            role="assistant",
-            content="外部窗口新增消息",
-            source="cli",
-        )
-        agent._last_prompt_tokens = 999999
-
-        with patch.object(
-            agent._llm_client,
-            "chat_with_tools",
-            new_callable=AsyncMock,
-            return_value=LLMResponse(content="ok", tool_calls=[]),
-        ):
-            await agent.process_input("test")
-
-        assert agent._last_prompt_tokens is None or agent._last_prompt_tokens != 999999
-
-    @pytest.mark.asyncio
-    async def test_activate_session_with_zero_replay_does_not_crash_with_existing_history(
-        self, mock_config
-    ):
-        """当有历史且 replay_messages_limit=0 时，不应触发索引异常。"""
-        agent = AgentCore(config=mock_config, source="cli", user_id="root")
-        sid = "cli:replay-zero"
-        agent._chat_history_db.write_message(
-            session_id=sid, role="user", content="u1", source="cli"
-        )
-        agent._chat_history_db.write_message(
-            session_id=sid, role="assistant", content="a1", source="cli"
-        )
-
-        await agent.activate_session(sid, replay_messages_limit=0)
-
-        assert len(agent.context) == 0
-        assert agent.get_turn_count() == 0
 
 
 # ============== 上下文压缩阈值测试 ==============

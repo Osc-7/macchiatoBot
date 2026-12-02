@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.agent.checkpoint import CoreCheckpoint, CoreCheckpointManager
+from agent_core.thread.models import ThreadCheckpoint
+from agent_core.thread.store import ThreadStore
 from agent_core.goals.store import GoalStore
 from agent_core.goals.types import GoalStatus, GoalStepStatus
 from system.tools.goal_tools import (
@@ -239,70 +240,13 @@ class TestGoalTools:
 
 
 class TestGoalCheckpoint:
-    def test_checkpoint_manager_persists_goals(self, tmp_path: Path) -> None:
-        ckpt_path = tmp_path / "checkpoint.json"
-        mgr = CoreCheckpointManager(str(ckpt_path))
+    def test_thread_checkpoint_persists_goals(self, tmp_path: Path) -> None:
+        store = ThreadStore(str(tmp_path / "threads.db"), "p_goal_test")
+        th = store.create_thread(title="goal-test")
         goals = [
             {
                 "id": "goal-test1234",
                 "title": "测试",
-                "description": None,
-                "status": "active",
-                "steps": [],
-                "created_at": "2026-06-29T00:00:00+00:00",
-                "updated_at": "2026-06-29T00:00:00+00:00",
-            }
-        ]
-        mgr.write(
-            CoreCheckpoint(
-                session_id="sess-1",
-                owner_id="root",
-                source="cli",
-                running_summary=None,
-                recent_messages=[],
-                last_active_at=1.0,
-                remaining_ttl_seconds=1800.0,
-                turn_count=1,
-                last_history_id=0,
-                token_usage={},
-                active_goals=goals,
-            )
-        )
-        loaded = mgr.read()
-        assert loaded is not None
-        assert loaded.active_goals == goals
-
-    def test_legacy_checkpoint_without_goals(self, tmp_path: Path) -> None:
-        ckpt_path = tmp_path / "legacy.json"
-        ckpt_path.write_text(
-            json.dumps(
-                {
-                    "session_id": "s",
-                    "owner_id": "u",
-                    "source": "cli",
-                    "running_summary": None,
-                    "recent_messages": [],
-                    "last_active_at": 0.0,
-                    "remaining_ttl_seconds": 1800.0,
-                    "turn_count": 0,
-                    "last_history_id": 0,
-                    "token_usage": {},
-                }
-            ),
-            encoding="utf-8",
-        )
-        loaded = CoreCheckpointManager(str(ckpt_path)).read()
-        assert loaded is not None
-        assert loaded.active_goals == []
-
-    def test_expired_checkpoint_retains_goals_for_salvage(self, tmp_path: Path) -> None:
-        """TTL evict 标记 expired 后仍保留 active_goals，供冷启动救出。"""
-        ckpt_path = tmp_path / "checkpoint.json"
-        mgr = CoreCheckpointManager(str(ckpt_path))
-        goals = [
-            {
-                "id": "goal-salvage1",
-                "title": "收割",
                 "description": None,
                 "status": "active",
                 "steps": [
@@ -317,33 +261,24 @@ class TestGoalCheckpoint:
                 "updated_at": "2026-06-29T00:00:00+00:00",
             }
         ]
-        mgr.write(
-            CoreCheckpoint(
-                session_id="sess-1",
-                owner_id="root",
-                source="cli",
+        store.save_checkpoint(
+            th.thread_id,
+            ThreadCheckpoint(
+                thread_id=th.thread_id,
+                upto_seq=0,
                 running_summary=None,
-                recent_messages=[],
-                last_active_at=1.0,
-                remaining_ttl_seconds=1800.0,
-                turn_count=1,
-                last_history_id=0,
-                token_usage={},
                 active_goals=goals,
-            )
+            ),
         )
-        mgr.mark_expired()
-        loaded = mgr.read()
+        loaded = store.load_state(th.thread_id).checkpoint
         assert loaded is not None
-        assert loaded.expired is True
         assert loaded.active_goals == goals
 
-        from agent_core.goals import GoalStore
-
-        store = GoalStore()
-        store.load_from_checkpoint(loaded.active_goals)
-        assert store.has_active_goals() is True
-        assert store.get_goal("goal-salvage1") is not None
+        gs = GoalStore()
+        gs.load_from_checkpoint(loaded.active_goals)
+        assert gs.has_active_goals() is True
+        assert gs.get_goal("goal-test1234") is not None
+        store.close()
 
 
 class TestGoalAutoContinue:

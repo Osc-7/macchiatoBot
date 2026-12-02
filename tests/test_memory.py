@@ -19,9 +19,7 @@ from agent_core.memory.working_memory import (
     estimate_messages_tokens,
     estimate_tokens,
 )
-from agent_core.memory.short_term import ShortTermMemory
 from agent_core.memory.long_term import LongTermMemory
-from agent_core.memory.content_memory import ContentMemory
 from agent_core.memory.memory_corpus import MemoryCorpus
 from agent_core.memory.recall import RecallPolicy, RecallResult
 from agent_core.context.conversation import ConversationContext
@@ -158,92 +156,6 @@ class TestMemoryEntry:
         assert "需要提前确认会议室" in md
 
 
-class TestShortTermMemory:
-    def test_add_and_get(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stm = ShortTermMemory(tmpdir, k=5)
-            s = SessionSummary(
-                session_id="s1",
-                time_start="t1",
-                time_end="t2",
-                summary="test",
-            )
-            evicted = stm.add(s)
-            assert len(evicted) == 0
-            assert stm.count == 1
-            assert stm.entries[0].session_id == "s1"
-
-    def test_eviction(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stm = ShortTermMemory(tmpdir, k=2)
-            for i in range(3):
-                s = SessionSummary(
-                    session_id=f"s{i}",
-                    time_start="t",
-                    time_end="t",
-                    summary=f"summary {i}",
-                )
-                stm.add(s)
-            assert stm.count == 2
-            assert stm.entries[0].session_id == "s1"
-            assert stm.entries[1].session_id == "s2"
-
-    def test_persistence(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stm1 = ShortTermMemory(tmpdir, k=10)
-            stm1.add(
-                SessionSummary(
-                    session_id="s1",
-                    time_start="t1",
-                    time_end="t2",
-                    summary="persistent",
-                )
-            )
-
-            stm2 = ShortTermMemory(tmpdir, k=10)
-            assert stm2.count == 1
-            assert stm2.entries[0].summary == "persistent"
-
-    def test_search(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stm = ShortTermMemory(tmpdir, k=10)
-            stm.add(
-                SessionSummary(
-                    session_id="s1",
-                    time_start="t",
-                    time_end="t",
-                    summary="讨论了日程安排",
-                    tags=["日程"],
-                )
-            )
-            stm.add(
-                SessionSummary(
-                    session_id="s2",
-                    time_start="t",
-                    time_end="t",
-                    summary="讨论了代码审查",
-                    tags=["代码"],
-                )
-            )
-            results = stm.search("日程")
-            assert len(results) == 1
-            assert results[0].session_id == "s1"
-
-    def test_to_context_string(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            stm = ShortTermMemory(tmpdir, k=10)
-            stm.add(
-                SessionSummary(
-                    session_id="s1",
-                    time_start="2026-01-01",
-                    time_end="t",
-                    summary="会话摘要1",
-                )
-            )
-            ctx = stm.to_context_string()
-            assert "会话摘要1" in ctx
-
-
 class TestLongTermMemory:
     def test_read_memory_md_creates_template(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -268,48 +180,6 @@ class TestLongTermMemory:
             results = ltm.search("偏好")
             assert len(results) == 1
             assert results[0].id == "m1"
-
-
-class TestContentMemory:
-    def test_ingest_text(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cm = ContentMemory(tmpdir)
-            path = cm.ingest_text("# Test\nHello", "test_note", "notes")
-            assert path.exists()
-            assert path.read_text() == "# Test\nHello"
-
-    def test_list_files(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cm = ContentMemory(tmpdir)
-            cm.ingest_text("a", "f1", "notes")
-            cm.ingest_text("b", "f2", "docs")
-            all_files = cm.list_files()
-            assert len(all_files) == 2
-            notes = cm.list_files("notes")
-            assert len(notes) == 1
-
-    def test_search(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cm = ContentMemory(tmpdir)
-            cm.ingest_text("# API 认证\n使用 JWT token 进行认证", "api_auth", "docs")
-            cm.ingest_text("# 会议记录\n讨论了部署计划", "meeting1", "meeting")
-            results = cm.search("API 认证")
-            assert len(results) >= 1
-            assert "api_auth" in str(results[0][0])
-
-    def test_ingest_md_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cm = ContentMemory(tmpdir)
-            src = Path(tmpdir) / "source.md"
-            src.write_text("# Source\nContent")
-            path = cm.ingest_file(str(src), "docs")
-            assert path is not None
-            assert path.exists()
-
-    def test_ingest_nonexistent_file(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cm = ContentMemory(tmpdir)
-            assert cm.ingest_file("/nonexistent/file.md", "docs") is None
 
 
 class TestRecallPolicy:

@@ -44,8 +44,6 @@ def _infer_owner_from_session_id(session_id: str) -> tuple[str, str]:
     core_pool ↔ scheduler 循环导入。
     """
     sid = (session_id or "").strip()
-    if sid.startswith("sub:"):
-        return "subagent", sid[4:]
     if sid.startswith("feishu:"):
         rest = sid[7:]
         parts = rest.split(":")
@@ -120,14 +118,8 @@ class CoreEntry:
     logger: Optional["CoreLifecycleLogger"] = None
     parent_session_id: Optional[str] = None
     task_description: Optional[str] = None
-    bg_task: Optional[asyncio.Task[Any]] = None
-    sub_status: Optional[Literal["running", "completed", "failed", "cancelled"]] = None
-    sub_result: Optional[str] = None
-    sub_error: Optional[str] = None
-    sub_completed_at: Optional[float] = None
     # 飞书私聊：首轮用户消息写入，供 inject_turn 解析 chat_id（群聊可从 session_id 解析）
     feishu_chat_id: Optional[str] = None
-    child_thread_id: Optional[str] = None
 
     def is_expired(self) -> bool:
         """根据 profile.session_expired_seconds 判断是否超时。"""
@@ -149,14 +141,6 @@ class CorePool:
     - 每次请求完成后调用 touch() 刷新 TTL
     - scan_expired() 返回超时 session，由 KernelScheduler TTL 循环驱动 evict
     - 带 per-session asyncio.Lock 防止并发 acquire 时重复创建
-
-    Usage::
-
-        pool = CorePool(config=config)
-        agent = await pool.acquire("sess-001")
-        # ... 使用 agent ...
-        pool.touch("sess-001")       # 刷新活跃时间
-        await pool.evict("sess-001") # 主动回收
     """
 
     def __init__(
@@ -166,6 +150,7 @@ class CorePool:
         kernel: Optional[Any] = None,
         summarizer: Optional[Any] = None,
         session_logger: Optional[Any] = None,
+        subagent_manager: Optional[Any] = None,
     ) -> None:
         from agent_core.config import get_config
 
@@ -173,27 +158,35 @@ class CorePool:
         self._max_sessions = max_sessions
         self._kernel = kernel  # AgentKernel 实例，用于 kill()
         self._summarizer = summarizer  # SessionSummarizer 实例，用于摘要持久化
-        self._session_logger = session_logger  # 旧版 SessionLogger（将逐步废弃）
+        self._session_logger = session_logger
         self._scheduler: Optional["KernelScheduler"] = None
+        self._subagent_manager: Optional[Any] = subagent_manager
         # session_id → CoreEntry
         self._pool: Dict[str, CoreEntry] = {}
-        # 已结束待收割的子进程骸体：session_id -> stripped CoreEntry
-        self._zombies: Dict[str, CoreEntry] = {}
-        # sub:xxx -> time.time()：本进程内已成功 reap_zombie 后记入，用于区分「重复 reap」与「错误 id」
-        self._reaped_subagent_at: Dict[str, float] = {}
-        # sub:xxx：父已通过 wait_subagent（阻塞路径）拿到终态；子先于 wait 完成时 on_sub_complete 仍会 inject，迟到注入应丢弃
-        self._parent_got_terminal_via_wait_tool: set[str] = set()
-        # sub:xxx -> 待注入父侧的正文：先入暂存区，仅在父会话 kernel 请求「安全点」flush（类比 OS 延后信号）
-        self._pending_subagent_lifecycle: Dict[str, str] = {}
         # per-session 锁，防止并发创建
         self._locks: Dict[str, asyncio.Lock] = {}
         self._global_lock = asyncio.Lock()
         # session_id -> 用户为该会话选择的主对话 LLM provider 名；首次 _load 创建 AgentCore 后会 apply。
         self._session_preferred_llm_provider: Dict[str, str] = {}
 
+    @property
+    def subagent_manager(self) -> Any:
+        """返回与本 CorePool 绑定的 Thread 原生 SubagentManager（懒初始化）。"""
+        if self._subagent_manager is None:
+            from system.multi_agent.manager import SubagentManager
+
+            self._subagent_manager = SubagentManager(
+                core_pool=self,
+                scheduler=self._scheduler,
+                config=self._config,
+            )
+        return self._subagent_manager
+
     def set_scheduler(self, scheduler: "KernelScheduler") -> None:
-        """后绑定 KernelScheduler，供子进程完成时 inject_turn。"""
+        """后绑定 KernelScheduler 并同步到 SubagentManager。"""
         self._scheduler = scheduler
+        if self._subagent_manager is not None:
+            self._subagent_manager.attach_runtime(scheduler=scheduler)
 
     def get_session_preferred_llm_provider(self, session_id: str) -> Optional[str]:
         """该会话在尚未物化 Core 时预选的主模型 provider 名（与 config.llm.providers 的 key 一致）。"""
@@ -216,92 +209,6 @@ class CorePool:
     def clear_session_preferred_llm_provider(self, session_id: str) -> None:
         """删除会话的预选主模型（如会话已从注册表删除时由 gateway 调用）。"""
         self._session_preferred_llm_provider.pop((session_id or "").strip(), None)
-
-    def mark_parent_got_terminal_via_wait_subagent_tool(
-        self, sub_session_id: str
-    ) -> None:
-        """父会话 wait_subagent 已成功返回终态快照后调用，用于抑制重复的 [子任务 x 完成] inject。"""
-        sid = (sub_session_id or "").strip()
-        if sid.startswith("sub:"):
-            self._parent_got_terminal_via_wait_tool.add(sid)
-
-    def should_suppress_lifecycle_inject_after_wait_tool(
-        self, sub_session_id: str
-    ) -> bool:
-        return (sub_session_id or "").strip() in self._parent_got_terminal_via_wait_tool
-
-    def discard_pending_subagent_lifecycle_inject(self, sub_session_id: str) -> None:
-        """丢弃暂存区中该子会话的生命周期通知（如父即将阻塞 wait_subagent，终态仅由工具返回）。"""
-        self._pending_subagent_lifecycle.pop((sub_session_id or "").strip(), None)
-
-    def flush_pending_subagent_lifecycle_for_parent(
-        self, parent_session_id: str
-    ) -> None:
-        """将指向该父会话的暂存通知注入 kernel（在父会话 inflight 归零或本轮 _run_and_route 结束时调用）。"""
-        pid = (parent_session_id or "").strip()
-        if not pid:
-            return
-        for sub_sid in list(self._pending_subagent_lifecycle.keys()):
-            ent = self._pool.get(sub_sid) or self._zombies.get(sub_sid)
-            if ent is None:
-                self._pending_subagent_lifecycle.pop(sub_sid, None)
-                continue
-            if (ent.parent_session_id or "").strip() != pid:
-                continue
-            if self.should_suppress_lifecycle_inject_after_wait_tool(sub_sid):
-                self._pending_subagent_lifecycle.pop(sub_sid, None)
-                logger.info(
-                    "CorePool: drop pending lifecycle (parent got terminal via wait_subagent) "
-                    "session_id=%s parent_session_id=%s",
-                    sub_sid,
-                    pid,
-                    extra={"session_id": sub_sid, "parent_session_id": pid},
-                )
-                continue
-            if sub_sid.startswith("sub:") and self.was_subagent_reaped_in_process(
-                sub_sid
-            ):
-                self._pending_subagent_lifecycle.pop(sub_sid, None)
-                logger.info(
-                    "CorePool: drop pending lifecycle (child reaped) session_id=%s",
-                    sub_sid,
-                    extra={"session_id": sub_sid},
-                )
-                continue
-            notification = self._pending_subagent_lifecycle.pop(sub_sid, None)
-            if not notification:
-                continue
-            self._inject_to_parent(sub_sid, ent, notification)
-
-    def _stage_parent_lifecycle_notification(
-        self, sub_session_id: str, notification: str
-    ) -> None:
-        """子终态且未通过 notify 唤醒 wait：写入暂存区；父会话当前无 inflight 请求时立即 flush。"""
-        sid = (sub_session_id or "").strip()
-        self._pending_subagent_lifecycle[sid] = notification
-        entry = self._pool.get(sid) or self._zombies.get(sid)
-        if entry is None:
-            return
-        parent_id = (entry.parent_session_id or "").strip()
-        if not parent_id:
-            return
-        sched = self._scheduler
-        if sched is not None:
-            cnt_fn = getattr(sched, "session_inflight_request_count", None)
-            if callable(cnt_fn):
-                try:
-                    n = int(cnt_fn(parent_id))
-                    if n > 0:
-                        logger.debug(
-                            "CorePool: staged subagent lifecycle (parent has inflight kernel request) "
-                            "sub_session_id=%s parent_session_id=%s",
-                            sid,
-                            parent_id,
-                        )
-                        return
-                except (TypeError, ValueError):
-                    pass
-        self.flush_pending_subagent_lifecycle_for_parent(parent_id)
 
     async def acquire(
         self,
@@ -370,13 +277,9 @@ class CorePool:
                     "cannot create new session"
                 )
 
-            # 无显式 profile 时继承占位 / zombie 上的 CoreProfile。
-            # 典型场景：子任务已完成并 evict 后，父通过 send_message_to_agent 再次 inject_turn，
-            # 请求不带 profile；若此处误用 default_full，子会话会以 full 工具集回复自然语言，
-            # 不会调用 reply_to_message，导致父侧 P2P 阻塞至超时。
             load_profile = profile
             if load_profile is None:
-                holder = self._pool.get(session_id) or self._zombies.get(session_id)
+                holder = self._pool.get(session_id)
                 if holder is not None and getattr(holder, "profile", None) is not None:
                     load_profile = holder.profile
 
@@ -403,40 +306,13 @@ class CorePool:
                 profile=entry_profile,
                 logger=core_logger,
             )
-            # 占位符在 _pool、或仅存在于 _zombies（子任务已 evict 后因 inject_turn 再次加载）
-            zombie_prev = self._zombies.get(session_id)
             if existing is not None:
                 entry.created_at = existing.created_at
                 entry.last_active_ts = existing.last_active_ts
                 entry.session_start_ts = existing.session_start_ts
                 entry.parent_session_id = existing.parent_session_id
                 entry.task_description = existing.task_description
-                entry.bg_task = existing.bg_task
-                entry.sub_status = existing.sub_status
-                entry.sub_result = existing.sub_result
-                entry.sub_error = existing.sub_error
-                entry.sub_completed_at = existing.sub_completed_at
                 entry.feishu_chat_id = existing.feishu_chat_id
-                entry.child_thread_id = existing.child_thread_id
-                if zombie_prev is not None:
-                    # 不应与 register_sub 占位并存；丢弃陈旧 zombie，避免重复 PCB
-                    self._zombies.pop(session_id, None)
-            elif zombie_prev is not None:
-                # 子 Agent 已结束并入 zombie 后，再次 acquire（如 reply_to_message 注入子会话）
-                # 须继承 sub_status / sub_result，否则 get_subagent_status 会误报 running
-                self._zombies.pop(session_id, None)
-                entry.created_at = zombie_prev.created_at
-                entry.last_active_ts = zombie_prev.last_active_ts
-                entry.session_start_ts = zombie_prev.session_start_ts
-                entry.parent_session_id = zombie_prev.parent_session_id
-                entry.task_description = zombie_prev.task_description
-                entry.bg_task = zombie_prev.bg_task
-                entry.sub_status = zombie_prev.sub_status
-                entry.sub_result = zombie_prev.sub_result
-                entry.sub_error = zombie_prev.sub_error
-                entry.sub_completed_at = zombie_prev.sub_completed_at
-                entry.feishu_chat_id = zombie_prev.feishu_chat_id
-                entry.child_thread_id = zombie_prev.child_thread_id
             if ttl_offset > 0:
                 entry.last_active_ts = time.monotonic() - ttl_offset
             self._pool[session_id] = entry
@@ -642,27 +518,16 @@ class CorePool:
             entry.touch()
 
     def get_entry(self, session_id: str) -> Optional[CoreEntry]:
-        """返回指定 session 的 CoreEntry（优先活跃表，其次 zombie 表）。"""
-        return self._pool.get(session_id) or self._zombies.get(session_id)
+        """返回指定 session 的活跃 CoreEntry。"""
+        return self._pool.get(session_id)
 
     def get_live_entry(self, session_id: str) -> Optional[CoreEntry]:
         """仅返回活跃进程表中的条目。"""
         return self._pool.get(session_id)
 
-    def list_entries(
-        self, *, include_zombies: bool = False
-    ) -> List[tuple[str, CoreEntry]]:
-        """列出进程表条目。"""
-        items = list(self._pool.items())
-        if include_zombies:
-            items.extend(self._zombies.items())
-        return items
-
-    def zombie_count(self) -> int:
-        return len(self._zombies)
-
-    def is_zombie(self, session_id: str) -> bool:
-        return session_id in self._zombies
+    def list_entries(self) -> List[tuple[str, CoreEntry]]:
+        """列出活跃进程表条目。"""
+        return list(self._pool.items())
 
     def scan_expired(self) -> List[str]:
         """
@@ -736,21 +601,7 @@ class CorePool:
         entry = self._pool.pop(session_id, None)
         if entry is None:
             return
-        # 不在此丢弃 _pending_subagent_lifecycle：子任务线程里 on_sub_complete 可能已将通知
-        # 暂存（父会话仍有 inflight），随后本方法在 finally 中 evict 子会话。若此处 pop 暂存，
-        # 父侧永远不会再收到 inject_turn。显式丢弃仍由 wait_subagent / reap_zombie 负责。
         agent = entry.agent
-        is_subagent = bool(entry.parent_session_id) or session_id.startswith("sub:")
-
-        # 子 Agent 已终态时，尽快写入 zombie 表。否则后续 kill / summarize / close 多为长时间
-        # await，此窗口内 get_entry 既不在 _pool 也未登记 _zombies，父会话会收到完成注入但
-        # get_subagent_status / reap_subagent 恒为 SUBAGENT_NOT_FOUND（竞态）。
-        if (
-            not shutdown
-            and is_subagent
-            and entry.sub_status in {"completed", "failed", "cancelled"}
-        ):
-            self._zombies[session_id] = self._strip_entry_for_zombie(entry)
 
         # ── Step 1: kill — 收集 CoreStats ──────────────────────────────────
         core_stats = None
@@ -909,34 +760,15 @@ class CorePool:
             except Exception:
                 pass
 
-        if (
-            not shutdown
-            and is_subagent
-            and entry.sub_status in {"completed", "failed", "cancelled"}
-        ):
-            self._zombies[session_id] = self._strip_entry_for_zombie(entry)
-            logger.info(
-                "CorePool: subagent evicted session_id=%s parent_session_id=%s sub_status=%s "
-                "(zombie PCB retained until parent reap_subagent)",
-                session_id,
-                entry.parent_session_id or "",
-                entry.sub_status,
-                extra={
-                    "session_id": session_id,
-                    "parent_session_id": entry.parent_session_id,
-                    "sub_status": entry.sub_status,
-                },
-            )
-
         logger.debug("CorePool: evicted session %s", session_id)
 
     async def evict_all(self) -> None:
-        """关闭所有 session，释放全部资源。
-
-        当前仅在 KernelScheduler.stop() 中使用，语义为 kernel 正在关闭：
-        - session 视为暂停：不触发 SessionSummarizer，不标记 checkpoint 过期；
-        - 仅做 kill/close + 清理 PCB，等待下次 kernel 启动根据 checkpoint 恢复。
-        """
+        """关闭所有 session 与 SubagentManager（含外部 ACP/A2A 连接），释放全部资源。"""
+        if self._subagent_manager is not None:
+            try:
+                await self._subagent_manager.close()
+            except Exception:
+                logger.debug("CorePool: subagent_manager.close failed", exc_info=True)
         session_ids = list(self._pool.keys())
         for sid in session_ids:
             await self.evict(sid, shutdown=True)
@@ -947,291 +779,7 @@ class CorePool:
 
     def has_session(self, session_id: str) -> bool:
         """判断 session 是否已加载到内存中。"""
-        return session_id in self._pool or session_id in self._zombies
-
-    def register_sub(
-        self,
-        *,
-        sub_session_id: str,
-        parent_session_id: str,
-        task_description: str,
-        profile: Optional["CoreProfile"] = None,
-    ) -> CoreEntry:
-        """在进程表中注册一个子进程占位条目。"""
-        from agent_core.kernel_interface import CoreProfile as _CoreProfile
-
-        subagent_id = (
-            sub_session_id[4:] if sub_session_id.startswith("sub:") else sub_session_id
-        )
-        entry_profile = profile or _CoreProfile.default_sub(
-            allowed_tools=None,
-            frontend_id="subagent",
-            dialog_window_id=subagent_id,
-            tools_config=self._config.tools,
-        )
-        entry = CoreEntry(
-            agent=None,
-            profile=entry_profile,
-            parent_session_id=parent_session_id,
-            task_description=task_description,
-            sub_status="running",
-        )
-        self._zombies.pop(sub_session_id, None)
-        self._pool[sub_session_id] = entry
-        desc = task_description or ""
-        task_preview = desc[:80].replace("\n", " ")
-        if len(desc) > 80:
-            task_preview += "..."
-        logger.info(
-            "CorePool: registered sub session_id=%s parent_session_id=%s task_preview=%s",
-            sub_session_id,
-            parent_session_id,
-            task_preview,
-            extra={
-                "session_id": sub_session_id,
-                "parent_session_id": parent_session_id,
-            },
-        )
-        return entry
-
-    def list_subs_by_parent(self, parent_session_id: str) -> List[CoreEntry]:
-        return [
-            entry
-            for _, entry in self.list_entries(include_zombies=True)
-            if entry.parent_session_id == parent_session_id
-        ]
-
-    def get_sub_info(self, sub_session_id: str) -> Optional[CoreEntry]:
-        return self.get_entry(sub_session_id)
-
-    def on_sub_complete(self, sub_session_id: str, result: str) -> None:
-        entry = self._pool.get(sub_session_id) or self._zombies.get(sub_session_id)
-        if entry is None:
-            logger.warning(
-                "CorePool.on_sub_complete: unknown session_id=%s", sub_session_id
-            )
-            return
-        if entry.sub_status == "cancelled":
-            logger.info(
-                "CorePool.on_sub_complete: ignoring cancelled session_id=%s",
-                sub_session_id,
-            )
-            return
-        entry.sub_status = "completed"
-        entry.sub_result = result
-        self._archive_child_thread(entry)
-        entry.sub_error = None
-        entry.sub_completed_at = time.time()
-        duration_sec = (
-            entry.sub_completed_at - entry.created_at if entry.created_at else None
-        )
-        logger.info(
-            "CorePool: subagent completed session_id=%s parent_session_id=%s result_len=%s duration_sec=%s",
-            sub_session_id,
-            entry.parent_session_id,
-            len(result),
-            round(duration_sec, 2) if duration_sec is not None else None,
-            extra={
-                "session_id": sub_session_id,
-                "parent_session_id": entry.parent_session_id,
-                "status": "completed",
-            },
-        )
-        woke_waiter = False
-        if self._scheduler is not None:
-            notify = getattr(self._scheduler, "notify_subagent_terminal_waiter", None)
-            if callable(notify):
-                woke_waiter = bool(notify(sub_session_id))
-        if woke_waiter:
-            logger.info(
-                "CorePool: skip inject_to_parent (parent wait_subagent already received terminal) "
-                "session_id=%s parent_session_id=%s",
-                sub_session_id,
-                entry.parent_session_id,
-                extra={
-                    "session_id": sub_session_id,
-                    "parent_session_id": entry.parent_session_id,
-                },
-            )
-            return
-        task_preview = (entry.task_description or "")[:80]
-        result_preview = (result or "")[:200]
-        ellipsis = "..." if len(result or "") > 200 else ""
-        sid = self._subagent_id(sub_session_id)
-        notification = (
-            f"[子任务 {sid} 完成]\n"
-            f"任务：{task_preview}\n"
-            f"结果预览：{result_preview}{ellipsis}\n\n"
-            f'如需只读完整结果：get_subagent_status(subagent_id="{sid}", include_full_result=True)。'
-            f'确认不再需要子工作区文件后，调用 reap_subagent(subagent_id="{sid}") 完成收割。'
-        )
-        self._stage_parent_lifecycle_notification(sub_session_id, notification)
-
-    def on_sub_fail(self, sub_session_id: str, error: str) -> None:
-        entry = self._pool.get(sub_session_id) or self._zombies.get(sub_session_id)
-        if entry is None:
-            logger.warning(
-                "CorePool.on_sub_fail: unknown session_id=%s", sub_session_id
-            )
-            return
-        if entry.sub_status == "cancelled":
-            logger.info(
-                "CorePool.on_sub_fail: ignoring cancelled session_id=%s",
-                sub_session_id,
-            )
-            return
-        entry.sub_status = "failed"
-        entry.sub_error = error
-        self._archive_child_thread(entry)
-        entry.sub_completed_at = time.time()
-        duration_sec = (
-            entry.sub_completed_at - entry.created_at if entry.created_at else None
-        )
-        error_preview = (error or "")[:200].replace("\n", " ")
-        logger.info(
-            "CorePool: subagent failed session_id=%s parent_session_id=%s duration_sec=%s error_preview=%s",
-            sub_session_id,
-            entry.parent_session_id,
-            round(duration_sec, 2) if duration_sec is not None else None,
-            error_preview + ("..." if len(error or "") > 200 else ""),
-            extra={
-                "session_id": sub_session_id,
-                "parent_session_id": entry.parent_session_id,
-                "status": "failed",
-            },
-        )
-        logger.debug(
-            "CorePool: subagent full error session_id=%s error=%s",
-            sub_session_id,
-            error,
-        )
-        woke_waiter = False
-        if self._scheduler is not None:
-            notify = getattr(self._scheduler, "notify_subagent_terminal_waiter", None)
-            if callable(notify):
-                woke_waiter = bool(notify(sub_session_id))
-        if woke_waiter:
-            logger.info(
-                "CorePool: skip inject_to_parent (parent wait_subagent already received terminal) "
-                "session_id=%s parent_session_id=%s",
-                sub_session_id,
-                entry.parent_session_id,
-                extra={
-                    "session_id": sub_session_id,
-                    "parent_session_id": entry.parent_session_id,
-                },
-            )
-            return
-        self._stage_parent_lifecycle_notification(
-            sub_session_id,
-            f"[子任务 {self._subagent_id(sub_session_id)} 失败]\n错误：{error}",
-        )
-
-    async def cancel_sub(self, sub_session_id: str) -> bool:
-        entry = self._pool.get(sub_session_id) or self._zombies.get(sub_session_id)
-        if entry is None:
-            logger.warning("CorePool.cancel_sub: unknown session_id=%s", sub_session_id)
-            return False
-        if entry.sub_status in ("completed", "failed", "cancelled"):
-            logger.info(
-                "CorePool: cancel no-op session_id=%s already status=%s",
-                sub_session_id,
-                entry.sub_status,
-                extra={
-                    "session_id": sub_session_id,
-                    "parent_session_id": entry.parent_session_id,
-                },
-            )
-            return True
-        previous_status = entry.sub_status
-        if entry.bg_task is not None and not entry.bg_task.done():
-            entry.bg_task.cancel()
-            logger.info(
-                "CorePool: cancelled bg_task session_id=%s parent_session_id=%s previous_status=%s",
-                sub_session_id,
-                entry.parent_session_id,
-                previous_status,
-                extra={
-                    "session_id": sub_session_id,
-                    "parent_session_id": entry.parent_session_id,
-                    "status": "cancelled",
-                },
-            )
-        else:
-            logger.info(
-                "CorePool: marked cancelled (no bg_task or already done) session_id=%s parent_session_id=%s",
-                sub_session_id,
-                entry.parent_session_id,
-                extra={
-                    "session_id": sub_session_id,
-                    "parent_session_id": entry.parent_session_id,
-                    "status": "cancelled",
-                },
-            )
-        if self._scheduler is not None:
-            await self._scheduler.cancel_session_tasks(sub_session_id)
-        entry.sub_status = "cancelled"
-        entry.sub_completed_at = time.time()
-        self._archive_child_thread(entry)
-        if self._scheduler is not None:
-            notify = getattr(self._scheduler, "notify_subagent_terminal_waiter", None)
-            if callable(notify):
-                notify(sub_session_id)
-        return True
-
-    def scan_stale_subagent_zombies(self, ttl_seconds: float) -> List[str]:
-        """终态 sub zombie 在 `sub_completed_at`（或 created_at）后超过 ttl_seconds 的 session_id 列表。"""
-        if ttl_seconds <= 0:
-            return []
-        now = time.time()
-        stale: List[str] = []
-        for sid, entry in self._zombies.items():
-            if not sid.startswith("sub:"):
-                continue
-            st = entry.sub_status
-            if st not in ("completed", "failed", "cancelled"):
-                continue
-            base_ts = (
-                entry.sub_completed_at
-                if entry.sub_completed_at is not None
-                else entry.created_at
-            )
-            if now - float(base_ts) > ttl_seconds:
-                stale.append(sid)
-        return stale
-
-    def reap_zombie(self, session_id: str) -> None:
-        if session_id.startswith("sub:"):
-            self.discard_pending_subagent_lifecycle_inject(session_id)
-            try:
-                from agent_core.agent.workspace_paths import (
-                    remove_subagent_workspace_trees,
-                )
-
-                remove_subagent_workspace_trees(self._config.command_tools, session_id)
-            except Exception as exc:
-                logger.warning(
-                    "CorePool.reap_zombie: subagent workspace cleanup failed session_id=%s: %s",
-                    session_id,
-                    exc,
-                    extra={"session_id": session_id},
-                )
-        self._zombies.pop(session_id, None)
-        if session_id.startswith("sub:"):
-            self._reaped_subagent_at[session_id] = time.time()
-            self._parent_got_terminal_via_wait_tool.discard(session_id)
-
-    def was_subagent_reaped_in_process(
-        self, session_id: str, *, max_age_seconds: float = 604800.0
-    ) -> bool:
-        """本 CorePool 进程内是否曾对该 sub session 成功执行过 reap_zombie（未过期）。"""
-        ts = self._reaped_subagent_at.get(session_id)
-        if ts is None:
-            return False
-        if time.time() - ts > max_age_seconds:
-            self._reaped_subagent_at.pop(session_id, None)
-            return False
-        return True
+        return session_id in self._pool
 
     async def restore_from_checkpoints(self) -> int:
         """
@@ -1521,17 +1069,7 @@ class CorePool:
                         memory_owner_dir = str(found_owner_dir)
 
         if profile is None:
-            # sub:* 会话必须与 register_sub / _run_subagent_task 一致使用 default_sub，
-            # 否则 subagent 源会被 default_full 误判为 mode=full（工具全开），破坏 P2P 协议。
-            if (session_id or "").startswith("sub:"):
-                subagent_id = session_id[4:]
-                profile = _CoreProfile.default_sub(
-                    allowed_tools=None,
-                    frontend_id="subagent",
-                    dialog_window_id=subagent_id,
-                    tools_config=self._config.tools,
-                )
-            elif source in ("cli", "feishu"):
+            if source in ("cli", "feishu"):
                 profile = _CoreProfile.full_from_config(
                     self._config,
                     frontend_id=source,
@@ -1977,190 +1515,3 @@ class CorePool:
             if session_id not in self._locks:
                 self._locks[session_id] = asyncio.Lock()
             return self._locks[session_id]
-
-    @staticmethod
-    def _subagent_id(session_id: str) -> str:
-        return session_id[4:] if session_id.startswith("sub:") else session_id
-
-    def _strip_entry_for_zombie(self, entry: CoreEntry) -> CoreEntry:
-        zombie = replace(entry, agent=None)
-        zombie.bg_task = None
-        zombie.last_active_ts = time.monotonic()
-        return zombie
-
-    def _archive_child_thread(self, entry: CoreEntry) -> None:
-        child_id = (getattr(entry, "child_thread_id", None) or "").strip()
-        parent = (entry.parent_session_id or "").strip()
-        if not child_id or not parent:
-            return
-        try:
-            from system.automation.thread_session import (
-                parse_thread_session_id,
-                resolve_thread_store,
-            )
-
-            parsed = parse_thread_session_id(parent)
-            if parsed is None:
-                return
-            store = resolve_thread_store(parsed[0])
-            if store is None:
-                return
-            store.archive_thread(child_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "CorePool: archive child thread failed child=%s parent=%s: %s",
-                child_id,
-                parent,
-                exc,
-            )
-
-    def _inject_to_parent(
-        self, session_id: str, entry: CoreEntry, content: str
-    ) -> None:
-        from agent_core.kernel_interface.action import AgentMessage, KernelRequest
-        from system.automation.thread_session import (
-            deliver_thread_inbox,
-            is_thread_session,
-            wake_thread_inbox_if_pending,
-        )
-
-        parent_session_id = (entry.parent_session_id or "").strip()
-        if not parent_session_id:
-            logger.error(
-                "CorePool: parent_session_id is empty for session_id=%s — inject_turn aborted",
-                session_id,
-                extra={"session_id": session_id},
-            )
-            return
-        if session_id.startswith("sub:") and self.was_subagent_reaped_in_process(
-            session_id
-        ):
-            logger.info(
-                "CorePool: skip inject_to_parent (child already reaped) session_id=%s parent_session_id=%s",
-                session_id,
-                parent_session_id,
-                extra={
-                    "session_id": session_id,
-                    "parent_session_id": parent_session_id,
-                },
-            )
-            return
-        msg_type = "task" if entry.sub_status == "completed" else "notify"
-        message_id = str(__import__("uuid").uuid4())
-        agent_msg = AgentMessage(
-            message_id=message_id,
-            sender_session=session_id,
-            receiver_session=parent_session_id,
-            message_type=msg_type,
-            subagent_id=self._subagent_id(session_id),
-        )
-        if is_thread_session(parent_session_id):
-            inbox_ok = deliver_thread_inbox(
-                parent_session_id,
-                kind="subagent",
-                payload={
-                    "message_id": message_id,
-                    "sender_session": session_id,
-                    "message_type": msg_type,
-                    "subagent_id": self._subagent_id(session_id),
-                    "status": entry.sub_status,
-                    "text": content,
-                },
-                wake=True,
-                dedupe_key=f"subagent:{message_id}",
-                text=content,
-            )
-            if inbox_ok:
-                # Inbox is the only copy of the body. A short wake turn lets
-                # prepare_turn render it once. Busy parents are woken at
-                # post-commit by ThreadCoordinator.
-                parent_entry = self.get_entry(parent_session_id)
-                chat_hint = (
-                    getattr(parent_entry, "feishu_chat_id", None)
-                    if parent_entry is not None
-                    else None
-                ) or getattr(entry, "feishu_chat_id", None)
-                wake_thread_inbox_if_pending(
-                    parent_session_id,
-                    scheduler=self._scheduler,
-                    core_pool=self,
-                    chat_id_hint=chat_hint,
-                )
-                logger.info(
-                    "CorePool: thread inbox for parent session_id=%s parent=%s",
-                    session_id,
-                    parent_session_id,
-                )
-                return
-
-        if self._scheduler is None:
-            logger.warning(
-                "CorePool: scheduler not set, cannot inject_turn session_id=%s parent_session_id=%s",
-                session_id,
-                entry.parent_session_id,
-                extra={
-                    "session_id": session_id,
-                    "parent_session_id": entry.parent_session_id,
-                },
-            )
-            return
-        inject_md: Dict[str, Any] = {METADATA_KEY_AGENT_MESSAGE: agent_msg}
-        # 飞书父会话：inject_turn 侧流式卡片 + 工具 trace（与 FeishuIPCBridge 主路径一致）
-        if parent_session_id.startswith("feishu:"):
-            try:
-                from frontend.feishu.feishu_turn_hooks import (
-                    FeishuTurnHooksController,
-                    resolve_feishu_chat_id_for_session,
-                )
-
-                chat_id = resolve_feishu_chat_id_for_session(
-                    parent_session_id, core_pool=self
-                )
-                if chat_id:
-                    ctrl = FeishuTurnHooksController(
-                        chat_id=chat_id,
-                        markdown_header_title="回复",
-                    )
-                    inject_md["_hooks"] = ctrl.hooks
-                    inject_md["_feishu_hook_ctx"] = ctrl
-                    inject_md["feishu_chat_id"] = chat_id
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "CorePool: feishu inject hooks skipped parent=%s: %s",
-                    parent_session_id,
-                    exc,
-                )
-        request = KernelRequest.create(
-            text=content,
-            session_id=parent_session_id,
-            frontend_id="subagent",
-            priority=-1,
-            metadata=inject_md,
-        )
-        logger.info(
-            "CorePool: inject_to_parent message_id=%s session_id=%s parent_session_id=%s message_type=%s content_len=%s",
-            message_id[:8],
-            session_id,
-            parent_session_id,
-            msg_type,
-            len(content),
-            extra={
-                "session_id": session_id,
-                "parent_session_id": parent_session_id,
-                "message_id": message_id,
-                "message_type": msg_type,
-            },
-        )
-        try:
-            self._scheduler.inject_turn(request)
-        except Exception as exc:
-            logger.warning(
-                "CorePool: inject_turn failed session_id=%s parent_session_id=%s error=%s",
-                session_id,
-                parent_session_id,
-                exc,
-                extra={
-                    "session_id": session_id,
-                    "parent_session_id": parent_session_id,
-                },
-            )

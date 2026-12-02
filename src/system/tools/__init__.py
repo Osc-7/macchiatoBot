@@ -99,7 +99,6 @@ from .subagent_tools import (
     CreateSubagentTool,
     GetSubagentStatusTool,
     ListAgentsTool,
-    ReapSubagentTool,
     ReplyToMessageTool,
     SendMessageToAgentTool,
     WaitForAgentMessageTool,
@@ -308,26 +307,15 @@ def _build_subagent_tools(
     mode = getattr(profile, "mode", "full") if profile else "full"
 
     if mode == "sub":
-        tools.append(_LazySchedulerSendMessageTool(core_pool))
-        tools.append(_LazySchedulerReplyToMessageTool(core_pool))
+        tools.append(SendMessageToAgentTool(core_pool=core_pool))
+        tools.append(ReplyToMessageTool(core_pool=core_pool))
         tools.append(ListAgentsTool(core_pool=core_pool))
     else:
-        tools.append(
-            CreateSubagentTool(
-                core_pool=core_pool,
-                scheduler=_SchedulerProxy(core_pool),
-            )
-        )
-        tools.append(
-            CreateParallelSubagentsTool(
-                core_pool=core_pool,
-                scheduler=_SchedulerProxy(core_pool),
-            )
-        )
-        tools.append(_LazySchedulerSendMessageTool(core_pool))
-        tools.append(_LazySchedulerReplyToMessageTool(core_pool))
+        tools.append(CreateSubagentTool(core_pool=core_pool))
+        tools.append(CreateParallelSubagentsTool(core_pool=core_pool))
+        tools.append(SendMessageToAgentTool(core_pool=core_pool))
+        tools.append(ReplyToMessageTool(core_pool=core_pool))
         tools.append(GetSubagentStatusTool(core_pool=core_pool))
-        tools.append(ReapSubagentTool(core_pool=core_pool))
         tools.append(CancelSubagentTool(core_pool=core_pool))
         tools.append(ListAgentsTool(core_pool=core_pool))
         tools.append(WaitSubagentTool(core_pool=core_pool))
@@ -336,79 +324,6 @@ def _build_subagent_tools(
     tools.append(WaitForAgentMessageTool(core_pool=core_pool))
 
     return tools
-
-
-class _SchedulerProxy:
-    def __init__(self, core_pool: "CorePool") -> None:
-        self._core_pool = core_pool
-
-    def inject_turn(self, request) -> None:  # type: ignore[override]
-        s = self._core_pool._scheduler
-        if s is None:
-            raise RuntimeError("KernelScheduler not yet bound to CorePool")
-        s.inject_turn(request)
-
-    async def submit(self, request):  # type: ignore[override]
-        s = self._core_pool._scheduler
-        if s is None:
-            raise RuntimeError("KernelScheduler not yet bound to CorePool")
-        return await s.submit(request)
-
-    async def wait_result(self, request_id: str, timeout_seconds: float | None = None):  # type: ignore[override]
-        s = self._core_pool._scheduler
-        if s is None:
-            raise RuntimeError("KernelScheduler not yet bound to CorePool")
-        return await s.wait_result(request_id, timeout_seconds=timeout_seconds)
-
-
-class _LazySchedulerSendMessageTool(SendMessageToAgentTool):
-    def __init__(self, core_pool: "CorePool") -> None:
-        self._core_pool = core_pool
-
-    @property
-    def _scheduler(self):  # type: ignore[override]
-        s = self._core_pool._scheduler
-        if s is None:
-            raise RuntimeError("KernelScheduler not yet bound to CorePool")
-        return s
-
-    def _extra_target_validation(self, target_session_id: str):
-        if target_session_id.startswith("sub:") and self._core_pool.was_subagent_reaped_in_process(
-            target_session_id
-        ):
-            return ToolResult(
-                success=False,
-                message=(
-                    f"目标子会话 {target_session_id} 已在本次 Kernel 进程中 reap，"
-                    "无法再投递 P2P"
-                ),
-                error="TARGET_SUBAGENT_REAPED",
-            )
-        return None
-
-    def _check_sender_cancelled(self, sender_session_id: str):
-        if not sender_session_id.startswith("sub:"):
-            return None
-        entry = self._core_pool.get_sub_info(sender_session_id)
-        if entry is not None and entry.sub_status == "cancelled":
-            return ToolResult(
-                success=False,
-                message="子 Agent 已被取消，无法发送消息",
-                error="SUBAGENT_CANCELLED",
-            )
-        return None
-
-
-class _LazySchedulerReplyToMessageTool(ReplyToMessageTool):
-    def __init__(self, core_pool: "CorePool") -> None:
-        self._core_pool = core_pool
-
-    @property
-    def _scheduler(self):  # type: ignore[override]
-        s = self._core_pool._scheduler
-        if s is None:
-            raise RuntimeError("KernelScheduler not yet bound to CorePool")
-        return s
 
 
 def build_tool_registry(

@@ -67,7 +67,6 @@ class CoreInfo:
     memory_enabled: bool
     parent_session_id: Optional[str] = None
     lifecycle: str = "running"
-    in_zombie: bool = False
     task_description: Optional[str] = None
 
 
@@ -80,7 +79,7 @@ class SystemStatus:
     queue_depth: int
     inflight_tasks: int
     uptime_seconds: float
-    zombie_cores: int = 0
+    active_subagents: int = 0
 
 
 @dataclass
@@ -103,11 +102,7 @@ class SessionDetail:
     log_file: Optional[str]
     parent_session_id: Optional[str] = None
     lifecycle: str = "running"
-    in_zombie: bool = False
     task_description: Optional[str] = None
-    completed_at: Optional[float] = None
-    sub_error: Optional[str] = None
-    sub_result_preview: Optional[str] = None
 
 
 class KernelTerminal:
@@ -140,34 +135,28 @@ class KernelTerminal:
     # ── 查询类：只读，不改变系统状态 ────────────────────────────
 
     def ps(self) -> List[CoreInfo]:
-        """
-        列出完整进程表（类比 ps aux）。
-
-        数据源：CorePool 中所有活跃 Core + zombie 子进程。
-        """
+        """列出当前活跃进程表（类比 ps aux）。"""
         result: List[CoreInfo] = []
-        for session_id, entry in self._pool.list_entries(include_zombies=True):
+        for session_id, entry in self._pool.list_entries():
             result.append(self._build_core_info(session_id, entry))
         return result
 
     def top(self) -> SystemStatus:
-        """
-        系统概览（类比 top / htop）。
-
-        返回：活跃 Core 数、队列深度、inflight 任务数、uptime。
-        """
+        """系统概览（类比 top / htop）。"""
         active = len(self._pool._pool)
         max_cores = self._pool._max_sessions
         queue_depth = self._scheduler.queue_size
         inflight = self._scheduler.active_task_count
         uptime = time.monotonic() - self._boot_time
+        mgr = getattr(self._pool, "_subagent_manager", None)
+        active_subs = len(mgr.list_live_runs()) if mgr is not None else 0
         return SystemStatus(
             active_cores=active,
             max_cores=max_cores,
             queue_depth=queue_depth,
             inflight_tasks=inflight,
             uptime_seconds=uptime,
-            zombie_cores=self._pool.zombie_count(),
+            active_subagents=active_subs,
         )
 
     def inspect(self, session_id: str) -> SessionDetail:
@@ -241,7 +230,6 @@ class KernelTerminal:
             if fp is not None:
                 log_file = str(fp)
 
-        in_zombie = self._pool.is_zombie(session_id)
         return SessionDetail(
             session_id=session_id,
             source=source,
@@ -258,12 +246,8 @@ class KernelTerminal:
             has_checkpoint=has_checkpoint,
             log_file=log_file,
             parent_session_id=entry.parent_session_id,
-            lifecycle=self._entry_lifecycle(entry, in_zombie=in_zombie),
-            in_zombie=in_zombie,
+            lifecycle="running",
             task_description=entry.task_description,
-            completed_at=entry.sub_completed_at,
-            sub_error=entry.sub_error,
-            sub_result_preview=((entry.sub_result or "")[:500] + ("..." if len(entry.sub_result or "") > 500 else "")) if entry.sub_result is not None else None,
         )
 
     def queue(self) -> Dict[str, Any]:
@@ -296,7 +280,6 @@ class KernelTerminal:
                     total_tokens = int(usage.get("total_tokens", 0))
             except Exception:
                 pass
-        in_zombie = self._pool.is_zombie(session_id)
         return CoreInfo(
             session_id=session_id,
             source=source,
@@ -309,8 +292,7 @@ class KernelTerminal:
             total_tokens=total_tokens,
             memory_enabled=getattr(entry.profile, "memory_enabled", True),
             parent_session_id=entry.parent_session_id,
-            lifecycle=self._entry_lifecycle(entry, in_zombie=in_zombie),
-            in_zombie=in_zombie,
+            lifecycle="running",
             task_description=entry.task_description,
         )
 
@@ -341,12 +323,6 @@ class KernelTerminal:
             except Exception:
                 return 0
         return 0
-
-    @staticmethod
-    def _entry_lifecycle(entry: Any, *, in_zombie: bool) -> str:
-        if entry.sub_status:
-            return "zombie" if in_zombie else entry.sub_status
-        return "zombie" if in_zombie else "running"
 
     def automation_tracked_jobs(self) -> Dict[str, Any]:
         """

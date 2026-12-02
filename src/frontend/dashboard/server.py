@@ -202,7 +202,7 @@ def _format_console_top(data: Dict[str, Any]) -> str:
             f"  active cores     {data.get('active_cores', 0)} / {data.get('max_cores', 0)}",
             f"  queue depth      {data.get('queue_depth', 0)}",
             f"  inflight tasks   {data.get('inflight_tasks', 0)}",
-            f"  zombie cores     {data.get('zombie_cores', 0)}",
+            f"  active subagents {data.get('active_subagents', 0)}",
             f"  uptime           {uptime:.0f}s ({uptime / 60:.1f}m)",
         ]
     )
@@ -330,10 +330,6 @@ def _format_console_inspect(data: Dict[str, Any]) -> str:
         "log_file": "Log file",
         "parent_session_id": "Parent session",
         "task_description": "Task",
-        "completed_at": "Completed at",
-        "sub_error": "Sub-agent error",
-        "sub_result_preview": "Sub-agent result",
-        "in_zombie": "Zombie",
     }
 
     def _fmt_scalar(key: str, value: Any) -> str:

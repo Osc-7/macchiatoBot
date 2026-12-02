@@ -160,81 +160,11 @@ async def _notify_request_error(err_info: Any, *, request: Any, session_id: str)
         logger.warning("KernelScheduler: 错误上报失败: %s", exc)
 
 
-# 子任务完成/失败通知：CorePool._inject_to_parent 使用此前端标签（与 P2P 的 agent_msg 区分）
-_SUBAGENT_LIFECYCLE_FRONTEND_ID = "subagent"
-
-# 与 CorePool._inject_to_parent 生成的通知首行一致（信封缺失时仍可从正文解析子 id）
-_SUBAGENT_LIFECYCLE_LINE_RE = re.compile(
-    r"^\[子任务 (?P<sub_id>[0-9a-fA-F\-]+) (完成|失败)\]",
-    re.MULTILINE,
-)
-
-
-def _child_sub_session_from_subagent_lifecycle_request(
-    request: KernelRequest,
-) -> Optional[str]:
-    """从生命周期 inject 解析 sub:… 子会话 id（兼容 AgentMessage / dict / 正文前缀）。"""
-    md = request.metadata if isinstance(request.metadata, dict) else {}
-    raw = md.get(METADATA_KEY_AGENT_MESSAGE)
-    if raw is not None:
-        from agent_core.kernel_interface.action import AgentMessage
-
-        if isinstance(raw, AgentMessage):
-            sender = (raw.sender_session or "").strip()
-            if sender.startswith("sub:"):
-                return sender
-            sid = (raw.subagent_id or "").strip()
-            if sid:
-                return f"sub:{sid}"
-            return None
-        if isinstance(raw, Mapping):
-            sender = str(raw.get("sender_session") or "").strip()
-            if sender.startswith("sub:"):
-                return sender
-            sid = str(raw.get("subagent_id") or "").strip()
-            if sid:
-                return f"sub:{sid}"
-            return None
-        sender = str(getattr(raw, "sender_session", "") or "").strip()
-        if sender.startswith("sub:"):
-            return sender
-        sid = str(getattr(raw, "subagent_id", "") or "").strip()
-        if sid:
-            return f"sub:{sid}"
-        return None
-    text = request.text or ""
-    m = _SUBAGENT_LIFECYCLE_LINE_RE.match(text.strip())
-    if m:
-        return f"sub:{m.group('sub_id').strip()}"
-    return None
-
-
-def _should_suppress_reaped_subagent_parent_notify(
-    request: KernelRequest, core_pool: "CorePool"
-) -> bool:
-    """丢弃父侧 lifecycle inject：子已 reap，或父已通过 wait_subagent 拿到终态（含子先完成、wait 瞬时返回）。"""
-    _fi = (request.frontend_id or "").strip()
-    if _fi != _SUBAGENT_LIFECYCLE_FRONTEND_ID:
-        return False
-    child_sid = _child_sub_session_from_subagent_lifecycle_request(request)
-    if not child_sid or not child_sid.startswith("sub:"):
-        return False
-    wait_ok = core_pool.should_suppress_lifecycle_inject_after_wait_tool(child_sid)
-    reaped_ok = bool(core_pool.was_subagent_reaped_in_process(child_sid))
-    if wait_ok:
-        return True
-    return reaped_ok
-
-
 def _infer_memory_owner_from_session_id(session_id: str) -> tuple[str, str]:
     """从 session_id 推断记忆命名空间 (mem_source, mem_user_id)。
 
     P2P 工具使用 KernelRequest.frontend_id=P2P_REQUEST_FRONTEND_TAG 仅作投递标签，不得作为
     CoreProfile / CoreLifecycleLogger 的 source；此时用 session_id 反推真实 owner。
-    与 CorePool.register_sub(default_sub: frontend_id=subagent, dialog_window_id=uuid) 对齐。
-
-    飞书 session_id 形如 ``feishu:user:{open_id}`` 或 ``feishu:user:{open_id}:{ts}``；
-    记忆 user_id 取 open_id/chat_id，不含 ``user:`` 前缀与时间戳后缀。
     """
     sid = (session_id or "").strip()
     if sid.startswith("thread:"):
@@ -242,9 +172,8 @@ def _infer_memory_owner_from_session_id(session_id: str) -> tuple[str, str]:
 
         parsed = parse_thread_session_id(sid)
         if parsed is not None:
-            return "principal", parsed[0]
-    if sid.startswith("sub:"):
-        return "subagent", sid[4:]
+            ns = "space" if parsed[0].startswith("s_") else "principal"
+            return ns, parsed[0]
     if sid.startswith("feishu:"):
         rest = sid[7:]
         parts = rest.split(":")
@@ -359,8 +288,6 @@ class KernelScheduler:
         self._queued_by_session: Dict[str, int] = defaultdict(int)
         # send_message_to_agent(require_reply=True) 注册的等待：message_id -> Future[{content, source}]
         self._p2p_reply_waiters: Dict[str, "asyncio.Future[Dict[str, Any]]"] = {}
-        # wait_subagent：sub_session_id -> Future[终态信息]
-        self._subagent_terminal_waiters: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         # wait_for_agent_message：接收方 session_id -> Future[P2P 载荷]
         self._agent_inbox_waiters: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
 
@@ -513,61 +440,6 @@ class KernelScheduler:
                 fut.cancel()
         self._p2p_reply_waiters.clear()
 
-    def _subagent_terminal_result_dict(self, sub_session_id: str) -> Dict[str, Any]:
-        entry = self._core_pool.get_sub_info(sub_session_id)
-        sid = (
-            sub_session_id[4:] if sub_session_id.startswith("sub:") else sub_session_id
-        )
-        if entry is None:
-            return {
-                "status": "unknown",
-                "subagent_id": sid,
-                "sub_session_id": sub_session_id,
-            }
-        out: Dict[str, Any] = {
-            "status": entry.sub_status,
-            "subagent_id": sid,
-            "sub_session_id": sub_session_id,
-        }
-        if entry.sub_result is not None:
-            out["result"] = entry.sub_result
-        if entry.sub_error is not None:
-            out["error"] = entry.sub_error
-        return out
-
-    def register_subagent_terminal_waiter(
-        self, sub_session_id: str
-    ) -> asyncio.Future[Dict[str, Any]]:
-        """父会话 wait_subagent：阻塞直至子进入终态（或已终态则立即完成）。"""
-        loop = asyncio.get_running_loop()
-        entry = self._core_pool.get_sub_info(sub_session_id)
-        if entry and entry.sub_status in ("completed", "failed", "cancelled"):
-            fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
-            fut.set_result(self._subagent_terminal_result_dict(sub_session_id))
-            return fut
-        old = self._subagent_terminal_waiters.get(sub_session_id)
-        if old is not None and not old.done():
-            old.cancel()
-        fut = loop.create_future()
-        self._subagent_terminal_waiters[sub_session_id] = fut
-        return fut
-
-    def peek_subagent_terminal_status(self, sub_session_id: str) -> Dict[str, Any]:
-        """只读快照（不注册 waiter），供 wait_subagent(wnohang=True) 等使用。"""
-        return self._subagent_terminal_result_dict(sub_session_id)
-
-    def notify_subagent_terminal_waiter(self, sub_session_id: str) -> bool:
-        """子终态更新后唤醒 wait_subagent（在 inject 父通知之前调用）。
-
-        Returns:
-            True 若本调用唤醒了阻塞中的 wait_subagent（父已通过工具拿到终态，无需再 inject 生命周期文案）。
-        """
-        fut = self._subagent_terminal_waiters.pop(sub_session_id, None)
-        if fut is None or fut.done():
-            return False
-        fut.set_result(self._subagent_terminal_result_dict(sub_session_id))
-        return True
-
     def register_agent_inbox_waiter(
         self, session_id: str
     ) -> asyncio.Future[Dict[str, Any]]:
@@ -608,10 +480,6 @@ class KernelScheduler:
         )
 
     def _cancel_subagent_and_inbox_waiters(self) -> None:
-        for fut in list(self._subagent_terminal_waiters.values()):
-            if not fut.done():
-                fut.cancel()
-        self._subagent_terminal_waiters.clear()
         for fut in list(self._agent_inbox_waiters.values()):
             if not fut.done():
                 fut.cancel()
@@ -851,30 +719,6 @@ class KernelScheduler:
             except asyncio.CancelledError:
                 break
             await self._evict_expired()
-            await self._reap_stale_sub_zombies()
-
-    async def _reap_stale_sub_zombies(self) -> None:
-        """终态 sub zombie 超过配置 TTL 时由系统 reap_zombie（兜底）。"""
-        cfg = getattr(self._core_pool, "_config", None)
-        agent_cfg = getattr(cfg, "agent", None) if cfg is not None else None
-        ttl = getattr(agent_cfg, "subagent_zombie_ttl_seconds", None)
-        if ttl is None or float(ttl) <= 0:
-            return
-        stale = self._core_pool.scan_stale_subagent_zombies(float(ttl))
-        for sid in stale:
-            try:
-                self._core_pool.reap_zombie(sid)
-                logger.info(
-                    "KernelScheduler: system reap stale sub zombie session_id=%s (ttl=%ss)",
-                    sid,
-                    ttl,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "KernelScheduler: system reap_zombie failed session_id=%s: %s",
-                    sid,
-                    exc,
-                )
 
     async def _evict_expired(self) -> None:
         """扫描并驱逐所有超时 session。"""
@@ -930,25 +774,6 @@ class KernelScheduler:
             # 兜底：无 inflight 且无排队时清除 stale cancel 标记。
             # 不用 _session_active_tasks——skip 型 task 自身仍在 set 里且未 done。
             self._maybe_clear_cancelled(session_id)
-            self._finalize_agent_wake_delivery(request, confirmed=False)
-            return
-
-        if _should_suppress_reaped_subagent_parent_notify(request, self._core_pool):
-            child_sid = (
-                _child_sub_session_from_subagent_lifecycle_request(request) or ""
-            )
-            logger.info(
-                "KernelScheduler: suppress subagent lifecycle inject (child already reaped) "
-                "parent_session_id=%s child_session_id=%s request_id=%s",
-                session_id,
-                child_sid,
-                request.request_id[:8],
-                extra={
-                    "parent_session_id": session_id,
-                    "child_session_id": child_sid,
-                    "request_id": request.request_id,
-                },
-            )
             self._finalize_agent_wake_delivery(request, confirmed=False)
             return
 
@@ -1114,11 +939,21 @@ class KernelScheduler:
 
                     # Core 级生命周期日志接入（在 prepare_turn 之前注入，确保用户消息被记录）
                     entry = self._core_pool.get_live_entry(session_id)
-                    # 飞书 chat_id：供私聊 inject_turn 与工具 execution_context
+                    # 飞书 chat_id 与子 Thread 元数据：供工具 execution_context 与 terminal.ps
                     if isinstance(request.metadata, dict) and entry is not None:
                         fcid = str(request.metadata.get("feishu_chat_id") or "").strip()
                         if fcid:
                             entry.feishu_chat_id = fcid
+                        sub_parent = str(
+                            request.metadata.get("_subagent_parent_session_id") or ""
+                        ).strip()
+                        if sub_parent:
+                            entry.parent_session_id = sub_parent
+                        sub_task = str(
+                            request.metadata.get("_subagent_task_description") or ""
+                        ).strip()
+                        if sub_task:
+                            entry.task_description = sub_task
                     if entry is not None:
                         setattr(
                             agent,
@@ -1445,19 +1280,8 @@ class KernelScheduler:
                 self._inflight_sessions[session_id] = remaining
             else:
                 self._inflight_sessions.pop(session_id, None)
-            # 仅当该 session 已无任何已派发的 _run_and_route 在途时 flush（含队列里排在后面的任务）
+            # 仅当该 session 已无任何已派发的 _run_and_route 在途时 flush
             if remaining == 0:
-                try:
-                    self._core_pool.flush_pending_subagent_lifecycle_for_parent(
-                        session_id
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        "KernelScheduler: flush_pending_subagent_lifecycle_for_parent failed "
-                        "session_id=%s: %s",
-                        session_id,
-                        exc,
-                    )
                 try:
                     from agent_core.tools.bash_job_notify import (
                         flush_pending_for_session,

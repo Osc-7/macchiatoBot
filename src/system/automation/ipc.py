@@ -780,6 +780,20 @@ class AutomationIPCServer:
                 )
                 Path(memory_dir).mkdir(parents=True, exist_ok=True)
                 store = ThreadStore(str(Path(memory_dir) / "threads.db"), ref)
+                try:
+                    pool = getattr(
+                        getattr(self._gateway, "_kernel_scheduler", None),
+                        "core_pool",
+                        None,
+                    )
+                    if pool is not None:
+                        pool.subagent_manager.recover_orphaned_runs(store)
+                except Exception:
+                    logger.debug(
+                        "ipc: recover_orphaned_runs skipped owner=%s",
+                        ref,
+                        exc_info=True,
+                    )
                 self._thread_stores[ref] = store
                 return store
 

@@ -529,6 +529,28 @@ class AgentEndpoint:
         self.note_online(auth, thread.thread_id)
         return thread.thread_id
 
+    def fork_thread(
+        self,
+        auth: AuthContext,
+        source_thread_id: str,
+        *,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        store = self._store_for(auth.owner_ref)
+        src_id = (source_thread_id or "").strip() or self.active_thread(auth) or ""
+        if not src_id:
+            raise ValueError("source_thread_id 不能为空")
+        self._require_owned_thread(store, src_id)
+        child = store.fork_thread(src_id, title=title)
+        self._set_override(auth, child.thread_id)
+        self.note_online(auth, child.thread_id)
+        return {
+            "thread_id": child.thread_id,
+            "parent_thread_id": src_id,
+            "title": child.title,
+            "head_seq": child.head_seq,
+        }
+
     def list_threads(self, auth: AuthContext, limit: int = 20) -> list[dict[str, Any]]:
         store = self._store_for(auth.owner_ref)
         current = self.active_thread(auth)
@@ -670,11 +692,15 @@ class AgentEndpoint:
         return f"thread:{auth.owner_ref}:{thread_id}"
 
     def delete_thread(self, auth: AuthContext, thread_id: str) -> bool:
-        """Archive a thread and clear endpoint override / active pointer if needed."""
-        store = self._store_for(auth.owner_ref)
+        """Archive a non-active thread and clear endpoint override / active pointer if needed."""
         current = self.active_thread(auth)
         if current and current == thread_id:
             return False
+        return self.archive_thread(auth, thread_id)
+
+    def archive_thread(self, auth: AuthContext, thread_id: str) -> bool:
+        """Archive any owned thread (including the currently active one) and update pointers."""
+        store = self._store_for(auth.owner_ref)
         ok = store.archive_thread(thread_id)
         if ok:
             override = self._get_override(auth)

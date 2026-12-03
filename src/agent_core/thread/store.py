@@ -546,6 +546,100 @@ class ThreadStore:
             )
             return int(cur.rowcount or 0) > 0
 
+    def fork_thread(
+        self,
+        source_thread_id: str,
+        *,
+        title: str | None = None,
+    ) -> ThreadMeta:
+        """Clone an owned Thread's events, checkpoints, and metadata into a new chat Thread."""
+        now = _now()
+        new_id = f"t_{uuid.uuid4().hex}"
+        with self._write() as cur:
+            src = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+                (source_thread_id, self.owner_ref),
+            ).fetchone()
+            if src is None:
+                raise KeyError(f"thread 不存在: {source_thread_id}")
+            new_title = (
+                str(title).strip()
+                if title is not None and str(title).strip()
+                else (str(src["title"]).strip() if src["title"] else None)
+            )
+            cur.execute(
+                """
+                INSERT INTO threads(
+                    thread_id, owner_ref, kind, parent_thread_id, title,
+                    head_seq, last_turn_id, status, legacy_session_id,
+                    meta_json, approvals_reviewer, approval_bypass,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'chat', ?, ?, ?, ?, 'open', NULL, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id,
+                    self.owner_ref,
+                    source_thread_id,
+                    new_title,
+                    int(src["head_seq"] or 0),
+                    int(src["last_turn_id"] or 0),
+                    str(src["meta_json"] or "{}"),
+                    src["approvals_reviewer"],
+                    src["approval_bypass"],
+                    now,
+                    now,
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO events(
+                    thread_id, seq, turn_id, kind, role, text, payload,
+                    channel_id, endpoint_id, author_ref, created_at
+                )
+                SELECT
+                    ?, seq, turn_id, kind, role, text, payload,
+                    channel_id, endpoint_id, author_ref, created_at
+                FROM events
+                WHERE thread_id=?
+                ORDER BY seq ASC
+                """,
+                (new_id, source_thread_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO events_fts(
+                    text, thread_id, event_seq, created_at, channel_id, role, kind
+                )
+                SELECT
+                    text, thread_id, seq, created_at, channel_id, role, kind
+                FROM events
+                WHERE thread_id=?
+                """,
+                (new_id,),
+            )
+            ckpt_rows = cur.execute(
+                "SELECT upto_seq, payload, created_at FROM checkpoints WHERE thread_id=? ORDER BY upto_seq ASC",
+                (source_thread_id,),
+            ).fetchall()
+            for ckpt_row in ckpt_rows:
+                try:
+                    ckpt_data = json.loads(str(ckpt_row["payload"] or "{}"))
+                    if isinstance(ckpt_data, dict):
+                        ckpt_data["thread_id"] = new_id
+                        ckpt_blob = _json(ckpt_data)
+                    else:
+                        ckpt_blob = str(ckpt_row["payload"] or "{}")
+                except Exception:
+                    ckpt_blob = str(ckpt_row["payload"] or "{}")
+                cur.execute(
+                    "INSERT INTO checkpoints(thread_id, upto_seq, payload, created_at) VALUES (?, ?, ?, ?)",
+                    (new_id, int(ckpt_row["upto_seq"]), ckpt_blob, str(ckpt_row["created_at"])),
+                )
+            row = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=?", (new_id,)
+            ).fetchone()
+        return self._thread(row)
+
     def enqueue_turn(
         self,
         thread_id: str,

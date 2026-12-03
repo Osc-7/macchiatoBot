@@ -8,8 +8,9 @@
  * 取消靠断开连接：daemon 侧有补丁，socket 一断就 cancel 回合
  * （`patch_turn_cancel.py`，见 ops.md §7-5）。
  */
+import { createHash } from "node:crypto";
 import net from "node:net";
-import { getPinnedThread, setPinnedThread } from "./config.js";
+import { clearPinnedThread, getPinnedThread, setPinnedThread } from "./config.js";
 
 export class MbotError extends Error {
 	constructor(message, { code = "MBOT_ERROR", info } = {}) {
@@ -315,6 +316,7 @@ export async function authenticateDsh(
 		config,
 		externalId,
 		dshSessionId = "",
+		parentDshSessionId = "",
 		threadId: explicitThreadId = "",
 		threadTitle = "",
 		displayTitle = "",
@@ -351,6 +353,31 @@ export async function authenticateDsh(
 				resolved = "";
 			}
 		}
+		if (!resolved && parentDshSessionId) {
+			/* DSH 前端分叉出的会话：查找父会话对应 Thread 并在 daemon 侧真实 fork（继承上下文与工作区） */
+			try {
+				let parentTid = getPinnedThread(parentDshSessionId);
+				if (!parentTid) {
+					const parentDigest = createHash("sha1").update(String(parentDshSessionId)).digest("hex").slice(0, 12);
+					const parentTitle = `dsh-${parentDigest}`;
+					const listed = await link.request("thread_list", { client_id: clientId, limit: 200 }, { timeoutMs });
+					const threads = Array.isArray(listed?.threads) ? listed.threads : [];
+					const foundParent = threads.find((item) => String(item?.title ?? "") === parentTitle);
+					if (foundParent?.thread_id) parentTid = String(foundParent.thread_id);
+				}
+				if (parentTid) {
+					const initialTitle = String(displayTitle || threadTitle).trim() || threadTitle;
+					const forked = await link.request(
+						"thread_fork",
+						{ client_id: clientId, source_thread_id: parentTid, title: initialTitle },
+						{ timeoutMs },
+					);
+					resolved = String(forked?.thread_id ?? "").trim();
+				}
+			} catch {
+				/* 回退到普通 thread_new */
+			}
+		}
 		if (!resolved && threadTitle) {
 			const listed = await link.request("thread_list", { client_id: clientId, limit: 200 }, { timeoutMs });
 			const threads = Array.isArray(listed?.threads) ? listed.threads : [];
@@ -376,4 +403,40 @@ export async function authenticateDsh(
 	}
 	const kernelSessionId = ownerRef && threadId ? `thread:${ownerRef}:${threadId}` : threadId;
 	return { ownerRef, threadId, kernelSessionId, login };
+}
+
+/** 联动归档：DSH 侧栏归档某个会话时，同步归档其对应的 daemon Thread。 */
+export async function archiveDshSessionThread({ dshSessionId, config, timeoutMs = 10_000 }) {
+	const sid = String(dshSessionId ?? "").trim();
+	if (!sid || config?.canned) return false;
+	const pinned = getPinnedThread(sid);
+	const digest = createHash("sha1").update(sid).digest("hex").slice(0, 12);
+	const fallbackTitle = `dsh-${digest}`;
+	const clientId = `${config.owner || "dsh"}:archive`;
+	let link;
+	try {
+		link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
+		const auth = await authenticateDsh(link, {
+			clientId,
+			config,
+			ensureThread: false,
+			timeoutMs,
+		});
+		let targetTid = pinned;
+		if (!targetTid) {
+			const listed = await link.request("thread_list", { client_id: clientId, limit: 200 }, { timeoutMs });
+			const threads = Array.isArray(listed?.threads) ? listed.threads : [];
+			const found = threads.find((item) => String(item?.title ?? "") === fallbackTitle);
+			if (found?.thread_id) targetTid = String(found.thread_id);
+		}
+		if (!targetTid) return false;
+		const res = await link.request("thread_archive", { client_id: clientId, thread_id: targetTid }, { timeoutMs });
+		clearPinnedThread(sid);
+		DSH_THREAD_CACHE.delete(`${auth.ownerRef}|${sid}`);
+		return Boolean(res?.archived || res?.deleted);
+	} catch {
+		return false;
+	} finally {
+		link?.close();
+	}
 }

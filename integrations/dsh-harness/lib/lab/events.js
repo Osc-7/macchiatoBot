@@ -106,6 +106,15 @@ export async function* toLabEvents(frames) {
 				};
 				break;
 			}
+			case "feishu_ask_user_notify": {
+				/* mbot 发起 ask_user 交互式提问；交给 DSH 的 userQuestions 弹窗卡片 */
+				yield {
+					type: "ask-user",
+					batchId: String(frame.batch_id ?? frame.ask_user_id ?? ""),
+					payload: frame.payload ?? {},
+				};
+				break;
+			}
 			case "keepalive":
 				break;
 			default:

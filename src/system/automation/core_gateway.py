@@ -192,6 +192,166 @@ def _enrich_content_refs_with_context(
     return enriched
 
 
+_TEXT_PREVIEW_SUFFIXES = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".markdown",
+        ".json",
+        ".csv",
+        ".tsv",
+        ".yaml",
+        ".yml",
+        ".xml",
+        ".html",
+        ".htm",
+        ".css",
+        ".py",
+        ".js",
+        ".mjs",
+        ".ts",
+        ".tsx",
+        ".jsx",
+        ".java",
+        ".go",
+        ".rs",
+        ".c",
+        ".cpp",
+        ".h",
+        ".sql",
+        ".sh",
+        ".log",
+        ".ini",
+        ".toml",
+        ".tex",
+    }
+)
+
+
+def _extract_staged_text_preview(path: Path, mime: str, limit: int = 8000) -> str:
+    suffix = path.suffix.lower()
+    mime_l = str(mime or "").strip().lower()
+    is_text = mime_l.startswith("text/") or mime_l in {
+        "application/json",
+        "application/xml",
+        "application/yaml",
+        "application/javascript",
+    }
+    if not is_text and suffix not in _TEXT_PREVIEW_SUFFIXES:
+        return ""
+    try:
+        raw = path.read_bytes()[: limit * 4]
+        text = raw.decode("utf-8", errors="replace").strip()
+        if not text:
+            return ""
+        if len(text) > limit:
+            return f"{text[:limit]}\n...(内容已截断，完整内容请直接读取文件)"
+        return text
+    except Exception:
+        return ""
+
+
+def _stage_content_items_to_workspace(
+    raw_items: List[Any],
+    *,
+    source: str,
+    user_id: str,
+    os_user: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """把带 ``stage_to_workspace`` 标记的预解析附件落盘到 Principal 授权工作区 uploads/dsh。"""
+    import hashlib
+    import mimetypes
+    import os
+    from pathlib import Path
+    import pwd
+    import shutil
+    from agent_core.config import get_config
+    from agent_core.agent.workspace_paths import ensure_workspace_owner_layout
+
+    out: List[Dict[str, Any]] = []
+    uploads_dir: Optional[Path] = None
+    target_uid_gid: Optional[tuple[int, int]] = None
+
+    for raw in raw_items or []:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        should_stage = bool(item.pop("stage_to_workspace", False))
+        src_raw = str(item.get("path") or "").strip()
+        if not should_stage or not src_raw:
+            out.append(item)
+            continue
+
+        src_path = Path(src_raw)
+        if not src_path.is_file():
+            out.append(item)
+            continue
+
+        try:
+            if uploads_dir is None:
+                cfg = get_config()
+                layout = ensure_workspace_owner_layout(
+                    cfg.command_tools,
+                    user_id or "unknown",
+                    source=source or "dsh",
+                    os_user=(os_user or "").strip() or None,
+                )
+                uploads_dir = Path(layout["owner_dir"]) / "uploads" / "dsh"
+                uploads_dir.mkdir(parents=True, exist_ok=True)
+                if (os_user or "").strip():
+                    try:
+                        pw = pwd.getpwnam(os_user.strip())
+                        target_uid_gid = (pw.pw_uid, pw.pw_gid)
+                    except KeyError:
+                        target_uid_gid = None
+                if target_uid_gid is not None:
+                    for p in (uploads_dir.parent, uploads_dir):
+                        try:
+                            os.chown(p, target_uid_gid[0], target_uid_gid[1])
+                        except OSError:
+                            pass
+
+            preferred = Path(str(item.get("name") or src_path.name)).name or "attachment.bin"
+            safe_name = "".join(
+                c if (c.isalnum() or c in "._-+") else "_" for c in preferred
+            ).strip("._") or "attachment.bin"
+            digest = hashlib.sha256(src_path.read_bytes()).hexdigest()[:8]
+            dest_path = uploads_dir / f"{digest}_{safe_name}"
+            shutil.copyfile(src_path, dest_path)
+            try:
+                os.chmod(dest_path, 0o644)
+            except OSError:
+                pass
+            if target_uid_gid is not None:
+                try:
+                    os.chown(dest_path, target_uid_gid[0], target_uid_gid[1])
+                except OSError:
+                    pass
+
+            item["path"] = str(dest_path)
+            item.setdefault("name", preferred)
+            if not str(item.get("mime_type") or "").strip():
+                guessed, _ = mimetypes.guess_type(preferred)
+                item["mime_type"] = guessed or "application/octet-stream"
+            if (
+                item.get("type") == "user_file"
+                and not str(item.get("preview_text") or "").strip()
+            ):
+                preview = _extract_staged_text_preview(
+                    dest_path, str(item.get("mime_type") or "")
+                )
+                if preview:
+                    item["preview_text"] = preview
+        except Exception as exc:
+            logger.warning(
+                "gateway: failed to stage attachment %s into workspace: %s",
+                src_raw,
+                exc,
+            )
+        out.append(item)
+    return out
+
+
 CoreSessionFactory = Callable[[str], CoreSession | Awaitable[CoreSession]]
 
 
@@ -622,13 +782,22 @@ class AutomationCoreGateway:
         if hooks is not None:
             metadata["_hooks"] = hooks
 
-        # 前端可能已 pre-resolved content_items（避免 daemon 缺少对应 resolver）
+        # 前端（如 DSH）上传并预写到临时中转路径的附件：自动落盘到该 Principal 的授权工作区 uploads 目录，
+        # 避免 OS 用户隔离导致 Agent 读不到 ~/.dsh/attachments，并自动为纯文本文件生成预览摘要。
         pre_items = metadata.get("content_items")
         if isinstance(pre_items, list) and pre_items:
             logger.info(
                 "gateway: received pre-resolved content_items count=%d types=%s",
                 len(pre_items),
                 [str(i.get("type")) for i in pre_items[:3]],
+            )
+            metadata["content_items"] = _stage_content_items_to_workspace(
+                pre_items,
+                source=str(metadata.get("source") or self._source or "dsh"),
+                user_id=str(
+                    metadata.get("user_id") or self._owner_id or "unknown"
+                ),
+                os_user=str(metadata.get("_principal_os_user") or "").strip() or None,
             )
 
         # 将 content_refs（飞书 image_key 等）解析为 content_items，供 Scheduler 注入首轮 LLM

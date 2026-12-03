@@ -900,6 +900,22 @@ class AutomationIPCServer:
                 thread_store=store_for(auth.owner_ref),
                 auth_store=self._auth_store,
             )
+            dsh_preset = str(metadata.pop("dsh_permission_preset", "") or "").strip().lower()
+            if (
+                dsh_preset
+                and auth.channel_id != "shuiyuan"
+                and not str(getattr(auth, "author_ref", "") or "").startswith("ext:")
+            ):
+                prof = metadata["_core_profile"]
+                if dsh_preset == "danger-full-access":
+                    prof.approval_bypass_enabled = True
+                elif dsh_preset == "workspace-write":
+                    prof.approval_bypass_enabled = False
+                elif dsh_preset == "read-only":
+                    prof.approval_bypass_enabled = False
+                    deny_set = set(prof.deny_tools or [])
+                    deny_set.update({"write_file", "edit_file", "delete_file", "patch_file"})
+                    prof.deny_tools = sorted(deny_set)
             hooks = metadata.pop("_endpoint_hooks", None)
             commit_sink: list[CommitPayload] = []
             metadata["_thread_commit_sink"] = commit_sink
@@ -1293,6 +1309,8 @@ class AutomationIPCServer:
         if method in {
             "thread_switch",
             "thread_new",
+            "thread_fork",
+            "thread_archive",
             "thread_delete",
             "thread_rename",
             "thread_cancel",
@@ -1357,13 +1375,40 @@ class AutomationIPCServer:
         if method == "thread_new":
             title = params.get("title")
             return {"thread_id": endpoint.new_thread(auth, None if title is None else str(title))}
+        if method == "thread_fork":
+            src_tid = str(
+                params.get("source_thread_id") or params.get("thread_id") or ""
+            ).strip()
+            title = params.get("title")
+            forked = endpoint.fork_thread(
+                auth,
+                src_tid,
+                title=None if title is None else str(title),
+            )
+            self._client_active_session[client_id] = (
+                f"thread:{auth.owner_ref}:{forked['thread_id']}"
+            )
+            return forked
         if method == "thread_follow":
             return {"thread_id": endpoint.follow_default(auth)}
-        if method == "thread_delete":
+        if method in {"thread_delete", "thread_archive"}:
             thread_id = str(params.get("thread_id") or "").strip()
             if not thread_id:
                 raise ValueError("thread_id 不能为空")
-            return {"deleted": endpoint.delete_thread(auth, thread_id)}
+            archived = (
+                endpoint.archive_thread(auth, thread_id)
+                if method == "thread_archive"
+                else endpoint.delete_thread(auth, thread_id)
+            )
+            if archived:
+                try:
+                    await self._gateway.expire_session(
+                        reason="archived",
+                        session_id=f"thread:{auth.owner_ref}:{thread_id}",
+                    )
+                except Exception:
+                    logger.debug("thread_archive core evict skipped", exc_info=True)
+            return {"deleted": archived, "archived": archived}
         if method == "thread_bind_feishu":
             if (
                 auth.channel_id != "cli"
@@ -1449,6 +1494,8 @@ class AutomationIPCServer:
             "thread_history",
             "thread_switch",
             "thread_new",
+            "thread_fork",
+            "thread_archive",
             "thread_rename",
             "thread_cancel",
             "thread_follow",

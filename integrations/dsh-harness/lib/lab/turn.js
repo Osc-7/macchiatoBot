@@ -5,12 +5,32 @@
  * 步骤边界用 trace 里的 `llm_request` 标记，所以这里把事件流摊平成一个
  * 事件迭代器，由 step() 决定什么时候"停在这一步"。
  */
+import { stageDshAttachments } from "./attachments.js";
 import { labConfig, mbotIdentity } from "./config.js";
 import { extractBackgroundJob, trackJob } from "./job-watch.js";
 import { cannedEvents, toLabEvents } from "./events.js";
 import { messageText, turnText } from "./text.js";
 import { MbotError, MbotLink, abortError, authenticateDsh } from "./wire.js";
 import { getBinding, resolveSessionWorkspace } from "./workspace-model.js";
+
+/** 安全读取当前 DSH 会话在输入框底部选择的权限预设（read-only / workspace-write / danger-full-access）。 */
+function currentPermissionPresetOf(agent) {
+	const session = agent?.session;
+	if (!session) return "";
+	for (const ctx of [agent?.ctx, agent?.loopCtx, agent?.ctx?.root]) {
+		if (!ctx) continue;
+		try {
+			const svc = ctx.reflect?.get?.("permissionPresets", false) ?? ctx.permissionPresets;
+			if (typeof svc?.current === "function") {
+				const val = String(svc.current(session) ?? "").trim();
+				if (val && val !== "custom") return val;
+			}
+		} catch {
+			/* ignore */
+		}
+	}
+	return "";
+}
 
 /** agent → 当前回合的 LabTurn（跨 step 复用同一条连接）。 */
 const ACTIVE = new WeakMap();
@@ -72,6 +92,7 @@ export class LabTurn {
 			return;
 		}
 		const dshSessionId = String(this.agent.session.id ?? "");
+		const parentDshSessionId = String(this.agent.session.header?.parentSession ?? "").trim();
 		const displayTitle = String(this.agent.session.header?.title ?? "").trim();
 		const identity = mbotIdentity(dshSessionId, this.config);
 		this.clientId = identity.clientId;
@@ -82,6 +103,7 @@ export class LabTurn {
 			clientId: this.clientId,
 			config: this.config,
 			dshSessionId,
+			parentDshSessionId,
 			threadTitle: identity.threadTitle,
 			displayTitle,
 			ensureThread: true,
@@ -103,12 +125,27 @@ export class LabTurn {
 		await this.#ensureWorkspace();
 		await this.#switchModel();
 		this.usageBefore = await this.#usageSnapshot();
-		const text = turnText(this.decision.messages);
+		const { contentItems, labels } = await stageDshAttachments({
+			agent: this.agent,
+			messages: this.decision.messages,
+			sessionId: dshSessionId,
+			log: (message) => this.#log(message),
+		});
+		let text = turnText(this.decision.messages);
+		if (!text.trim() && contentItems.length > 0) {
+			text = `请查看我上传的附件：${labels.join("、")}`;
+		}
 		if (!text.trim()) {
 			/* 没有用户输入却要跑回合，说明状态不对；别去 daemon 那里瞎跑一轮。 */
 			throw new MbotError("回合没有可发送的用户输入", { code: "MBOT_EMPTY_INPUT" });
 		}
-		this.#log(`turn ${this.turn} → ${this.sessionId} · ${text.slice(0, 80)}`);
+		const permissionPreset = currentPermissionPresetOf(this.agent);
+		const metadata = {};
+		if (contentItems.length > 0) metadata.content_items = contentItems;
+		if (permissionPreset) metadata.dsh_permission_preset = permissionPreset;
+		this.#log(
+			`turn ${this.turn} → ${this.sessionId}${contentItems.length > 0 ? ` [${contentItems.length} 附件]` : ""} · ${text.slice(0, 80)}`,
+		);
 		const frames = this.link.stream(
 			"run_turn_stream",
 			{
@@ -117,6 +154,7 @@ export class LabTurn {
 				thread_endpoint: true,
 				cancel_on_disconnect: true,
 				...(this.threadId ? { thread_id: this.threadId } : {}),
+				...(Object.keys(metadata).length > 0 ? { metadata } : {}),
 			},
 			{
 				signal: this.signal,

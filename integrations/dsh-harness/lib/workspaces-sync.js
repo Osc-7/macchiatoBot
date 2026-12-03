@@ -14,11 +14,29 @@
  *        所有已有对话记录的历史会话均完整保留、不受影响。
  */
 import { homedir } from "node:os";
+import { labConfig } from "./lab/config.js";
+import { archiveDshSessionThread } from "./lab/wire.js";
 
 export const name = "lab-workspaces-flat";
 export const inject = ["workspaceRegistry", "sessionPersistence"];
 
 export function apply(ctx) {
+	/* 联动归档：侧栏点「归档会话」时，同步归档 daemon 侧对应的 Thread。 */
+	const registry = ctx.workspaceRegistry;
+	if (typeof registry?.archiveSession === "function") {
+		const origArchive = registry.archiveSession.bind(registry);
+		const wrappedArchive = async (sessionId, ...rest) => {
+			const res = await origArchive(sessionId, ...rest);
+			void archiveDshSessionThread({ dshSessionId: sessionId, config: labConfig() }).catch(() => {});
+			return res;
+		};
+		ctx.effect(() => {
+			registry.archiveSession = wrappedArchive;
+			return () => {
+				registry.archiveSession = origArchive;
+			};
+		}, "lab-workspaces-flat: 联动归档 daemon Thread");
+	}
 	const normalize = async () => {
 		try {
 			const fallbackPath = homedir();

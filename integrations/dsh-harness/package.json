@@ -49,6 +49,7 @@
     "smoke:approval": "node scripts/smoke-approval.mjs",
     "smoke:jobwatch": "node scripts/smoke-jobwatch.mjs",
     "smoke:threads": "node scripts/smoke-threads.mjs",
-    "smoke:webauth": "node scripts/smoke-webauth.mjs"
+    "smoke:webauth": "node scripts/smoke-webauth.mjs",
+    "smoke:interactions": "node scripts/smoke-interactions.mjs"
   }
 }

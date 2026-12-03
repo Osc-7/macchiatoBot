@@ -17,6 +17,7 @@ import { LlmError, createAssistantMessage, createToolResultMessage } from "@deep
 import { LabTurn } from "./turn.js";
 import { MbotError, abortError } from "./wire.js";
 import { requestApproval } from "./approval.js";
+import { handleAskUser } from "./ask-user.js";
 
 /** 失败也要让前端收敛：把错误变成一次 abort，交给 DSH 的 turn/end 收尾。 */
 function asError(error) {
@@ -249,8 +250,8 @@ async function pump({ lab, stream, tools, signal }) {
 		return index;
 	};
 
-	/* 权限请求单独跑，不阻塞事件泵（用户点「允许」之前正文照常流动） */
-	const pendingApprovals = new Set();
+	/* 权限审批与 ask_user 提问单独跑，不阻塞事件泵 */
+	const pendingInteractions = new Set();
 	const askPermission = (event) => {
 		const task = requestApproval({
 			agent: lab.agent,
@@ -259,8 +260,19 @@ async function pump({ lab, stream, tools, signal }) {
 			signal,
 			log: (message) => lab.log?.(message),
 		}).catch(() => {});
-		pendingApprovals.add(task);
-		task.finally(() => pendingApprovals.delete(task));
+		pendingInteractions.add(task);
+		task.finally(() => pendingInteractions.delete(task));
+	};
+	const askUserQuestions = (event) => {
+		const task = handleAskUser({
+			agent: lab.agent,
+			batchId: event.batchId,
+			payload: event.payload,
+			signal,
+			log: (message) => lab.log?.(message),
+		}).catch(() => {});
+		pendingInteractions.add(task);
+		task.finally(() => pendingInteractions.delete(task));
 	};
 
 	while (true) {
@@ -331,6 +343,11 @@ async function pump({ lab, stream, tools, signal }) {
 				askPermission(event);
 				break;
 			}
+			case "ask-user": {
+				/* 不产生正文，弹出 DSH 原生提问卡片 */
+				askUserQuestions(event);
+				break;
+			}
 			case "notice": {
 				/* 工作区切换之类的系统说明：当作一条独立正文 */
 				sawContent = true;
@@ -349,6 +366,29 @@ async function pump({ lab, stream, tools, signal }) {
 				if (!sawText && outputText.trim()) {
 					if (textIndex === undefined) textIndex = openBlock("text");
 					stream.push({ type: "text-delta", index: textIndex, text: outputText });
+					sawText = true;
+				}
+				const replyAttachments = Array.isArray(event.result?.attachments) ? event.result.attachments : [];
+				if (replyAttachments.length > 0) {
+					const lines = replyAttachments
+						.map((att) => {
+							if (!att || typeof att !== "object") return "";
+							const kind = String(att.type || "file");
+							const label = String(att.file_name || att.name || "").trim();
+							const loc = String(att.path || att.url || "").trim();
+							if (!label && !loc) return "";
+							return `- [${kind}] ${label ? `${label} ` : ""}${loc ? `\`${loc}\`` : ""}`.trim();
+						})
+						.filter(Boolean);
+					if (lines.length > 0) {
+						if (textIndex === undefined) textIndex = openBlock("text");
+						const prefix = sawText ? "\n\n" : "";
+						stream.push({
+							type: "text-delta",
+							index: textIndex,
+							text: `${prefix}**附件产物：**\n${lines.join("\n")}`,
+						});
+					}
 				}
 				if (lab.usage !== undefined) stream.push({ type: "usage", usage: lab.usage });
 				stream.push({ type: "finish", reason: { kind: "stop" } });

@@ -388,3 +388,164 @@ async def test_gateway_execute_tool_for_session_injects_os_user_context() -> Non
     assert res["data"] == {"stdout": "hi"}
     assert captured_kwargs["__execution_context__"]["os_user"] == "m_principal_demo"
     assert captured_kwargs["__execution_context__"]["session_id"] == "thread:p_1:t_1"
+
+
+@pytest.mark.asyncio
+async def test_thread_fork_and_archive_ipc(tmp_path: Path, monkeypatch) -> None:
+    from agent_core.thread.models import NewEvent, ThreadCheckpoint, TurnInput
+
+    auth_db = tmp_path / "principals.db"
+    mem_dir = tmp_path / "mem_fork"
+    mem_dir.mkdir(parents=True)
+    monkeypatch.setenv("MACCHIATO_AUTH_DB", str(auth_db))
+
+    auth_store = AuthStore(auth_db)
+    principal = auth_store.ensure_principal(
+        display_name="admin", role="admin", memory_dir=str(mem_dir)
+    )
+    auth_store.bind_login(
+        principal_id=principal.principal_id,
+        channel_id="dsh",
+        external_id="dsh:fork-user",
+    )
+    dsh_token = "dsh-fork-secret"
+    auth_store.set_channel_token("dsh", dsh_token)
+
+    store = ThreadStore(mem_dir / "threads.db", owner_ref=principal.principal_id)
+    parent = store.create_thread(
+        title="Original Deck",
+        meta={"remote_workspace": {"login": "macbook", "requested_path": "~/slides"}},
+    )
+    turn = store.enqueue_turn(parent.thread_id, TurnInput(text="请帮我整理 slides"))
+    store.start_turn(parent.thread_id, turn.turn_id)
+    store.commit_turn(
+        parent.thread_id,
+        turn.turn_id,
+        base_seq=0,
+        events=[
+            NewEvent(kind="user_message", role="user", text="请帮我整理 slides", payload={"content": "请帮我整理 slides"}),
+            NewEvent(kind="assistant_message", role="assistant", text="好的，我来看一下", payload={"content": "好的，我来看一下"}),
+        ],
+        checkpoint=ThreadCheckpoint(
+            thread_id=parent.thread_id,
+            upto_seq=2,
+            turn_count=1,
+            recent_messages=[
+                {"role": "user", "content": "请帮我整理 slides"},
+                {"role": "assistant", "content": "好的，我来看一下"},
+            ],
+        ),
+    )
+
+    coord = ThreadCoordinator()
+    endpoint = AgentEndpoint(
+        auth_store=auth_store,
+        coordinator=coord,
+        store_for=lambda owner: ThreadStore(mem_dir / "threads.db", owner_ref=owner),
+        runner=AsyncMock(),
+    )
+    gateway = MagicMock()
+    gateway.expire_session = AsyncMock()
+    sock_path = tmp_path / "ipc_fork.sock"
+    server = AutomationIPCServer(gateway, socket_path=str(sock_path))
+    server._auth_store = auth_store
+    server._agent_endpoint = endpoint
+    server._thread_coordinator = coord
+    await server.start()
+    writer = None
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(sock_path))
+
+        async def call(req_id: int, method: str, params: dict) -> dict:
+            writer.write((json.dumps({"id": req_id, "method": method, "params": params}) + "\n").encode())
+            await writer.drain()
+            line = await reader.readline()
+            return json.loads(line.decode())
+
+        await call(1, "hello", {"client_id": "dsh:fork1", "channel_id": "dsh", "channel_token": dsh_token, "host_id": "local", "endpoint_id": "dsh:fork1"})
+        await call(2, "thread_login", {"client_id": "dsh:fork1", "external_id": "dsh:fork-user", "endpoint_id": "dsh:fork1"})
+
+        fork_res = await call(
+            3,
+            "thread_fork",
+            {
+                "client_id": "dsh:fork1",
+                "source_thread_id": parent.thread_id,
+                "title": "Deck Variant B",
+            },
+        )
+        assert fork_res["ok"] is True
+        child_tid = fork_res["result"]["thread_id"]
+        assert child_tid != parent.thread_id
+        assert fork_res["result"]["parent_thread_id"] == parent.thread_id
+        assert fork_res["result"]["head_seq"] == 2
+
+        child_meta = store.get_thread(child_tid)
+        assert child_meta is not None
+        assert child_meta.title == "Deck Variant B"
+        assert child_meta.meta.get("remote_workspace", {}).get("login") == "macbook"
+        child_events = store.events_after(child_tid, 0)
+        assert [e.text for e in child_events] == ["请帮我整理 slides", "好的，我来看一下"]
+
+        # Archive child via thread_archive
+        arch_res = await call(
+            4,
+            "thread_archive",
+            {"client_id": "dsh:fork1", "thread_id": child_tid},
+        )
+        assert arch_res["ok"] is True
+        assert arch_res["result"]["archived"] is True
+        listed = await call(5, "thread_list", {"client_id": "dsh:fork1", "limit": 50})
+        tids = [t["thread_id"] for t in listed["result"]["threads"]]
+        assert parent.thread_id in tids
+        assert child_tid not in tids
+    finally:
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+        await server.stop()
+
+
+def test_stage_content_items_to_workspace(tmp_path: Path, monkeypatch) -> None:
+    from system.automation.core_gateway import _stage_content_items_to_workspace
+
+    owner_dir = tmp_path / "owner_ws"
+    owner_dir.mkdir(parents=True)
+    src_html = tmp_path / "src_slides.html"
+    src_html.write_text("<html><title>WF Slides</title><body>Hello</body></html>", encoding="utf-8")
+    src_png = tmp_path / "src_shot.png"
+    src_png.write_bytes(b"\x89PNG\r\n\x1a\n1234")
+
+    monkeypatch.setattr(
+        "agent_core.agent.workspace_paths.ensure_workspace_owner_layout",
+        lambda *_a, **_kw: {"owner_dir": str(owner_dir)},
+    )
+
+    items = [
+        {
+            "type": "user_file",
+            "path": str(src_html),
+            "name": "slides.html",
+            "mime_type": "text/html",
+            "stage_to_workspace": True,
+        },
+        {
+            "type": "media_ref",
+            "media_type": "image",
+            "path": str(src_png),
+            "name": "shot.png",
+            "mime_type": "image/png",
+            "stage_to_workspace": True,
+        },
+    ]
+    staged = _stage_content_items_to_workspace(items, source="dsh", user_id="p_demo")
+    assert len(staged) == 2
+    assert "stage_to_workspace" not in staged[0]
+    assert staged[0]["path"].startswith(str(owner_dir / "uploads" / "dsh"))
+    assert Path(staged[0]["path"]).read_text(encoding="utf-8").startswith("<html>")
+    assert "WF Slides" in staged[0]["preview_text"]
+    assert staged[1]["path"].startswith(str(owner_dir / "uploads" / "dsh"))
+    assert Path(staged[1]["path"]).read_bytes() == b"\x89PNG\r\n\x1a\n1234"

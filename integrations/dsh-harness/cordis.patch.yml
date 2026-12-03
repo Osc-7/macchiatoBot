@@ -52,6 +52,11 @@
 - id: directory-picker
   disabled: true
 
+# 公网/移动网络下把 WebSocket Ping 心跳从默认 2 秒放宽到 15 秒，避免移动弱网或首屏加载抖动导致 6 秒断连。
+- id: typert-gateway
+  config:
+    websocketHeartbeatIntervalMs: 15000
+
 # 浏览器登录 cookie 有效期：默认 30 天，手机上不想反复登录就拉到一年。
 # 注意：cookie 本身是持久的（签名密钥存在 profile 凭据里，重启 dsh 不失效），
 # 只有「第一次带 ?token= 换 cookie」才需要这个 URL。

@@ -44,9 +44,9 @@ export function apply(ctx) {
 				let handle;
 				try {
 					handle = await ctx.sessionPersistence.open(header.id, "read");
-					const events = await handle.read(0, 64);
-					const hasTurn = Array.isArray(events) && events.some((ev) => ev?.type === "turn/start");
-					if (!hasTurn) {
+					const slice = await handle.read(0, 64);
+					const events = Array.isArray(slice) ? slice : slice?.events;
+					if (Array.isArray(events) && !events.some((ev) => ev?.type === "turn/start")) {
 						await ctx.workspaceRegistry.archiveSession(header.id);
 						archived.add(header.id);
 					}

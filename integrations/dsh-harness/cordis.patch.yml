@@ -33,6 +33,16 @@
     - id: lab-workspace-files-override
       name: '@lab/dsh-agent-mbot/workspace-files-patch'
 
+# 网页登录页与双模式认证桥（账号密码 + 6 位 Principal 绑定码）：
+# 未登录直接打开 `/` 或 `/bot` 时渲染 HTML 登录页，替代默认的纯文本 401。
+- insert:
+    - id: lab-mbot-web-auth
+      name: '@lab/dsh-agent-mbot/web-auth'
+
+# 禁用官方品牌槽占用（由本包 client.js 统一提供 macchiato HARNESS 标识）。
+- id: ui-brand-official
+  disabled: true
+
 # 注：不再挂载 lab-workspaces-sync 预建机器/proj 侧栏工作区。
 # DSH 会话直接以扁平多 Thread 模式创建（默认本机工作区），工作区在 Thread 内按需用 /workspace、/machine 或对话切换。
 
@@ -50,6 +60,9 @@
     # 0.1.5 在 `--profile` 模式下不解析 `--trusted-host`，只能写在配置里；
     # 否则公网域名访问 /api/remote.mux 会 403，前端表现为一直重连。
     trustedHosts:
+      - 110.40.171.96
+      - 127.0.0.1:18766
+      - 127.0.0.1:18767
       - lab.drewjin.sh
       - old.lab.drewjin.sh
       - 127.0.0.1:9443

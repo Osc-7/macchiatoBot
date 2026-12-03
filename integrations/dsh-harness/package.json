@@ -12,6 +12,7 @@
     "./provider": "./lib/provider.js",
     "./commands": "./lib/commands.js",
     "./workspace-files-patch": "./lib/workspace-files-patch.js",
+    "./web-auth": "./lib/web-auth.js",
     "./client": {
       "types": "./lib/types/client.d.ts",
       "default": "./lib/client.js"
@@ -47,6 +48,7 @@
     "smoke:stall": "node scripts/smoke-stall.mjs",
     "smoke:approval": "node scripts/smoke-approval.mjs",
     "smoke:jobwatch": "node scripts/smoke-jobwatch.mjs",
-    "smoke:threads": "node scripts/smoke-threads.mjs"
+    "smoke:threads": "node scripts/smoke-threads.mjs",
+    "smoke:webauth": "node scripts/smoke-webauth.mjs"
   }
 }

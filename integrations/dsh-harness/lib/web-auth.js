@@ -1,0 +1,743 @@
+/**
+ * DSH Web 登录页与认证桥（账号密码 + 6 位 Principal 绑定码双模式）。
+ *
+ * 解决的问题：
+ *   原生 DSH 只支持命令行打印一次性 `?token=...` 链接换取 Cookie，未携带 Cookie 访问根路径时
+ *   直接返回纯文本 `401 dsh web authentication required`。
+ *   挂载本插件后：
+ *   1. 未登录浏览器直接打开 `/bot`（或 `/`）会看到与 macchiato Dashboard 同风格的登录页；
+ *   2. 支持两种登录方式：
+ *      - 账号密码：直接读取并校验 `config/dashboard_auth.yaml`（与 `/console` 共用同一套账号密码）；
+ *      - 6 位绑定码：在飞书或 CLI 执行 `/bind dsh` 获取一次性数字码，登录网页的同时自动绑定 Principal；
+ *   3. 验证通过后调用 DSH 官方 `HostConnectionService` 签发绑定当前 Host 的持久化 `HttpOnly` Cookie。
+ */
+import { timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+	generateDshExternalId,
+	labConfig,
+	writeDshPrincipalState,
+} from "./lab/config.js";
+import { MbotLink, clearDshThreadCache, redeemDshBindCode } from "./lab/wire.js";
+
+export const name = "lab-mbot-web-auth";
+export const inject = ["connection", "webServer"];
+
+const MAX_BODY_BYTES = 16 * 1024;
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const RATE_MAX_FAILS = 8;
+const failBuckets = new Map();
+
+function safeEqual(a, b) {
+	const bufA = Buffer.from(String(a ?? ""), "utf8");
+	const bufB = Buffer.from(String(b ?? ""), "utf8");
+	if (bufA.byteLength !== bufB.byteLength || bufA.byteLength === 0) return false;
+	return timingSafeEqual(bufA, bufB);
+}
+
+function clientIpOf(req) {
+	const xfwd = req.headers?.["x-real-ip"] || req.headers?.["x-forwarded-for"];
+	if (typeof xfwd === "string" && xfwd.trim()) {
+		return xfwd.split(",")[0].trim();
+	}
+	return req.socket?.remoteAddress || "unknown";
+}
+
+function isRateLimited(ip) {
+	const now = Date.now();
+	const list = (failBuckets.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+	failBuckets.set(ip, list);
+	return list.length >= RATE_MAX_FAILS;
+}
+
+function recordAuthFailure(ip) {
+	const now = Date.now();
+	const list = (failBuckets.get(ip) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+	list.push(now);
+	failBuckets.set(ip, list);
+}
+
+function clearAuthFailures(ip) {
+	failBuckets.delete(ip);
+}
+
+function unquoteYamlScalar(raw) {
+	const s = String(raw ?? "").trim();
+	if (s.startsWith('"')) {
+		let out = "";
+		for (let i = 1; i < s.length; i += 1) {
+			const ch = s[i];
+			if (ch === "\\" && i + 1 < s.length) {
+				i += 1;
+				out += s[i];
+				continue;
+			}
+			if (ch === '"') return out;
+			out += ch;
+		}
+		return out;
+	}
+	if (s.startsWith("'")) {
+		let out = "";
+		for (let i = 1; i < s.length; i += 1) {
+			const ch = s[i];
+			if (ch === "'" && s[i + 1] === "'") {
+				i += 1;
+				out += "'";
+				continue;
+			}
+			if (ch === "'") return out;
+			out += ch;
+		}
+		return out;
+	}
+	const hashAt = s.indexOf(" #");
+	return (hashAt >= 0 ? s.slice(0, hashAt) : s).trim();
+}
+
+/**
+ * 解析 `config/dashboard_auth.yaml` 中的 `enabled`、`auth_token` 与 `users`（兼容 list 与 dict 两种格式）。
+ * 零外部依赖，离线单测也可直接运行。
+ */
+export function parseDashboardAuthYaml(text) {
+	const lines = String(text ?? "").split(/\r?\n/);
+	let enabled = null;
+	let authToken = "";
+	const users = [];
+	let inUsers = false;
+	let usersIndent = -1;
+	let currentItem = null;
+
+	const flushItem = () => {
+		if (currentItem && currentItem.username && currentItem.password) {
+			users.push({ username: currentItem.username, password: currentItem.password });
+		}
+		currentItem = null;
+	};
+
+	for (const rawLine of lines) {
+		if (!rawLine.trim() || rawLine.trim().startsWith("#")) continue;
+		const indent = rawLine.match(/^(\s*)/)[1].length;
+		const trimmed = rawLine.trim();
+
+		if (inUsers && indent <= usersIndent) {
+			flushItem();
+			inUsers = false;
+		}
+
+		if (!inUsers) {
+			if (/^users\s*:/.test(trimmed)) {
+				inUsers = true;
+				usersIndent = indent;
+				continue;
+			}
+			const kv = trimmed.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+			if (kv) {
+				const [, key, valRaw] = kv;
+				const val = unquoteYamlScalar(valRaw);
+				if (key === "enabled") {
+					if (/^(true|1|yes|on)$/i.test(val)) enabled = true;
+					else if (/^(false|0|no|off)$/i.test(val)) enabled = false;
+				} else if (key === "auth_token") {
+					authToken = val;
+				}
+			}
+			continue;
+		}
+
+		/* Inside `users:` block */
+		if (trimmed.startsWith("- ")) {
+			flushItem();
+			currentItem = { username: "", password: "" };
+			const afterDash = trimmed.slice(2).trim();
+			const kv = afterDash.match(/^([a-zA-Z0-9_]+)\s*:\s*(.*)$/);
+			if (kv) {
+				currentItem[kv[1]] = unquoteYamlScalar(kv[2]);
+			}
+			continue;
+		}
+		const kv = trimmed.match(/^([a-zA-Z0-9_.-]+)\s*:\s*(.*)$/);
+		if (kv) {
+			if (currentItem) {
+				currentItem[kv[1]] = unquoteYamlScalar(kv[2]);
+			} else {
+				const u = kv[1].trim();
+				const p = unquoteYamlScalar(kv[2]);
+				if (u && p) users.push({ username: u, password: p });
+			}
+		}
+	}
+	flushItem();
+	return {
+		enabled: enabled !== null ? enabled : users.length > 0 || Boolean(authToken),
+		authToken,
+		users,
+	};
+}
+
+export function resolveDashboardAuthPath() {
+	if (process.env.MACCHIATO_DASHBOARD_AUTH_PATH) {
+		return process.env.MACCHIATO_DASHBOARD_AUTH_PATH;
+	}
+	const root =
+		process.env.LAB_MBOT_ROOT ||
+		process.env.MACCHIATO_HOME ||
+		join(homedir(), "macchiatoBot");
+	return join(root, "config/dashboard_auth.yaml");
+}
+
+export function verifyPasswordLogin(username, password, { authPath = resolveDashboardAuthPath() } = {}) {
+	const user = String(username ?? "").trim();
+	const pwd = String(password ?? "");
+	if (!pwd) return null;
+	if (existsSync(authPath)) {
+		const parsed = parseDashboardAuthYaml(readFileSync(authPath, "utf8"));
+		if (parsed.enabled === false) return user || "guest";
+		for (const entry of parsed.users) {
+			if (safeEqual(user, entry.username) && safeEqual(pwd, entry.password)) {
+				return entry.username;
+			}
+		}
+		if (parsed.authToken && safeEqual(pwd, parsed.authToken)) {
+			return user || "token";
+		}
+	}
+	const fallbackToken = (process.env.DSH_WEB_TOKEN || "").trim();
+	if (fallbackToken && safeEqual(pwd, fallbackToken)) {
+		return user || "token";
+	}
+	return null;
+}
+
+/**
+ * 借助 `HostConnectionService` 公开接口签发绑定当前请求 Host 的 `Set-Cookie`。
+ * 不读取任何内部密钥字段，兼容 DSH 版本演进。
+ */
+export function mintDshSessionCookie(origAuthorizeIndex, origAuthenticatedUrl, reqHeaders) {
+	const fullUrl = origAuthenticatedUrl("http://127.0.0.1/");
+	const token = new URL(fullUrl).searchParams.get("token");
+	if (!token) throw new Error("无法获取 DSH 内部会话签发令牌");
+	let setCookieHeader = "";
+	const synthReq = {
+		method: "GET",
+		url: `/?token=${encodeURIComponent(token)}`,
+		headers: {
+			host: reqHeaders?.host || "127.0.0.1",
+		},
+	};
+	const synthRes = {
+		writeHead(_status, headers) {
+			if (headers && typeof headers === "object") {
+				const raw = headers["set-cookie"] ?? headers["Set-Cookie"];
+				if (typeof raw === "string") setCookieHeader = raw;
+				else if (Array.isArray(raw) && raw.length > 0) setCookieHeader = String(raw[0]);
+			}
+		},
+		end() {},
+	};
+	origAuthorizeIndex(synthReq, synthRes);
+	if (!setCookieHeader) {
+		throw new Error("Cookie 签发失败（请检查 Host 是否在 trustedHosts 白名单内）");
+	}
+	return setCookieHeader;
+}
+
+async function readJsonBody(req) {
+	const chunks = [];
+	let total = 0;
+	for await (const chunk of req) {
+		total += chunk.length;
+		if (total > MAX_BODY_BYTES) throw new Error("请求体过大");
+		chunks.push(chunk);
+	}
+	const text = Buffer.concat(chunks).toString("utf8").trim();
+	return text ? JSON.parse(text) : {};
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+	const body = JSON.stringify(payload);
+	res.writeHead(status, {
+		"content-type": "application/json; charset=utf-8",
+		"cache-control": "no-store",
+		...extraHeaders,
+	});
+	res.end(body);
+}
+
+export function renderLoginPageHtml() {
+	return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>登录 · macchiato harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1115;
+      --card: #171a21;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #eceff4;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --danger: #f87171;
+      --input-bg: #111318;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: radial-gradient(circle at 50% 0%, #1b2234 0%, var(--bg) 62%);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 28px 26px 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: #111318;
+      border: 1px solid var(--border);
+      display: grid;
+      place-items: center;
+    }
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1.5px solid rgba(255,255,255,0.75);
+    }
+    .subtitle {
+      margin: 3px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      background: var(--input-bg);
+      padding: 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      margin-bottom: 18px;
+    }
+    .tab {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 8px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab.active {
+      background: #232834;
+      color: var(--text);
+      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 14px;
+    }
+    .field span {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      font-size: 16px;
+      color: var(--text);
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      outline: none;
+      transition: border-color 0.15s;
+    }
+    input:focus {
+      border-color: var(--accent);
+    }
+    .code-input {
+      letter-spacing: 0.28em;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      text-align: center;
+      font-size: 18px;
+    }
+    .error {
+      margin: 0 0 12px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid rgba(248, 113, 113, 0.3);
+      color: var(--danger);
+      font-size: 13px;
+      display: none;
+    }
+    .error.show { display: block; }
+    .submit {
+      width: 100%;
+      margin-top: 4px;
+      padding: 11px 16px;
+      font-size: 14.5px;
+      font-weight: 600;
+      color: #fff;
+      background: var(--accent);
+      border: 0;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 0.15s;
+    }
+    .submit:hover:not(:disabled) { background: var(--accent-hover); }
+    .submit:disabled { opacity: 0.6; cursor: default; }
+    .hint {
+      margin: 16px 0 0;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+    code {
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255,255,255,0.07);
+      font-size: 11.5px;
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 10.2h11.4v4.7a5.2 5.2 0 0 1-5.2 5.2H9.2A5.2 5.2 0 0 1 4 14.9v-4.7Z"/>
+          <path d="M15.4 11.2h1.7a2.6 2.6 0 0 1 0 5.2h-1.7"/>
+          <path d="M8 6.7c0-1.1 1-1.3 1-2.4M12 6.7c0-1.1 1-1.3 1-2.4" opacity="0.7"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-title">
+          <span>macchiato</span>
+          <span class="badge">HARNESS</span>
+        </div>
+        <p class="subtitle">登录进入多 Thread 智能体工作台</p>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab active" data-mode="password">账号密码</button>
+      <button type="button" class="tab" data-mode="code">6 位验证码</button>
+    </div>
+
+    <form id="loginForm">
+      <div id="passwordPane">
+        <label class="field">
+          <span>用户名</span>
+          <input id="username" name="username" type="text" autocomplete="username" placeholder="osc7 / admin" />
+        </label>
+        <label class="field">
+          <span>密码</span>
+          <input id="password" name="password" type="password" autocomplete="current-password" placeholder="输入密码" />
+        </label>
+      </div>
+
+      <div id="codePane" class="hidden">
+        <label class="field">
+          <span>6 位绑定验证码</span>
+          <input id="bindCode" name="code" type="text" inputmode="numeric" maxlength="6" class="code-input" placeholder="000000" />
+        </label>
+        <label class="field">
+          <span>设备备注（可选）</span>
+          <input id="deviceLabel" name="label" type="text" placeholder="如 macbook / iphone" />
+        </label>
+      </div>
+
+      <p id="errBox" class="error"></p>
+      <button type="submit" id="submitBtn" class="submit">登 录</button>
+    </form>
+
+    <p id="hintText" class="hint">
+      使用与 <code>/console</code> 相同的账号密码（<code>config/dashboard_auth.yaml</code>）。
+    </p>
+  </div>
+
+  <script>
+    let mode = "password";
+    const tabs = document.querySelectorAll(".tab");
+    const pwdPane = document.getElementById("passwordPane");
+    const codePane = document.getElementById("codePane");
+    const hintText = document.getElementById("hintText");
+    const errBox = document.getElementById("errBox");
+    const submitBtn = document.getElementById("submitBtn");
+
+    tabs.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        mode = btn.dataset.mode;
+        tabs.forEach((b) => b.classList.toggle("active", b === btn));
+        pwdPane.classList.toggle("hidden", mode !== "password");
+        codePane.classList.toggle("hidden", mode !== "code");
+        errBox.classList.remove("show");
+        hintText.innerHTML =
+          mode === "password"
+            ? '使用与 <code>/console</code> 相同的账号密码（<code>config/dashboard_auth.yaml</code>）。'
+            : '在飞书私聊或 CLI 发送 <code>/bind dsh</code> 获取 6 位一次性验证码，登录同时绑定对应 Principal。';
+      });
+    });
+
+    document.getElementById("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errBox.classList.remove("show");
+      submitBtn.disabled = true;
+      submitBtn.textContent = "验证中…";
+      try {
+        const basePath = window.location.pathname.endsWith("/")
+          ? window.location.pathname
+          : window.location.pathname + "/";
+        const payload =
+          mode === "password"
+            ? {
+                mode: "password",
+                username: document.getElementById("username").value.trim(),
+                password: document.getElementById("password").value,
+              }
+            : {
+                mode: "code",
+                code: document.getElementById("bindCode").value.trim(),
+                label: document.getElementById("deviceLabel").value.trim(),
+              };
+        const resp = await fetch(basePath + "mbot-auth/login", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error || "验证失败，请重试");
+        }
+        window.location.replace(basePath);
+      } catch (err) {
+        errBox.textContent = err.message || "登录失败";
+        errBox.classList.add("show");
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "登 录";
+      }
+    });
+  </script>
+</body>
+</html>`;
+}
+
+export function apply(ctx) {
+	const connection = ctx.connection;
+	const webServer = ctx.webServer;
+	if (!connection || !webServer) return;
+
+	const authOwner = connection.browserAuth ?? connection;
+	const origAuthorizeIndex = authOwner.authorizeIndex.bind(authOwner);
+	const origAuthenticatedUrl = authOwner.authenticatedUrl.bind(authOwner);
+	const origConnAuthorizeIndex =
+		authOwner !== connection && typeof connection.authorizeIndex === "function"
+			? connection.authorizeIndex.bind(connection)
+			: null;
+
+	/* 1. 未登录打开首页（`/` 或 `/bot/`）时直接渲染 HTML 登录页，替代原本的 401 文本。 */
+	const wrappedAuthorizeIndex = (req, res) => {
+		const url = new URL(req.url ?? "/", "http://dsh.local");
+		const hasToken = url.searchParams.has("token");
+		if (hasToken) {
+			const prefix = String(req.headers?.["x-forwarded-prefix"] || "").replace(/\/+$/, "");
+			if (!prefix) return origAuthorizeIndex(req, res);
+			const origWriteHead = res.writeHead.bind(res);
+			res.writeHead = (status, headers) => {
+				if (headers && typeof headers === "object" && headers.location === "/") {
+					headers = { ...headers, location: `${prefix}/` };
+				}
+				return origWriteHead(status, headers);
+			};
+			return origAuthorizeIndex(req, res);
+		}
+
+		const probeRes = {
+			writeHead() {},
+			end() {},
+		};
+		if (origAuthorizeIndex(req, probeRes)) return true;
+
+		if (req.method !== "GET" && req.method !== "HEAD") {
+			res.writeHead(401, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+			res.end("unauthorized");
+			return false;
+		}
+		const html = renderLoginPageHtml();
+		res.writeHead(200, {
+			"content-type": "text/html; charset=utf-8",
+			"cache-control": "no-store",
+		});
+		res.end(req.method === "HEAD" ? undefined : html);
+		return false;
+	};
+
+	ctx.effect(() => {
+		authOwner.authorizeIndex = wrappedAuthorizeIndex;
+		if (origConnAuthorizeIndex) connection.authorizeIndex = wrappedAuthorizeIndex;
+		return () => {
+			authOwner.authorizeIndex = origAuthorizeIndex;
+			if (origConnAuthorizeIndex) connection.authorizeIndex = origConnAuthorizeIndex;
+		};
+	}, "lab-mbot-web-auth: authorizeIndex login page");
+
+	/* 2. 注册 `/mbot-auth/login` 与 `/mbot-auth/logout` 认证端点。 */
+	ctx.effect(
+		() =>
+			webServer.register({
+				kind: "prefix",
+				path: "/mbot-auth",
+				handler: async (req, res) => {
+					const url = new URL(req.url ?? "/", "http://dsh.local");
+					const sub = url.pathname.replace(/^\/mbot-auth\/?/, "");
+					if (req.method === "POST" && sub === "login") {
+						const ip = clientIpOf(req);
+						if (isRateLimited(ip)) {
+							sendJson(res, 429, { ok: false, error: "尝试次数过多，请 10 分钟后再试" });
+							return;
+						}
+						let body;
+						try {
+							body = await readJsonBody(req);
+						} catch (error) {
+							sendJson(res, 400, { ok: false, error: String(error?.message || "请求格式错误") });
+							return;
+						}
+						const mode = String(body?.mode || "password").trim();
+						if (mode === "code") {
+							const code = String(body?.code || "").trim();
+							const label = String(body?.label || "web").trim();
+							if (!/^\d{6}$/.test(code)) {
+								sendJson(res, 400, { ok: false, error: "请输入 6 位数字绑定验证码" });
+								return;
+							}
+							const config = labConfig();
+							const externalId = generateDshExternalId(label || "web");
+							let link;
+							try {
+								link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
+								const redeemed = await redeemDshBindCode(link, {
+									clientId: "dsh:web-login",
+									config,
+									code,
+									externalId,
+									timeoutMs: 10_000,
+								});
+								writeDshPrincipalState({
+									externalId,
+									principalId: String(redeemed?.principal_id || ""),
+								});
+								clearDshThreadCache();
+								await import("./workspace-files.js")
+									.then((m) => m.invalidateRemoteWorkspaceCache?.())
+									.catch(() => {});
+							} catch (error) {
+								recordAuthFailure(ip);
+								sendJson(res, 401, {
+									ok: false,
+									error: `验证码无效或已过期：${String(error?.message || error)}`,
+								});
+								return;
+							} finally {
+								link?.close();
+							}
+							try {
+								const cookie = mintDshSessionCookie(origAuthorizeIndex, origAuthenticatedUrl, req.headers);
+								clearAuthFailures(ip);
+								sendJson(res, 200, { ok: true, mode: "code" }, { "set-cookie": cookie });
+							} catch (error) {
+								sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+							}
+							return;
+						}
+
+						/* mode === "password" */
+						const verifiedUser = verifyPasswordLogin(body?.username, body?.password);
+						if (!verifiedUser) {
+							recordAuthFailure(ip);
+							sendJson(res, 401, { ok: false, error: "用户名或密码错误" });
+							return;
+						}
+						try {
+							const cookie = mintDshSessionCookie(origAuthorizeIndex, origAuthenticatedUrl, req.headers);
+							clearAuthFailures(ip);
+							sendJson(res, 200, { ok: true, username: verifiedUser }, { "set-cookie": cookie });
+						} catch (error) {
+							sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+						}
+						return;
+					}
+
+					if ((req.method === "POST" || req.method === "GET") && sub === "logout") {
+						const rawCookie = String(req.headers?.cookie || "");
+						const clears = [];
+						for (const seg of rawCookie.split(";")) {
+							const eq = seg.indexOf("=");
+							if (eq <= 0) continue;
+							const cname = seg.slice(0, eq).trim();
+							if (cname.startsWith("dsh-auth-")) {
+								clears.push(`${cname}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict`);
+							}
+						}
+						if (req.method === "GET") {
+							const prefix = String(req.headers?.["x-forwarded-prefix"] || "").replace(/\/+$/, "");
+							res.writeHead(303, {
+								"cache-control": "no-store",
+								location: `${prefix}/`,
+								...(clears.length > 0 ? { "set-cookie": clears } : {}),
+							});
+							res.end();
+							return;
+						}
+						sendJson(res, 200, { ok: true }, clears.length > 0 ? { "set-cookie": clears } : {});
+						return;
+					}
+
+					sendJson(res, 404, { ok: false, error: "not found" });
+				},
+			}),
+		"lab-mbot-web-auth: /mbot-auth route",
+	);
+}

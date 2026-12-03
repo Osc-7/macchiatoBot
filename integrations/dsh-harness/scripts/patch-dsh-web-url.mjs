@@ -18,11 +18,26 @@
  *   node scripts/patch-dsh-web-url.mjs --revert   # 还原
  */
 import { readFileSync, writeFileSync, copyFileSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
-const DSH_ROOT = process.env.DSH_INSTALL_ROOT ?? "/home/macchiato/dsh15/node_modules/@deepseek-ai/dsh";
-const CONNECTION = join(DSH_ROOT, "node_modules/@deepseek-ai/dsh-client-connection/lib/index.js");
-const WEBAPP = join(DSH_ROOT, "node_modules/@deepseek-ai/dsh-web-app/lib/index.js");
+function resolveDshPackageFile(pkgShortName) {
+	const home = homedir();
+	const dshHome = process.env.DSH_HOME || join(home, ".dsh");
+	const candidates = [
+		process.env.DSH_INSTALL_ROOT && join(process.env.DSH_INSTALL_ROOT, `node_modules/@deepseek-ai/${pkgShortName}/lib/index.js`),
+		join(dshHome, `profiles/node_modules/@deepseek-ai/${pkgShortName}/lib/index.js`),
+		join(home, `.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/${pkgShortName}/lib/index.js`),
+		`/home/macchiato/dsh15/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/${pkgShortName}/lib/index.js`,
+	].filter(Boolean);
+	for (const p of candidates) {
+		if (existsSync(p)) return p;
+	}
+	return candidates[0];
+}
+
+const CONNECTION = resolveDshPackageFile("dsh-client-connection");
+const WEBAPP = resolveDshPackageFile("dsh-web-app");
 
 const MARK = "@lab-patched";
 

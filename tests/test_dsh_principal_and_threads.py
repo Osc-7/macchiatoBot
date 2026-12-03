@@ -345,3 +345,46 @@ async def test_dsh_tool_exec_and_stream_disconnect_cancel(
             except Exception:
                 pass
         await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_gateway_execute_tool_for_session_injects_os_user_context() -> None:
+    from agent_core.tools.base import ToolResult
+    from system.automation.core_gateway import AutomationCoreGateway
+
+    captured_kwargs: dict = {}
+
+    class _DummyTool:
+        async def execute(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return ToolResult(success=True, data={"stdout": "hi"}, message="ok")
+
+    dummy_tool = _DummyTool()
+    mock_registry = MagicMock()
+    mock_registry.get.side_effect = lambda name: dummy_tool if name == "bash" else None
+
+    fake_agent = SimpleNamespace(
+        _core_profile=None,
+        _config=None,
+        _source="dsh",
+        _user_id="p_1",
+        _owner_ref="p_1",
+        _os_user="m_principal_demo",
+        _memory_owner_dir="/tmp/mem",
+        _session_id="thread:p_1:t_1",
+        _parent_session_id="",
+    )
+    mock_scheduler = MagicMock()
+    mock_scheduler._kernel = SimpleNamespace(_tool_registry=mock_registry)
+
+    gw = AutomationCoreGateway(kernel_scheduler=mock_scheduler)
+    gw._acquire_keeping_owner = AsyncMock(return_value=fake_agent)  # type: ignore[method-assign]
+    gw.mark_activity = AsyncMock()  # type: ignore[method-assign]
+
+    res = await gw.execute_tool_for_session(
+        "thread:p_1:t_1", "bash", {"command": "pwd"}
+    )
+    assert res["success"] is True
+    assert res["data"] == {"stdout": "hi"}
+    assert captured_kwargs["__execution_context__"]["os_user"] == "m_principal_demo"
+    assert captured_kwargs["__execution_context__"]["session_id"] == "thread:p_1:t_1"

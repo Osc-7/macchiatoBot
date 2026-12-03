@@ -1610,8 +1610,11 @@ class AutomationCoreGateway:
         agent = await self._acquire_keeping_owner(
             sid, profile=None, create_if_missing=True
         )
-        registry = getattr(self._kernel, "_tool_registry", None) or getattr(
-            agent, "_tool_registry", None
+        kernel = getattr(self._kernel_scheduler, "_kernel", None)
+        registry = (
+            getattr(kernel, "_tool_registry", None)
+            or getattr(agent, "_tool_registry", None)
+            or getattr(agent, "_tool_catalog", None)
         )
         tool_impl = registry.get(clean_tool) if registry is not None else None
         if tool_impl is None:

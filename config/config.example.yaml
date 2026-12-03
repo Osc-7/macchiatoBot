@@ -298,6 +298,21 @@ memory:
   recent_topic_write_on_compress: true
   qmd_enabled: true   # requires the qmd binary on PATH; set false if it is not installed
   qmd_command: qmd
+  # 跨 Thread 共享实时状态 (LIVE_STATE)
+  live_state_enabled: true
+  live_state_provider: ""               # 留空复用 llm.active；可填任意免费/轻量 provider 名
+  live_state_debounce_seconds: 900      # 活跃对话停顿 15 分钟后异步整理
+  live_state_turn_threshold: 12         # 连续未同步满 12 轮时后台触发一次整理
+  live_state_chat_flush_timeout_seconds: 6.0
+  live_state_cron_flush_timeout_seconds: 15.0
+  live_state_max_items: 25
+  live_state_max_chars: 1800
+  live_state_export_md: true
+  live_state_skip_channels: ["shuiyuan"]
+  # Recall 多路增强（随 user 消息按需去重注入，不改动 system_prompt 前缀缓存）
+  recall_cross_thread_enabled: true
+  recall_journal_enabled: true
+  recall_max_chars: 1000
 
 logging:
   session_log_dir: ./logs/sessions

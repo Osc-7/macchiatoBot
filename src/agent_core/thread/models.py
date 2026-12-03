@@ -180,6 +180,23 @@ class SearchHit:
     role: str | None
     kind: str
     snippet: str
+    thread_title: str | None = None
+
+
+@dataclass(frozen=True)
+class LiveStateItem:
+    """Principal/Space-scoped shared working memory entry across Threads."""
+
+    owner_ref: str
+    item_key: str
+    category: str
+    status: str
+    summary: str
+    source_thread_id: str
+    source_event_seq: int
+    version: int
+    updated_at: str
+    expires_at: str | None = None
 
 
 @dataclass(frozen=True)

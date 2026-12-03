@@ -1049,6 +1049,70 @@ class MemoryConfig(BaseModel):
         description="QMD CLI 命令路径",
     )
 
+    # Principal 级跨 Thread 共享实时状态 (LIVE_STATE)
+    live_state_enabled: bool = Field(
+        default=True,
+        description="是否启用同 Principal/Space 跨 Thread 共享实时状态板 (LIVE_STATE)",
+    )
+    live_state_provider: str = Field(
+        default="",
+        description="后台整理 LIVE_STATE 使用的 LLM provider 名称；留空则复用 llm.active",
+    )
+    live_state_debounce_seconds: float = Field(
+        default=900.0,
+        ge=5.0,
+        description="活跃 Thread 对话停顿多少秒后触发后台 LIVE_STATE 增量整理（默认 900s = 15 分钟）",
+    )
+    live_state_turn_threshold: int = Field(
+        default=12,
+        ge=0,
+        description="单 Thread 连续累计多少轮未同步新对话时立即后台触发一次整理（0 表示仅靠防抖与跨 Thread flush）",
+    )
+    live_state_chat_flush_timeout_seconds: float = Field(
+        default=6.0,
+        ge=0.0,
+        description="切换到同 Principal 另一条 chat Thread 且存在未同步新对话时，同步等待 flush 的最大秒数（0 表示不等待）",
+    )
+    live_state_cron_flush_timeout_seconds: float = Field(
+        default=15.0,
+        ge=0.0,
+        description="cron 任务启动前同步等待同 Principal 未同步对话 flush 到 LIVE_STATE 的最大秒数",
+    )
+    live_state_max_items: int = Field(
+        default=25,
+        ge=1,
+        le=100,
+        description="每个 Principal/Space 最多保留的 LIVE_STATE 条目数",
+    )
+    live_state_max_chars: int = Field(
+        default=1800,
+        ge=200,
+        description="注入上下文时的 LIVE_STATE 快照最大字符数",
+    )
+    live_state_export_md: bool = Field(
+        default=True,
+        description="每次 LIVE_STATE 更新时是否同步导出只读镜像 {memory_dir}/LIVE_STATE.md",
+    )
+    live_state_skip_channels: List[str] = Field(
+        default_factory=lambda: ["shuiyuan"],
+        description="跳过后台 LIVE_STATE 整理的渠道列表（节省公开社区渠道的小模型开销）",
+    )
+
+    # Recall 检索增强（移出 system_prompt、去重、跨 Thread 与工作区 journal 检索）
+    recall_cross_thread_enabled: bool = Field(
+        default=True,
+        description="触发 recall 时是否同时检索同 Principal 其他 Thread 的历史对话 (threads.db events_fts)",
+    )
+    recall_journal_enabled: bool = Field(
+        default=True,
+        description="触发 recall 时是否同时检索当前活跃工作区（本机或远程 worker）下的 .macchiato/journal/*.md",
+    )
+    recall_max_chars: int = Field(
+        default=1000,
+        ge=200,
+        description="单轮附加在 user 消息前的 <memory-recall> 块最大字符数",
+    )
+
 
 class SkillsConfig(BaseModel):
     """可选技能配置（prompts/skills/ + 可选的 Skills CLI 目录）"""

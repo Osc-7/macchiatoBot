@@ -21,6 +21,7 @@ from .models import (
     InboxItem,
     JournalEntry,
     JournalKey,
+    LiveStateItem,
     NewEvent,
     RecoveryReport,
     SearchHit,
@@ -245,6 +246,26 @@ class ThreadStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_inbox_pending
                     ON inbox(thread_id, consumed_turn_id, inbox_id);
+                CREATE TABLE IF NOT EXISTS live_state_items (
+                    owner_ref TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    source_thread_id TEXT NOT NULL,
+                    source_event_seq INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    expires_at TEXT,
+                    PRIMARY KEY(owner_ref, item_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_live_state_owner_version
+                    ON live_state_items(owner_ref, version DESC);
+                CREATE TABLE IF NOT EXISTS live_state_meta (
+                    owner_ref TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
                 """)
             self._ensure_column(conn, "turns", "lease_owner", "TEXT")
             self._ensure_column(conn, "turns", "lease_expires_at", "TEXT")
@@ -1049,7 +1070,13 @@ class ThreadStore:
             return self._inbox(updated_row if updated_row is not None else row)
 
     def search(
-        self, query: str, *, thread_ids: list[str] | None = None, top_k: int = 5
+        self,
+        query: str,
+        *,
+        thread_ids: list[str] | None = None,
+        exclude_thread_id: str | None = None,
+        kinds: list[str] | tuple[str, ...] | None = None,
+        top_k: int = 5,
     ) -> list[SearchHit]:
         query = str(query or "").replace("\x00", " ").strip()
         limit = max(0, int(top_k))
@@ -1058,6 +1085,8 @@ class ThreadStore:
         tokens = [token for token in query.split() if token][:32]
         if not tokens:
             return []
+        kind_list = [str(k).strip() for k in (kinds or []) if str(k).strip()]
+        excl_tid = str(exclude_thread_id or "").strip() or None
         # FTS5 trigram cannot index terms shorter than 3 characters (e.g. 1-2 char CJK words).
         use_like = any(len(token) < 3 for token in tokens)
         fts_ok = False
@@ -1075,6 +1104,13 @@ class ThreadStore:
                 marks = ",".join("?" for _ in thread_ids)
                 clauses.append(f"f.thread_id IN ({marks})")
                 params.extend(thread_ids)
+            if excl_tid:
+                clauses.append("f.thread_id != ?")
+                params.append(excl_tid)
+            if kind_list:
+                marks = ",".join("?" for _ in kind_list)
+                clauses.append(f"f.kind IN ({marks})")
+                params.extend(kind_list)
             params.append(limit)
             try:
                 with self._read() as cur:
@@ -1103,6 +1139,13 @@ class ThreadStore:
                 marks = ",".join("?" for _ in thread_ids)
                 clauses.append(f"e.thread_id IN ({marks})")
                 params.extend(thread_ids)
+            if excl_tid:
+                clauses.append("e.thread_id != ?")
+                params.append(excl_tid)
+            if kind_list:
+                marks = ",".join("?" for _ in kind_list)
+                clauses.append(f"e.kind IN ({marks})")
+                params.extend(kind_list)
             params.append(limit)
             with self._read() as cur:
                 cur.execute(
@@ -1117,6 +1160,19 @@ class ThreadStore:
                     params,
                 )
                 rows = cur.fetchall()
+
+        titles: dict[str, str | None] = {}
+        matched_tids = list({str(row["thread_id"]) for row in rows})
+        if matched_tids:
+            marks = ",".join("?" for _ in matched_tids)
+            with self._read() as cur:
+                cur.execute(
+                    f"SELECT thread_id, title FROM threads WHERE owner_ref=? AND thread_id IN ({marks})",
+                    [self.owner_ref, *matched_tids],
+                )
+                for trow in cur.fetchall():
+                    titles[str(trow["thread_id"])] = trow["title"]
+
         return [
             SearchHit(
                 thread_id=str(row["thread_id"]),
@@ -1126,9 +1182,273 @@ class ThreadStore:
                 role=row["role"],
                 kind=str(row["kind"]),
                 snippet=str(row["text"]),
+                thread_title=titles.get(str(row["thread_id"])),
             )
             for row in rows
         ]
+
+    # ------------------------------------------------------------------
+    # Principal-scoped Shared Memory (LIVE_STATE)
+    # ------------------------------------------------------------------
+
+    def live_state_version(self) -> int:
+        """Return current monotonic LIVE_STATE version for ``self.owner_ref`` (0 if empty)."""
+        with self._read() as cur:
+            row = cur.execute(
+                "SELECT version FROM live_state_meta WHERE owner_ref=?",
+                (self.owner_ref,),
+            ).fetchone()
+            return int(row["version"]) if row is not None else 0
+
+    def list_live_state(
+        self,
+        *,
+        since_version: int = 0,
+        exclude_source_thread_id: str | None = None,
+        include_expired: bool = False,
+        now_iso: str | None = None,
+    ) -> list[LiveStateItem]:
+        """List LIVE_STATE items for ``self.owner_ref`` (active first, newest first)."""
+        now_s = str(now_iso or _now())
+        clauses = ["owner_ref=?"]
+        params: list[Any] = [self.owner_ref]
+        if int(since_version) > 0:
+            clauses.append("version > ?")
+            params.append(int(since_version))
+        excl = str(exclude_source_thread_id or "").strip()
+        if excl:
+            clauses.append("source_thread_id != ?")
+            params.append(excl)
+        if not include_expired:
+            clauses.append("(expires_at IS NULL OR expires_at > ?)")
+            params.append(now_s)
+        with self._read() as cur:
+            cur.execute(
+                f"""
+                SELECT * FROM live_state_items
+                WHERE {' AND '.join(clauses)}
+                ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END ASC,
+                         updated_at DESC,
+                         version DESC
+                """,
+                params,
+            )
+            return [self._live_state_item(r) for r in cur.fetchall()]
+
+    def list_unsynced_threads(
+        self,
+        *,
+        kinds: tuple[str, ...] = ("chat", "cron"),
+        exclude_thread_id: str | None = None,
+        limit: int = 10,
+    ) -> list[ThreadMeta]:
+        """Return open threads whose ``head_seq`` exceeds ``meta_json.state_synced_seq``."""
+        kind_list = [str(k).strip() for k in kinds if str(k).strip()]
+        if not kind_list:
+            return []
+        marks = ",".join("?" for _ in kind_list)
+        clauses = [
+            "owner_ref=?",
+            "status='open'",
+            "head_seq > 0",
+            f"kind IN ({marks})",
+        ]
+        params: list[Any] = [self.owner_ref, *kind_list]
+        excl = str(exclude_thread_id or "").strip()
+        if excl:
+            clauses.append("thread_id != ?")
+            params.append(excl)
+        params.append(max(1, int(limit) * 3))
+        out: list[ThreadMeta] = []
+        with self._read() as cur:
+            cur.execute(
+                f"""
+                SELECT * FROM threads
+                WHERE {' AND '.join(clauses)}
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            for row in cur.fetchall():
+                meta = self._thread(row)
+                synced = int(meta.meta.get("state_synced_seq") or 0)
+                if meta.head_seq > synced:
+                    out.append(meta)
+                    if len(out) >= limit:
+                        break
+        return out
+
+    def apply_live_state_ops(
+        self,
+        ops: list[dict[str, Any]],
+        *,
+        source_thread_id: str,
+        source_event_seq: int,
+        max_items: int = 25,
+        max_summary_chars: int = 220,
+        now_iso: str | None = None,
+    ) -> tuple[int, int]:
+        """Atomically apply LIVE_STATE patch ops and advance ``state_synced_seq``.
+
+        Returns ``(current_version, applied_count)``. When ``ops`` produces zero
+        effective changes, ``version`` is NOT incremented so other Threads see zero
+        spurious update notifications.
+        """
+        now_s = str(now_iso or _now())
+        now_dt = datetime.fromisoformat(now_s)
+        valid_categories = {"schedule", "todo", "project", "decision", "fact"}
+        valid_statuses = {"active", "resolved", "invalidated"}
+
+        with self._write() as cur:
+            # Verify source thread belongs to this owner (if it exists)
+            src_row = cur.execute(
+                "SELECT meta_json FROM threads WHERE thread_id=? AND owner_ref=?",
+                (source_thread_id, self.owner_ref),
+            ).fetchone()
+            if src_row is None:
+                raise KeyError(f"thread 不存在或越权: {source_thread_id}")
+
+            # Purge expired entries opportunistically
+            cur.execute(
+                "DELETE FROM live_state_items WHERE owner_ref=? AND expires_at IS NOT NULL AND expires_at <= ?",
+                (self.owner_ref, now_s),
+            )
+
+            meta_row = cur.execute(
+                "SELECT version FROM live_state_meta WHERE owner_ref=?",
+                (self.owner_ref,),
+            ).fetchone()
+            cur_version = int(meta_row["version"]) if meta_row is not None else 0
+            next_version = cur_version + 1
+            applied = 0
+
+            for raw_op in ops or []:
+                if not isinstance(raw_op, dict):
+                    continue
+                op_kind = str(raw_op.get("op") or "").strip().lower()
+                key = str(raw_op.get("key") or "").strip().lower()[:80]
+                if not key:
+                    continue
+                if op_kind == "remove":
+                    res = cur.execute(
+                        "DELETE FROM live_state_items WHERE owner_ref=? AND item_key=?",
+                        (self.owner_ref, key),
+                    )
+                    if res.rowcount > 0:
+                        applied += 1
+                    continue
+                if op_kind != "upsert":
+                    continue
+                summary = " ".join(str(raw_op.get("summary") or "").split()).strip()
+                if not summary:
+                    continue
+                if len(summary) > max_summary_chars:
+                    summary = summary[: max_summary_chars - 1].rstrip() + "…"
+                category = str(raw_op.get("category") or "fact").strip().lower()
+                if category not in valid_categories:
+                    category = "fact"
+                status = str(raw_op.get("status") or "active").strip().lower()
+                if status not in valid_statuses:
+                    status = "active"
+
+                raw_ttl = raw_op.get("ttl_hours")
+                ttl_hours: float | None = None
+                if raw_ttl is not None:
+                    try:
+                        val = float(raw_ttl)
+                        if val > 0:
+                            ttl_hours = val
+                    except (TypeError, ValueError):
+                        ttl_hours = None
+                if ttl_hours is None:
+                    ttl_hours = 72.0 if status in ("resolved", "invalidated") else 336.0
+                expires_at = (now_dt + timedelta(hours=ttl_hours)).isoformat()
+
+                existing = cur.execute(
+                    "SELECT category, status, summary FROM live_state_items WHERE owner_ref=? AND item_key=?",
+                    (self.owner_ref, key),
+                ).fetchone()
+                if (
+                    existing is not None
+                    and str(existing["category"]) == category
+                    and str(existing["status"]) == status
+                    and str(existing["summary"]) == summary
+                ):
+                    continue
+
+                cur.execute(
+                    """
+                    INSERT INTO live_state_items
+                        (owner_ref, item_key, category, status, summary,
+                         source_thread_id, source_event_seq, version, updated_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_ref, item_key) DO UPDATE SET
+                        category=excluded.category,
+                        status=excluded.status,
+                        summary=excluded.summary,
+                        source_thread_id=excluded.source_thread_id,
+                        source_event_seq=excluded.source_event_seq,
+                        version=excluded.version,
+                        updated_at=excluded.updated_at,
+                        expires_at=excluded.expires_at
+                    """,
+                    (
+                        self.owner_ref,
+                        key,
+                        category,
+                        status,
+                        summary,
+                        source_thread_id,
+                        int(source_event_seq),
+                        next_version,
+                        now_s,
+                        expires_at,
+                    ),
+                )
+                applied += 1
+
+            final_version = cur_version
+            if applied > 0:
+                final_version = next_version
+                cur.execute(
+                    """
+                    INSERT INTO live_state_meta(owner_ref, version, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(owner_ref) DO UPDATE SET
+                        version=excluded.version,
+                        updated_at=excluded.updated_at
+                    """,
+                    (self.owner_ref, final_version, now_s),
+                )
+                # Enforce max_items cap: keep active newest first, evict oldest resolved/stale first
+                cap = max(1, int(max_items))
+                cur.execute(
+                    """
+                    DELETE FROM live_state_items
+                    WHERE owner_ref=? AND item_key NOT IN (
+                        SELECT item_key FROM live_state_items
+                        WHERE owner_ref=?
+                        ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END ASC,
+                                 updated_at DESC,
+                                 version DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (self.owner_ref, self.owner_ref, cap),
+                )
+
+            # Advance state_synced_seq on source_thread_id monotonically
+            merged_meta = self._parse_meta_json(src_row)
+            prev_seq = int(merged_meta.get("state_synced_seq") or 0)
+            if int(source_event_seq) > prev_seq:
+                merged_meta["state_synced_seq"] = int(source_event_seq)
+                cur.execute(
+                    "UPDATE threads SET meta_json=? WHERE thread_id=? AND owner_ref=?",
+                    (_json(merged_meta), source_thread_id, self.owner_ref),
+                )
+
+            return final_version, applied
 
     def context(self, thread_id: str, seq: int, n: int = 5) -> list[ThreadEvent]:
         if self.get_thread(thread_id) is None:
@@ -1513,4 +1833,19 @@ class ThreadStore:
             result_ref=row["result_ref"],
             created_at=str(row["created_at"]),
             finished_at=row["finished_at"],
+        )
+
+    @staticmethod
+    def _live_state_item(row: sqlite3.Row) -> LiveStateItem:
+        return LiveStateItem(
+            owner_ref=str(row["owner_ref"]),
+            item_key=str(row["item_key"]),
+            category=str(row["category"]),
+            status=str(row["status"]),
+            summary=str(row["summary"]),
+            source_thread_id=str(row["source_thread_id"]),
+            source_event_seq=int(row["source_event_seq"]),
+            version=int(row["version"]),
+            updated_at=str(row["updated_at"]),
+            expires_at=row["expires_at"],
         )

@@ -1009,6 +1009,13 @@ async def _main() -> None:
     # 从而跟随会话 provider / frontend_providers / /model。全局 client 不感知 session。
     summary_llm_client = LLMClient(config=cfg)
     summarizer = SessionSummarizer(llm_client=summary_llm_client)
+    from system.automation.live_state_worker import (
+        LiveStateWorker,
+        set_live_state_worker,
+    )
+
+    live_state_worker = LiveStateWorker(config=cfg)
+    set_live_state_worker(live_state_worker)
     core_pool = CorePool(
         config=cfg,
         kernel=kernel,
@@ -1173,6 +1180,8 @@ async def _main() -> None:
         await ipc.stop_accepting()
         await scheduler.stop()
         await scheduler_runtime.stop()
+        await live_state_worker.close()
+        set_live_state_worker(None)
         await core_pool.evict_all()
         await gateway.close()
         ipc.close_stores()

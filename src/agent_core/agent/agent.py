@@ -247,9 +247,10 @@ class AgentCore:
         self._usage_calls: List[tuple[int, int, int, int]] = []
         # 上一轮 LLM 的 prompt_tokens，供工作记忆阈值判断
         self._last_prompt_tokens: Optional[int] = None
-        # 最近一次 memory recall 结果（每轮 prepare_turn 更新；__init__ 必须初始化，
-        # 否则 _build_system_prompt 在首次 prepare_turn 前调用时会触发 AttributeError）
+        # 最近一次 memory recall 结果（诊断/测试保留；不再注入 system_prompt 以保护前缀缓存）
         self._last_recall_result: RecallResult = RecallResult()
+        # 本会话已注入过上下文的 recall 条目去重集合（压缩或重置时清空）
+        self._seen_recall_keys: set[str] = set()
         # 当前轮次（每次 process_input 递增）
         self._current_turn_id = 0
         # 会话起始时间
@@ -1204,15 +1205,82 @@ class AgentCore:
         # 这里每轮都刷新 recognize_image 的可见性。
         self._refresh_recognize_image_visibility()
 
-        if self._memory_enabled and self._recall_policy.should_recall(text):
+        recall_preface = ""
+        live_state_preface = ""
+        scopes = (
+            set(getattr(self._core_profile, "visible_memory_scopes", None) or [])
+            if self._core_profile is not None
+            else {"working", "long_term", "content", "chat"}
+        )
+        if (
+            self._memory_enabled
+            and any(s in scopes for s in ("long_term", "content", "chat"))
+            and self._recall_policy.should_recall(text)
+        ):
+            from agent_core.memory.recall import extract_recall_keywords
+            from agent_core.memory.workspace_journal import (
+                search_workspace_journal_for_agent,
+            )
+
+            terms = extract_recall_keywords(text)
+            journal_hits: List[Dict[str, Any]] = []
+            if bool(getattr(self._config.memory, "recall_journal_enabled", True)):
+                journal_hits = await search_workspace_journal_for_agent(
+                    self, terms, top_n=2
+                )
+            use_cross_thread = bool(
+                getattr(self._config.memory, "recall_cross_thread_enabled", True)
+            )
             recall_result = await asyncio.to_thread(
                 self._recall_policy.recall,
                 query=text,
-                corpus=self._memory_corpus,
+                corpus=self._memory_corpus if "content" in scopes or "long_term" in scopes else None,
+                thread_store=self._thread_store if use_cross_thread else None,
+                exclude_thread_id=self._thread_id,
+                journal_hits=journal_hits,
+                tz_name=str(self._timezone),
             )
             self._last_recall_result = recall_result
+            unseen = recall_result.filter_unseen(self._seen_recall_keys)
+            if not unseen.is_empty():
+                max_recall_chars = int(
+                    getattr(self._config.memory, "recall_max_chars", 1000) or 1000
+                )
+                recall_preface, rendered_keys = unseen.to_user_preface(
+                    max_chars=max_recall_chars
+                )
+                self._seen_recall_keys.update(rendered_keys)
         else:
             self._last_recall_result = RecallResult()
+
+        # Principal 级共享实时状态 (LIVE_STATE)：首轮注入一次快照，后续仅当其他 Thread 产生变更时尾插小段 diff
+        if (
+            self._memory_enabled
+            and self._thread_store is not None
+            and self._thread_id
+            and any(s in scopes for s in ("long_term", "chat"))
+            and bool(getattr(self._config.memory, "live_state_enabled", True))
+        ):
+            try:
+                from agent_core.memory.live_state import (
+                    build_live_state_preface_for_turn,
+                )
+
+                live_state_preface, _ver = build_live_state_preface_for_turn(
+                    self._thread_store,
+                    self._thread_id,
+                    tz_name=str(self._timezone),
+                    max_chars=int(
+                        getattr(self._config.memory, "live_state_max_chars", 1800)
+                        or 1800
+                    ),
+                )
+            except Exception:
+                logger.debug(
+                    "AgentCore: build live_state preface failed thread=%s",
+                    self._thread_id,
+                    exc_info=True,
+                )
 
         # 主模型无 vision 且配置了 vision_provider 时，把本轮 image/video 折叠成文字占位；
         # 原始条目登记到 _last_unseen_media，供 recognize_image 工具按 name 回查。
@@ -1305,6 +1373,19 @@ class AgentCore:
                     self._thread_id,
                     exc_info=True,
                 )
+
+        # 将缓存友好的动态记忆块（<shared-state*> 与去重后的 <memory-recall>）仅拼入本轮内存上下文，
+        # 不写入 events.user_input 原始持久化记录，也不改动静态 system_prompt。
+        transient_blocks = [
+            b for b in (live_state_preface, recall_preface) if b and b.strip()
+        ]
+        if transient_blocks:
+            prefix_blob = "\n\n".join(transient_blocks)
+            effective_text = (
+                f"{prefix_blob}\n\n{effective_text}"
+                if effective_text.strip()
+                else prefix_blob
+            )
 
         if _should_attach_user_time_stamp(effective_text, effective_media_items):
             effective_text = apply_user_message_time_prefix(
@@ -2566,6 +2647,7 @@ class AgentCore:
         self._current_turn_id = 0
         self._last_prompt_tokens = None
         self._last_recall_result = RecallResult()
+        self._seen_recall_keys.clear()
         self._pending_multimodal_items.clear()
         self._last_history_id = 0
         self.reset_token_usage()
@@ -2584,6 +2666,7 @@ class AgentCore:
         self._last_history_id = 0
         self._session_start_time = datetime.now(dt_timezone.utc).isoformat()
         self._current_turn_id = 0
+        self._seen_recall_keys.clear()
         self.reset_token_usage()
         # 清空工作记忆
         self._working_memory = WorkingMemory(

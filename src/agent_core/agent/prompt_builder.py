@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any, List
 
-from agent_core.memory import RecallResult
 from agent_core.prompts.loader import PromptMode
 from agent_core.prompts.loader import build_system_prompt as build_prompt
 from agent_core.prompts.loader import get_recipe, resolve_skills_roots
@@ -195,13 +194,13 @@ def build_agent_system_prompt(agent: Any) -> str:
                     excerpt = md_content
                 parts.append("\n## 核心记忆 (MEMORY.md)")
                 parts.append(excerpt)
-        # long_term / content: recall 结果
-        if any(s in scopes for s in ("long_term", "content")):
-            recall_ctx = getattr(agent, "_last_recall_result", RecallResult())
-            recall_text = recall_ctx.to_context_string()
-            if recall_text:
-                parts.append(f"\n{recall_text}")
         if parts:
+            parts.insert(
+                0,
+                "（注：若用户消息前附有 <shared-state> / <shared-state-update> 或 <memory-recall>，"
+                "代表同账号跨会话最新状态与即时检索结果；同一事项冲突时按时间以 "
+                "<shared-state*> > 最近话题 > MEMORY.md 最新结论为准。）\n",
+            )
             prompt += "\n\n# 记忆上下文\n\n" + "\n".join(parts)
 
     # automation 摘要：仅注入给管理员或非多租户隔离会话，避免全局摘要泄漏给普通成员或群 Space

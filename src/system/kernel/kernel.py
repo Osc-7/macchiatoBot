@@ -659,6 +659,21 @@ class AgentKernel:
         old_messages = messages[:split_idx]
         new_messages = messages[split_idx:]
 
+        # 剥离待折叠旧消息中的瞬态上下文包裹块（<shared-state*> / <memory-recall>），避免摘要套娃
+        try:
+            from agent_core.memory.live_state import strip_transient_context_blocks
+
+            cleaned_old: list[dict[str, Any]] = []
+            for m in old_messages:
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    stripped = strip_transient_context_blocks(m["content"])
+                    cleaned_old.append({**m, "content": stripped or m["content"]})
+                else:
+                    cleaned_old.append(m)
+            old_messages = cleaned_old
+        except Exception:
+            pass
+
         wm = getattr(agent, "_working_memory", None)
         fold_before = int(getattr(wm, "compression_round", 0) or 0) if wm else 0
         summary_text = await cls._summarize_messages(agent, old_messages)
@@ -678,6 +693,18 @@ class AgentKernel:
             cls._record_thread_fold(agent, summary_msg["content"], fold_before + 1)
         else:
             ctx.messages = list(new_messages)
+
+        # 压缩后重置会话内 recall 去重集合与 LIVE_STATE 已读水位，使新窗口在下一轮自然对齐干净基线
+        seen_keys = getattr(agent, "_seen_recall_keys", None)
+        if isinstance(seen_keys, set):
+            seen_keys.clear()
+        t_store = getattr(agent, "_thread_store", None)
+        t_id = getattr(agent, "_thread_id", None)
+        if t_store is not None and t_id:
+            try:
+                t_store.update_thread_meta(str(t_id), {"seen_state_version": 0})
+            except Exception:
+                pass
 
         # 自动压缩路径与 /compress 一致：远程状态若仍有效，补一条切换提示。
         try:

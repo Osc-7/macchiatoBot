@@ -91,6 +91,7 @@ class _ACPSession:
         cwd: Path,
         parent_session_id: str,
         approval_bypass: bool = False,
+        os_user: Optional[str] = None,
     ) -> None:
         self.child_thread_id = child_thread_id
         self.agent_name = agent_name
@@ -98,6 +99,7 @@ class _ACPSession:
         self.cwd = cwd.resolve()
         self.parent_session_id = parent_session_id
         self.approval_bypass = approval_bypass
+        self.os_user = (os_user or "").strip() or None
 
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task[None]] = None
@@ -143,7 +145,24 @@ class _ACPSession:
             raise ValueError(f"ACP Agent {self.agent_name!r} 未配置 command")
         self.cwd.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
-        for k, v in (self.agent_cfg.env or {}).items():
+        cfg_env = dict(self.agent_cfg.env or {})
+        if "HOME" not in cfg_env and self.os_user:
+            # Daemon runs with HOME=/root while CLI/bash logins for a Principal live in
+            # that Principal's OS home (e.g. /home/m_principal_xxx/.claude, .codex, .gemini, agy).
+            resolved_home: Optional[str] = None
+            try:
+                import pwd
+
+                pw_dir = pwd.getpwnam(self.os_user).pw_dir
+                if pw_dir and Path(pw_dir).is_dir():
+                    resolved_home = pw_dir
+            except (ImportError, KeyError, OSError):
+                cand = Path(f"/home/{self.os_user}")
+                if cand.is_dir():
+                    resolved_home = str(cand)
+            if resolved_home:
+                env["HOME"] = resolved_home
+        for k, v in cfg_env.items():
             env[str(k)] = _expand_env_value(str(v))
 
         self._proc = await asyncio.create_subprocess_exec(
@@ -624,6 +643,7 @@ class ACPRunner:
             cwd=cwd,
             parent_session_id=ctx.parent_session_id,
             approval_bypass=self._resolve_approval_bypass(ctx),
+            os_user=ctx.caller_os_user,
         )
         await sess.start()
         self._sessions[ctx.child_thread_id] = sess

@@ -481,6 +481,34 @@ class ThreadCoordinator:
                 self._max_wakeable_inbox_id(store, thread_id) if is_wake else 0
             )
             try:
+                # Before executing a cron or cross-Thread turn, opportunistically flush any
+                # unsynced sibling Threads of this owner into LIVE_STATE (fast no-op when synced).
+                try:
+                    from system.automation.live_state_worker import (
+                        get_live_state_worker,
+                    )
+
+                    live_worker = get_live_state_worker()
+                    if live_worker is not None:
+                        tmeta = store.get_thread(thread_id)
+                        if tmeta is None or tmeta.kind in ("chat", "cron"):
+                            is_cron_turn = bool(
+                                (tmeta is not None and tmeta.kind == "cron")
+                                or record.kind == "cron"
+                            )
+                            await live_worker.flush_owner_before_turn(
+                                store,
+                                current_thread_id=thread_id,
+                                is_cron=is_cron_turn,
+                                channel_id=record.channel_id or "",
+                            )
+                except Exception:
+                    logger.debug(
+                        "thread pre-turn live_state flush skipped thread=%s",
+                        thread_id,
+                        exc_info=True,
+                    )
+
                 base_seq = store.start_turn(thread_id, record.turn_id)
                 runner_task = asyncio.create_task(
                     runner(record, base_seq),
@@ -557,6 +585,25 @@ class ThreadCoordinator:
                     except Exception:
                         logger.debug(
                             "thread post-commit deferred cron archive skipped thread=%s",
+                            thread_id,
+                            exc_info=True,
+                        )
+                    # Schedule debounced Sleep-time LIVE_STATE update for this Thread
+                    try:
+                        from system.automation.live_state_worker import (
+                            get_live_state_worker,
+                        )
+
+                        live_worker = get_live_state_worker()
+                        if live_worker is not None:
+                            live_worker.notify_turn_committed(
+                                store,
+                                thread_id,
+                                channel_id=record.channel_id or "",
+                            )
+                    except Exception:
+                        logger.debug(
+                            "thread post-commit live_state notify skipped thread=%s",
                             thread_id,
                             exc_info=True,
                         )

@@ -10,17 +10,76 @@
  *   2. 补上去的函数是**闭包**，不读 `this`；需要的配置在安装时抓一次。
  */
 import { RemoteError } from "@deepseek-ai/dsh-typert-protocol";
+import { labConfig, mbotIdentity } from "./lab/config.js";
 import { remoteChannel } from "./lab/remote-fs.js";
-import { resolveSessionWorkspace } from "./lab/workspace-model.js";
+import { MbotLink, authenticateDsh } from "./lab/wire.js";
+import { getBinding, resolveSessionWorkspace } from "./lab/workspace-model.js";
 
 function quote(value) {
 	return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
-/** 这个会话绑了哪台机器（机器/proj/目录三层解析）；没绑返回 null（回落到官方实现）。 */
-function remoteWorkspaceOf(sessionId) {
-	const selection = resolveSessionWorkspace(sessionId);
-	return selection && selection.login ? selection : null;
+/** Short TTL cache of daemon-side Thread remote workspace so file browser works with `/workspace` and LLM `switch_workspace`. */
+const DAEMON_WS_CACHE = new Map();
+const DAEMON_WS_TTL_MS = 5_000;
+
+export function invalidateRemoteWorkspaceCache(sessionId) {
+	if (!sessionId) DAEMON_WS_CACHE.clear();
+	else DAEMON_WS_CACHE.delete(String(sessionId));
+}
+
+/** 查询当前会话所在 Thread 的远程工作区（优先读显式本地三层绑定，其次查 daemon 侧 Thread 真实绑定）。 */
+async function remoteWorkspaceOf(sessionId) {
+	const sid = String(sessionId ?? "").trim();
+	if (!sid) return null;
+	if (getBinding(sid)) {
+		try {
+			const selection = resolveSessionWorkspace(sid);
+			return selection && selection.login ? selection : null;
+		} catch {
+			return null;
+		}
+	}
+	const cached = DAEMON_WS_CACHE.get(sid);
+	if (cached && Date.now() - cached.at < DAEMON_WS_TTL_MS) return cached.value;
+	const config = labConfig();
+	if (config.canned) return null;
+	const identity = mbotIdentity(sid, config);
+	let link;
+	try {
+		link = await MbotLink.open(config.socket, { timeoutMs: 3_000 });
+		await authenticateDsh(link, {
+			clientId: `${identity.clientId}:fs-probe`,
+			config,
+			dshSessionId: sid,
+			threadTitle: identity.threadTitle,
+			ensureThread: Boolean(identity.pinnedThreadId),
+			timeoutMs: 5_000,
+		});
+		if (!identity.pinnedThreadId) {
+			DAEMON_WS_CACHE.set(sid, { at: Date.now(), value: null });
+			return null;
+		}
+		const status = await link.request(
+			"remote_workspace_status",
+			{ client_id: `${identity.clientId}:fs-probe` },
+			{ timeoutMs: 5_000 },
+		);
+		const st = status?.state;
+		const val =
+			status?.active === true && st?.login
+				? {
+						login: String(st.login),
+						root: String(st.resolved_path || st.requested_path || "/root"),
+					}
+				: null;
+		DAEMON_WS_CACHE.set(sid, { at: Date.now(), value: val });
+		return val;
+	} catch {
+		return null;
+	} finally {
+		link?.close();
+	}
 }
 
 /**
@@ -46,7 +105,7 @@ export function installRemoteWorkspaceFiles(service) {
 
 	const overrides = {
 		async read(workspaceFileScope, path, range, signal) {
-			const workspace = remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
 			if (!workspace) return base.read(workspaceFileScope, path, range, signal);
 			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
 			if (!channel) return base.read(workspaceFileScope, path, range, signal);
@@ -89,7 +148,7 @@ export function installRemoteWorkspaceFiles(service) {
 		},
 
 		async readBytes(workspaceFileScope, path, range, signal) {
-			const workspace = remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
 			if (!workspace) return base.readBytes(workspaceFileScope, path, range, signal);
 			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
 			if (!channel) return base.readBytes(workspaceFileScope, path, range, signal);
@@ -119,7 +178,7 @@ export function installRemoteWorkspaceFiles(service) {
 		},
 
 		async readAll(workspaceFileScope, path, signal) {
-			const workspace = remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
 			if (!workspace) return base.readAll(workspaceFileScope, path, signal);
 			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
 			if (!channel) return base.readAll(workspaceFileScope, path, signal);
@@ -152,14 +211,14 @@ export function installRemoteWorkspaceFiles(service) {
 		},
 
 		async readRelated(workspaceFileScope, path, relativePath, signal) {
-			const workspace = remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
 			if (!workspace) return base.readRelated(workspaceFileScope, path, relativePath, signal);
 			const joined = `${String(path).replace(/\/[^/]*$/, "")}/${relativePath}`.replace(/\/\.\//g, "/");
 			return overrides.readAll(workspaceFileScope, joined, signal);
 		},
 
 		async stat(workspaceFileScope, path, signal) {
-			const workspace = remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
 			if (!workspace) return base.stat(workspaceFileScope, path, signal);
 			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
 			if (!channel) return base.stat(workspaceFileScope, path, signal);
@@ -177,7 +236,7 @@ export function installRemoteWorkspaceFiles(service) {
 		},
 
 		async list(workspaceFileScope, path, signal) {
-			const workspace = remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
 			if (!workspace) return base.list(workspaceFileScope, path, signal);
 			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
 			if (!channel) return base.list(workspaceFileScope, path, signal);

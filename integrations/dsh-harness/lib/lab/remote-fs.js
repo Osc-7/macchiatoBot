@@ -114,19 +114,34 @@ export async function remoteChannel({ key, login, path, force = false }) {
 	const auth = await authenticateDsh(link, {
 		clientId: identity.clientId,
 		config,
+		dshSessionId: String(key),
 		threadTitle: identity.threadTitle,
 		ensureThread: true,
 		timeoutMs: 30_000,
 	});
 	const resolvedSessionId = auth.kernelSessionId || identity.sessionId;
-	const used = await link.request(
-		"remote_workspace_use",
-		{ client_id: identity.clientId, login, path: path || "/root", profile: "dev" },
-		{ timeoutMs: 40_000 },
+	const status = await link.request(
+		"remote_workspace_status",
+		{ client_id: identity.clientId },
+		{ timeoutMs: 20_000 },
 	);
-	if (used && used.ok === false) {
-		link.close();
-		throw new MbotError(`${login} 拒绝工作区 ${path}`, { code: "WORKSPACE_REMOTE_FAILED" });
+	const curState = status?.state;
+	const targetPath = path || "~";
+	const alreadyActive =
+		status?.active === true &&
+		status?.worker_online === true &&
+		curState?.login === login &&
+		(curState?.resolved_path === targetPath || curState?.requested_path === targetPath);
+	if (!alreadyActive) {
+		const used = await link.request(
+			"remote_workspace_use",
+			{ client_id: identity.clientId, login, path: targetPath, profile: "dev" },
+			{ timeoutMs: 40_000 },
+		);
+		if (used && used.ok === false) {
+			link.close();
+			throw new MbotError(`${login} 拒绝工作区 ${path}`, { code: "WORKSPACE_REMOTE_FAILED" });
+		}
 	}
 	const channel = new RemoteChannel(link, identity.clientId, resolvedSessionId, signature);
 	POOL.set(key, channel);

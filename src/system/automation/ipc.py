@@ -274,7 +274,9 @@ class AutomationIPCServer:
                     method = str(req.get("method") or "")
                     params = req.get("params") or {}
                     if method == "run_turn_stream":
-                        await self._handle_run_turn_stream(req_id, params, writer)
+                        await self._handle_run_turn_stream(
+                            req_id, params, writer, reader=reader
+                        )
                         continue
                     result = await self._dispatch(method, params)
                     payload = {"id": req_id, "ok": True, "result": result}
@@ -303,6 +305,8 @@ class AutomationIPCServer:
         req_id: Any,
         params: Dict[str, Any],
         writer: asyncio.StreamWriter,
+        *,
+        reader: Optional[asyncio.StreamReader] = None,
     ) -> None:
         client_id = self._client_key(str(params.get("client_id") or "default"))
         if client_id not in self._client_active_session:
@@ -429,20 +433,74 @@ class AutomationIPCServer:
                 if key.startswith("_ipc_")
             }
             runtime_metadata["_endpoint_hooks"] = hooks
-            handle = await self._endpoint().handle_input(
-                auth,
-                AgentRequest(
-                    text=text,
-                    thread_id=params.get("thread_id"),
-                    content_refs=(
-                        list(meta_dict.get("content_refs") or [])
-                        if isinstance(meta_dict.get("content_refs"), list)
-                        else []
-                    ),
-                    metadata=meta_dict,
-                    runtime_metadata=runtime_metadata,
-                ),
+            ch_sess = self._channel_sessions.get(client_id)
+            cancel_on_disconnect = bool(params.get("cancel_on_disconnect")) or (
+                ch_sess is not None and ch_sess.channel_id == "dsh"
             )
+            req_tid = str(params.get("thread_id") or "").strip() or None
+            turn_task = asyncio.create_task(
+                self._endpoint().handle_input(
+                    auth,
+                    AgentRequest(
+                        text=text,
+                        thread_id=req_tid,
+                        content_refs=(
+                            list(meta_dict.get("content_refs") or [])
+                            if isinstance(meta_dict.get("content_refs"), list)
+                            else []
+                        ),
+                        metadata=meta_dict,
+                        runtime_metadata=runtime_metadata,
+                    ),
+                )
+            )
+            eof_task: Optional[asyncio.Task[bytes]] = None
+            disconnected_abort = False
+            if cancel_on_disconnect and reader is not None:
+                eof_task = asyncio.create_task(reader.read(1))
+            try:
+                if eof_task is not None:
+                    done, _ = await asyncio.wait(
+                        {turn_task, eof_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if eof_task in done and not turn_task.done():
+                        try:
+                            chunk = eof_task.result()
+                        except Exception:
+                            chunk = b""
+                        if chunk == b"":
+                            disconnected_abort = True
+                            _mark_stream_disconnected(
+                                ConnectionResetError("client closed stream socket")
+                            )
+                            turn_task.cancel()
+                            cancel_coros = [
+                                self._endpoint().cancel_thread(auth, req_tid)
+                            ]
+                            if self._terminal is not None:
+                                cancel_sid = (
+                                    f"thread:{auth.owner_ref}:{req_tid}"
+                                    if req_tid
+                                    else active_session
+                                )
+                                if cancel_sid and not cancel_sid.endswith(":"):
+                                    cancel_coros.append(
+                                        self._terminal.cancel(cancel_sid)
+                                    )
+                            await asyncio.gather(
+                                *cancel_coros, return_exceptions=True
+                            )
+                handle = await turn_task
+            finally:
+                if eof_task is not None and not eof_task.done():
+                    eof_task.cancel()
+                    try:
+                        await eof_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+            if disconnected_abort:
+                return
             active_session = f"thread:{auth.owner_ref}:{handle.thread_id}"
             self._client_active_session[client_id] = active_session
             result_meta = dict(handle.result_metadata or {})
@@ -1177,19 +1235,20 @@ class AutomationIPCServer:
         if session is None:
             raise AuthRequired("未登录")
         if method == "thread_bind_redeem":
-            if session.channel_id != "feishu":
-                raise AuthError("绑定码只适用于飞书")
+            if session.channel_id not in {"feishu", "dsh", "web"}:
+                raise AuthError("当前渠道不支持绑定码兑换")
             external_id = str(params.get("external_id") or "").strip()
             if not external_id:
-                raise AuthRequired("缺少飞书 open_id")
+                raise AuthRequired(f"缺少 {session.channel_id} external_id")
             binding = self._auth_store.redeem_binding_code(
                 str(params.get("code") or ""),
-                channel_id="feishu",
+                channel_id=session.channel_id,
                 external_id=external_id,
             )
             return {
                 "binding_id": binding.binding_id,
                 "principal_id": binding.principal_id,
+                "channel_id": binding.channel_id,
                 "external_id": binding.external_id,
             }
         if method == "thread_login":
@@ -1231,9 +1290,39 @@ class AutomationIPCServer:
         auth = self._auth_contexts.get(client_id)
         if auth is None:
             raise AuthRequired("未登录")
-        if method in {"thread_switch", "thread_new", "thread_delete"}:
+        if method in {
+            "thread_switch",
+            "thread_new",
+            "thread_delete",
+            "thread_rename",
+            "thread_cancel",
+        }:
             if str(getattr(auth, "author_ref", "") or "").startswith("ext:"):
                 raise AuthError("未绑定的外部身份不能修改群 Thread 状态")
+        if method == "thread_whoami":
+            return endpoint.whoami(auth)
+        if method == "thread_rename":
+            return endpoint.rename_thread(
+                auth,
+                str(params.get("thread_id") or ""),
+                str(params.get("title") or ""),
+            )
+        if method == "thread_cancel":
+            tid = str(params.get("thread_id") or "").strip() or None
+            cancelled = await endpoint.cancel_thread(auth, tid)
+            if self._terminal is not None:
+                eff_tid = tid or endpoint.active_thread(auth) or ""
+                if eff_tid:
+                    try:
+                        cancelled = (
+                            await self._terminal.cancel(
+                                f"thread:{auth.owner_ref}:{eff_tid}"
+                            )
+                            or cancelled
+                        )
+                    except Exception:
+                        pass
+            return {"cancelled": cancelled}
         if method == "thread_list":
             raw_limit = params.get("limit")
             limit = 20
@@ -1283,7 +1372,29 @@ class AutomationIPCServer:
             ):
                 raise AuthError("只能在已绑定的 CLI 会话中签发飞书绑定码")
             code = self._auth_store.issue_binding_code(auth.principal_id, "feishu")
-            return {"code": code}
+            return {"code": code, "channel_id": "feishu"}
+        if method == "thread_bind_issue":
+            target_channel = (
+                str(params.get("channel_id") or "dsh").strip().lower() or "dsh"
+            )
+            if target_channel not in {"feishu", "dsh", "web"}:
+                raise ValueError(f"不支持签发该渠道绑定码: {target_channel}")
+            if (
+                auth.owner_ref != auth.principal_id
+                or not auth.binding_id
+                or str(getattr(auth, "author_ref", "") or "").startswith("ext:")
+            ):
+                raise AuthError("只能在已绑定的个人 Principal 会话中签发绑定码")
+            if target_channel == "feishu" and auth.channel_id not in {"cli", "dsh"}:
+                raise AuthError("飞书绑定码请从已绑定的 CLI 或 DSH 个人会话签发")
+            code = self._auth_store.issue_binding_code(
+                auth.principal_id, target_channel
+            )
+            return {
+                "code": code,
+                "channel_id": target_channel,
+                "principal_id": auth.principal_id,
+            }
         if method == "thread_input":
             handle = await endpoint.handle_input(
                 auth, AgentRequest(text=str(params.get("text") or ""), thread_id=params.get("thread_id"))
@@ -1333,13 +1444,17 @@ class AutomationIPCServer:
         if method in {
             "hello",
             "thread_login",
+            "thread_whoami",
             "thread_list",
             "thread_history",
             "thread_switch",
             "thread_new",
+            "thread_rename",
+            "thread_cancel",
             "thread_follow",
             "thread_delete",
             "thread_bind_feishu",
+            "thread_bind_issue",
             "thread_bind_redeem",
             "thread_input",
         }:
@@ -1643,10 +1758,45 @@ class AutomationIPCServer:
             return {"ok": True, "state": state}
 
         if method == "remote_workspace_status":
-            return self._gateway.remote_workspace_status(active_session)
+            req_sid = str(params.get("session_id") or "").strip()
+            target_sid = (
+                self._kernel_session_id(client_id, req_sid)
+                if req_sid
+                else active_session
+            )
+            if req_sid:
+                self._require_session_access(client_id, target_sid)
+            return self._gateway.remote_workspace_status(target_sid)
 
         if method == "remote_workspace_release":
             return await self._gateway.remote_workspace_release(active_session)
+
+        if method == "tool_exec":
+            if auth is None or str(getattr(auth, "author_ref", "") or "").startswith(
+                "ext:"
+            ):
+                from system.automation.auth.models import AuthError
+
+                raise AuthError("未绑定的外部身份无权调用 tool_exec")
+            if auth.owner_ref != auth.principal_id:
+                from system.automation.auth.models import AuthError
+
+                raise AuthError("仅个人 Principal 会话允许调用 tool_exec")
+            req_sid = str(params.get("session_id") or "").strip()
+            target_sid = (
+                self._kernel_session_id(client_id, req_sid)
+                if req_sid
+                else active_session
+            )
+            if not target_sid or target_sid.endswith(":"):
+                target_sid = self._endpoint().kernel_session_for_chat(auth)
+            self._require_session_access(client_id, target_sid)
+            tool_name = str(params.get("tool") or "").strip()
+            raw_args = params.get("args")
+            tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+            return await self._gateway.execute_tool_for_session(
+                target_sid, tool_name, tool_args
+            )
 
         if method == "mcp_list":
             return await self._gateway.mcp_list(active_session)

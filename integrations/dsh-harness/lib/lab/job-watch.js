@@ -88,7 +88,14 @@ export function trackJob({ agent, jobId, command = "", clientId, log = () => {} 
 		let link;
 		try {
 			link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
-			await authenticateDsh(link, { clientId: identity.clientId, config, timeoutMs: 10_000 });
+			await authenticateDsh(link, {
+				clientId: identity.clientId,
+				config,
+				dshSessionId: sessionId,
+				threadTitle: identity.threadTitle,
+				ensureThread: Boolean(sessionId),
+				timeoutMs: 10_000,
+			});
 			const response = await link.request(
 				"tool_exec",
 				{ client_id: identity.clientId, tool: "bash", args: { job_status: jobId } },

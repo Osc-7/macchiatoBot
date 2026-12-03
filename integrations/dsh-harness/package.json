@@ -46,6 +46,7 @@
     "patch:dsh-web:check": "node scripts/patch-dsh-web-url.mjs --check",
     "smoke:stall": "node scripts/smoke-stall.mjs",
     "smoke:approval": "node scripts/smoke-approval.mjs",
-    "smoke:jobwatch": "node scripts/smoke-jobwatch.mjs"
+    "smoke:jobwatch": "node scripts/smoke-jobwatch.mjs",
+    "smoke:threads": "node scripts/smoke-threads.mjs"
   }
 }

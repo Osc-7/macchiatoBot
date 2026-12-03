@@ -9,6 +9,7 @@
  * （`patch_turn_cancel.py`，见 ops.md §7-5）。
  */
 import net from "node:net";
+import { getPinnedThread, setPinnedThread } from "./config.js";
 
 export class MbotError extends Error {
 	constructor(message, { code = "MBOT_ERROR", info } = {}) {
@@ -258,12 +259,16 @@ export class MbotLink {
 	}
 }
 
-/** Cache DSH threadTitle → daemon thread_id within this process. */
+/** Cache (ownerRef + dshSessionId/threadTitle) → daemon thread_id within this process. */
 const DSH_THREAD_CACHE = new Map();
+
+export function clearDshThreadCache() {
+	DSH_THREAD_CACHE.clear();
+}
 
 /**
  * Channel-level IPC authentication (`hello("dsh", channel_token)`),
- * sufficient for daemon-wide callback RPCs like `resolve_permission`.
+ * sufficient for daemon-wide callback RPCs like `resolve_permission` or `thread_bind_redeem`.
  */
 export async function authenticateDshChannel(link, { clientId, config, timeoutMs = 15_000 }) {
 	return link.request(
@@ -280,39 +285,73 @@ export async function authenticateDshChannel(link, { clientId, config, timeoutMs
 }
 
 /**
+ * Redeem a 6-digit Principal binding code on the `dsh` channel.
+ */
+export async function redeemDshBindCode(link, { clientId, config, code, externalId, timeoutMs = 15_000 }) {
+	await authenticateDshChannel(link, { clientId, config, timeoutMs });
+	return link.request(
+		"thread_bind_redeem",
+		{
+			client_id: clientId,
+			code: String(code ?? "").trim(),
+			external_id: String(externalId ?? "").trim(),
+		},
+		{ timeoutMs },
+	);
+}
+
+/**
  * Full Principal + Thread authentication for DSH:
  *   1. `hello("dsh", channel_token)`
- *   2. `thread_login(external_id)` (binds to explicit DSH binding or same-UID CLI Principal)
- *   3. Optional per-DSH-session Thread resolution (`thread_list` / `thread_new` + `thread_switch`)
+ *   2. `thread_login(external_id)` (binds to explicit DSH Principal binding or same-UID local Principal)
+ *   3. Optional per-DSH-session Thread resolution:
+ *      - Explicit `threadId` or persisted `getPinnedThread(dshSessionId)` (`/thread use` or previously resolved session)
+ *      - Otherwise `thread_list` by `threadTitle` or `thread_new`, then persist mapping for O(1) reuse.
  */
 export async function authenticateDsh(
 	link,
-	{ clientId, config, externalId, threadTitle = "", ensureThread = false, timeoutMs = 30_000 },
+	{
+		clientId,
+		config,
+		externalId,
+		dshSessionId = "",
+		threadId: explicitThreadId = "",
+		threadTitle = "",
+		displayTitle = "",
+		ensureThread = false,
+		timeoutMs = 30_000,
+	},
 ) {
 	await authenticateDshChannel(link, { clientId, config, timeoutMs });
+	const effExt = externalId !== undefined ? externalId : (config?.externalId ?? "");
 	const login = await link.request(
 		"thread_login",
 		{
 			client_id: clientId,
-			external_id: externalId ?? config?.externalId ?? "",
+			external_id: effExt,
 			endpoint_id: clientId,
 		},
 		{ timeoutMs },
 	);
 	const ownerRef = String(login?.owner_ref ?? "").trim();
 	let threadId = String(login?.active_thread_id ?? "").trim();
-	if (ensureThread && threadTitle) {
-		let resolved = DSH_THREAD_CACHE.get(threadTitle) || "";
+	if (ensureThread && (explicitThreadId || dshSessionId || threadTitle)) {
+		const cacheKey = `${ownerRef}|${dshSessionId || threadTitle}`;
+		let resolved =
+			String(explicitThreadId || "").trim() ||
+			(dshSessionId ? getPinnedThread(dshSessionId) : "") ||
+			DSH_THREAD_CACHE.get(cacheKey) ||
+			"";
 		if (resolved) {
 			try {
 				await link.request("thread_switch", { client_id: clientId, thread_id: resolved }, { timeoutMs });
 				threadId = resolved;
 			} catch {
-				DSH_THREAD_CACHE.delete(threadTitle);
+				DSH_THREAD_CACHE.delete(cacheKey);
 				resolved = "";
 			}
 		}
-		if (!resolved) {
+		if (!resolved && threadTitle) {
 			const listed = await link.request("thread_list", { client_id: clientId, limit: 200 }, { timeoutMs });
 			const threads = Array.isArray(listed?.threads) ? listed.threads : [];
 			const found = threads.find((item) => String(item?.title ?? "") === threadTitle);
@@ -320,17 +359,19 @@ export async function authenticateDsh(
 				resolved = String(found.thread_id);
 				await link.request("thread_switch", { client_id: clientId, thread_id: resolved }, { timeoutMs });
 			} else {
+				const initialTitle = String(displayTitle || threadTitle).trim() || threadTitle;
 				const created = await link.request(
 					"thread_new",
-					{ client_id: clientId, title: threadTitle },
+					{ client_id: clientId, title: initialTitle },
 					{ timeoutMs },
 				);
 				resolved = String(created?.thread_id ?? "").trim();
 			}
-			if (resolved) {
-				DSH_THREAD_CACHE.set(threadTitle, resolved);
-				threadId = resolved;
-			}
+		}
+		if (resolved) {
+			DSH_THREAD_CACHE.set(cacheKey, resolved);
+			if (dshSessionId) setPinnedThread(dshSessionId, resolved, { ownerRef });
+			threadId = resolved;
 		}
 	}
 	const kernelSessionId = ownerRef && threadId ? `thread:${ownerRef}:${threadId}` : threadId;

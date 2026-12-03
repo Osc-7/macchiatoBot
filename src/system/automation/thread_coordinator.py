@@ -206,6 +206,25 @@ class ThreadCoordinator:
             self._cancelled_turns.add(key)
             self._fail_turn(store, thread_id, turn_id, "turn timeout")
 
+    async def cancel_running_turn(self, thread_id: str) -> bool:
+        """Cancel the currently running turn on ``thread_id``, if any."""
+        tid = (thread_id or "").strip()
+        if not tid:
+            return False
+        running = self._running_tasks.get(tid)
+        if running is None:
+            return False
+        turn_id, runner_task = running
+        self._cancelled_turns.add((tid, turn_id))
+        if not runner_task.done():
+            runner_task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(runner_task), timeout=5.0)
+        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            pass
+        await asyncio.sleep(0)
+        return True
+
     async def post_event(
         self,
         store: ThreadStore,

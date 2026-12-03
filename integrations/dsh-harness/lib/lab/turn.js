@@ -10,7 +10,7 @@ import { extractBackgroundJob, trackJob } from "./job-watch.js";
 import { cannedEvents, toLabEvents } from "./events.js";
 import { messageText, turnText } from "./text.js";
 import { MbotError, MbotLink, abortError, authenticateDsh } from "./wire.js";
-import { resolveSessionWorkspace } from "./workspace-model.js";
+import { getBinding, resolveSessionWorkspace } from "./workspace-model.js";
 
 /** agent → 当前回合的 LabTurn（跨 step 复用同一条连接）。 */
 const ACTIVE = new WeakMap();
@@ -71,7 +71,9 @@ export class LabTurn {
 			this.iterator = cannedEvents({ text: turnText(this.decision.messages) })[Symbol.asyncIterator]();
 			return;
 		}
-		const identity = mbotIdentity(this.agent.session.id, this.config);
+		const dshSessionId = String(this.agent.session.id ?? "");
+		const displayTitle = String(this.agent.session.header?.title ?? "").trim();
+		const identity = mbotIdentity(dshSessionId, this.config);
 		this.clientId = identity.clientId;
 		this.sessionId = identity.sessionId;
 		this.threadId = "";
@@ -79,12 +81,25 @@ export class LabTurn {
 		const auth = await authenticateDsh(this.link, {
 			clientId: this.clientId,
 			config: this.config,
+			dshSessionId,
 			threadTitle: identity.threadTitle,
+			displayTitle,
 			ensureThread: true,
 			timeoutMs: 30_000,
 		});
 		this.threadId = auth.threadId;
 		if (auth.kernelSessionId) this.sessionId = auth.kernelSessionId;
+		if (this.threadId && displayTitle && !displayTitle.startsWith("dsh-")) {
+			try {
+				await this.link.request(
+					"thread_rename",
+					{ client_id: this.clientId, thread_id: this.threadId, title: displayTitle },
+					{ timeoutMs: 5_000 },
+				);
+			} catch {
+				/* ignore best-effort title sync */
+			}
+		}
 		await this.#ensureWorkspace();
 		await this.#switchModel();
 		this.usageBefore = await this.#usageSnapshot();
@@ -100,6 +115,7 @@ export class LabTurn {
 				client_id: this.clientId,
 				text,
 				thread_endpoint: true,
+				cancel_on_disconnect: true,
 				...(this.threadId ? { thread_id: this.threadId } : {}),
 			},
 			{
@@ -114,15 +130,19 @@ export class LabTurn {
 	}
 
 	/**
-	 * 工作区：显式绑定 / 会话所在 DSH 工作区 → daemon 的远程绑定。
-	 * 已经绑在同一台机器同一路径就跳过；落在本机工作区时释放残留的远程绑定。
+	 * 工作区由 Thread 自身状态做唯一真源（可在 Thread 内用 `/workspace`、`/machine` 或对话工具切换）。
+	 * 仅当当前会话显式写过本地三层绑定（或配置了全局默认 `LAB_MBOT_WORKSPACE`）时才在开轮前对齐；
+	 * 未设显式绑定时绝不根据 DSH 的默认 cwd 反过去清掉 Thread 已有的远程工作区。
 	 */
 	async #ensureWorkspace() {
+		const explicitBinding = getBinding(this.agent.session.id);
 		let selection = null;
-		try {
-			selection = resolveSessionWorkspace(this.agent.session.id, this.agent.session.header?.cwd);
-		} catch (error) {
-			throw new MbotError(`工作区配置有问题：${String(error?.message || error)}`, { code: "WORKSPACE_INVALID" });
+		if (explicitBinding) {
+			try {
+				selection = resolveSessionWorkspace(this.agent.session.id);
+			} catch (error) {
+				throw new MbotError(`工作区配置有问题：${String(error?.message || error)}`, { code: "WORKSPACE_INVALID" });
+			}
 		}
 		const workspace = selection
 			? { login: selection.login, path: selection.root }

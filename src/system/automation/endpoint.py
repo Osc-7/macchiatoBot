@@ -536,12 +536,59 @@ class AgentEndpoint:
             {
                 "thread_id": item.thread_id,
                 "title": item.title,
+                "kind": item.kind,
                 "head_seq": item.head_seq,
                 "updated_at": item.updated_at,
                 "current": item.thread_id == current,
+                "remote_workspace": (item.meta or {}).get("remote_workspace"),
             }
             for item in store.list_threads(limit=limit)
         ]
+
+    def rename_thread(
+        self, auth: AuthContext, thread_id: str, title: str
+    ) -> dict[str, Any]:
+        store = self._store_for(auth.owner_ref)
+        tid = (thread_id or "").strip() or self.active_thread(auth) or ""
+        if not tid:
+            raise ValueError("thread_id 不能为空")
+        if store.get_thread(tid) is None:
+            raise AuthError("THREAD_FORBIDDEN")
+        updated = store.rename_thread(tid, title)
+        return {"thread_id": updated.thread_id, "title": updated.title}
+
+    async def cancel_thread(
+        self, auth: AuthContext, thread_id: str | None = None
+    ) -> bool:
+        store = self._store_for(auth.owner_ref)
+        tid = (thread_id or "").strip() or self.active_thread(auth) or ""
+        if not tid:
+            return False
+        if store.get_thread(tid) is None:
+            raise AuthError("THREAD_FORBIDDEN")
+        return await self._coordinator.cancel_running_turn(tid)
+
+    def whoami(self, auth: AuthContext) -> dict[str, Any]:
+        info = auth.as_dict()
+        info["active_thread_id"] = (
+            self.active_thread(auth) or self.existing_chat_thread(auth) or ""
+        )
+        if auth.owner_ref == auth.principal_id:
+            try:
+                bindings = self._auth.list_bindings(auth.principal_id)
+                info["bindings"] = [
+                    {
+                        "binding_id": b.binding_id,
+                        "channel_id": b.channel_id,
+                        "external_id": b.external_id,
+                    }
+                    for b in bindings
+                ]
+            except Exception:
+                info["bindings"] = []
+        else:
+            info["bindings"] = []
+        return info
 
     def list_messages(
         self, auth: AuthContext, thread_id: str | None = None, limit: int = 100

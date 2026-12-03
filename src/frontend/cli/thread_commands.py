@@ -38,11 +38,16 @@ async def handle_thread_command(
         )
         return True
     if head == "bind":
-        if len(parts) != 2 or parts[1].lower() != "feishu":
-            emit("  用法: /bind feishu")
+        target = parts[1].lower() if len(parts) == 2 else ""
+        if target not in ("feishu", "dsh"):
+            emit("  用法: /bind feishu  |  /bind dsh")
             return True
         try:
-            result = await call("thread_bind_feishu")
+            result = (
+                await call("thread_bind_feishu")
+                if target == "feishu"
+                else await call("thread_bind_issue", {"channel_id": "dsh"})
+            )
         except Exception as exc:  # noqa: BLE001
             emit(f"  绑定失败: {exc}")
             return True
@@ -51,11 +56,18 @@ async def handle_thread_command(
             if isinstance(result, dict) and result.get("code")
             else result
         )
-        emit(
-            f"  飞书绑定码: {code}（请在飞书私聊发送 /bind {code}）"
-            if code
-            else "  飞书绑定码: 不可用"
-        )
+        if target == "feishu":
+            emit(
+                f"  飞书绑定码: {code}（请在飞书私聊发送 /bind {code}）"
+                if code
+                else "  飞书绑定码: 不可用"
+            )
+        else:
+            emit(
+                f"  DSH 绑定码: {code}（请在 DSH 对话框发送 /login {code}）"
+                if code
+                else "  DSH 绑定码: 不可用"
+            )
         return True
     if head != "thread":
         return False

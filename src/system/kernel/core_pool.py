@@ -935,6 +935,46 @@ class CorePool:
             logger.debug("CorePool: principal remote workspace lookup failed", exc_info=True)
         return None
 
+    def _thread_or_migrated_remote_workspace(
+        self, *, session_id: str, owner_ref: str
+    ) -> Optional[Dict[str, Any]]:
+        """Read remote workspace strictly per-Thread; migrate legacy Principal global row once onto active_thread."""
+        try:
+            from system.automation.core_gateway import (
+                _persist_thread_remote_workspace,
+                _saved_thread_remote_workspace,
+            )
+            from system.automation.thread_session import parse_thread_session_id
+
+            has_saved, saved = _saved_thread_remote_workspace(session_id)
+            if has_saved:
+                return saved
+            parsed = parse_thread_session_id(session_id)
+            if parsed is None:
+                return None
+            _owner, tid = parsed
+            from system.automation.auth.store import AuthStore, default_auth_db_path
+
+            auth = AuthStore(default_auth_db_path())
+            try:
+                legacy_snap = auth.get_remote_workspace(owner_ref)
+                if not legacy_snap:
+                    return None
+                active_tid = auth.get_active_thread(owner_ref)
+                if active_tid and active_tid == tid:
+                    _persist_thread_remote_workspace(session_id, legacy_snap)
+                    auth.clear_remote_workspace(owner_ref)
+                    return legacy_snap
+            finally:
+                auth.close()
+        except Exception:
+            logger.debug(
+                "CorePool: thread remote workspace lookup failed session=%s",
+                session_id,
+                exc_info=True,
+            )
+        return None
+
     def _owners_with_threads_db(self, base_dir: Path) -> set[Path]:
         found: set[Path] = set()
         if base_dir.is_dir():
@@ -1266,9 +1306,10 @@ class CorePool:
                             exc,
                         )
 
-            if not checkpoint_remote and thread_owner_for_remote:
-                checkpoint_remote = self._principal_remote_workspace(
-                    thread_owner_for_remote
+            if thread_owner_for_remote:
+                checkpoint_remote = self._thread_or_migrated_remote_workspace(
+                    session_id=session_id,
+                    owner_ref=thread_owner_for_remote,
                 )
             if checkpoint_remote:
                 await self._restore_remote_workspace_from_checkpoint(

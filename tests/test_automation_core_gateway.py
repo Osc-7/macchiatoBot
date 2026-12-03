@@ -522,7 +522,12 @@ def test_remote_workspace_status_reports_worker_online(tmp_path, monkeypatch):
     gateway = _make_gateway(tmp_path, kernel_scheduler=_make_mock_scheduler())
 
     out = gateway.remote_workspace_status()
-    assert out == {"active": False, "worker_online": None, "state": None}
+    assert out == {
+        "active": False,
+        "worker_online": None,
+        "state": None,
+        "connected_workers": [],
+    }
 
     activate_remote_workspace(
         session_id="thread:p_test:t_main",

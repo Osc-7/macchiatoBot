@@ -927,8 +927,22 @@ async def try_handle_slash_command(
     cmd_lower = parts[0].lower()
 
     if cmd_lower == "bind":
+        if len(parts) == 2 and parts[1].lower() == "dsh":
+            try:
+                res = await client._thread_request(
+                    "thread_bind_issue", {"channel_id": "dsh"}
+                )
+            except Exception as exc:
+                return True, f"生成 DSH 绑定码失败: {exc}"
+            code = res.get("code") if isinstance(res, dict) else None
+            if code:
+                return (
+                    True,
+                    f"DSH 绑定码: {code}（10 分钟内有效，请在 DSH 对话框发送 /login {code}）",
+                )
+            return True, "生成 DSH 绑定码失败。"
         if len(parts) != 2 or not parts[1].isdigit() or len(parts[1]) != 6:
-            return True, "用法: /bind <6位绑定码>"
+            return True, "用法: /bind <6位绑定码>  |  /bind dsh（签发 DSH 登录码）"
         try:
             await client.thread_redeem_feishu(
                 parts[1],

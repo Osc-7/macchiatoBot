@@ -1,9 +1,10 @@
 /**
- * lab 侧的运行配置：全部走环境变量，默认值对准生产（服务器上的 daemon）。
+ * lab 侧的运行配置：全部走环境变量 + ~/.dsh 轻量状态文件，默认值对准生产（服务器上的 daemon）。
  *
  * 关键变量：
  *   LAB_MBOT_SOCK         daemon unix socket 路径
- *   LAB_MBOT_WORKSPACE    `机器:路径`，例如 `sii2:/inspire/hdd/...`；留空=用 daemon 默认工作区
+ *   LAB_MBOT_WORKSPACE    可选全局默认 `机器:路径`；留空=每个新 Thread 默认使用 Principal 本机工作区
+ *   LAB_MBOT_EXTERNAL_ID  可选固定 DSH external_id；留空则先读 ~/.dsh/lab-mbot-auth.json，再回退同 UID 本机 Principal
  *   LAB_MBOT_OWNER        client_id 前缀，默认 dsh
  *   LAB_MBOT_MODE         `canned` = 不连 daemon，用假事件（离线跑 UI）
  *   LAB_MBOT_STALL_S      等模型多久没有任何事件算卡死，默认 600（实测有 307s 的合法步骤）
@@ -11,8 +12,8 @@
  *   LAB_MBOT_TURN_CAP_S   单回合硬上限，默认 1800
  *   LAB_MBOT_VERBOSE=1    把事件流打到 stderr
  */
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -27,6 +28,112 @@ function defaultRoot() {
 }
 
 const DEFAULT_ROOT = defaultRoot();
+
+function dshHomeDir() {
+	return process.env.DSH_HOME || join(homedir(), ".dsh");
+}
+
+export function dshAuthStatePath() {
+	return join(dshHomeDir(), "lab-mbot-auth.json");
+}
+
+export function dshThreadMapPath() {
+	return join(dshHomeDir(), "lab-mbot-threads.json");
+}
+
+function readJsonSafe(path, fallback) {
+	try {
+		const parsed = JSON.parse(readFileSync(path, "utf8"));
+		return parsed && typeof parsed === "object" ? parsed : fallback;
+	} catch {
+		return fallback;
+	}
+}
+
+function writeJsonSafe(path, value) {
+	try {
+		mkdirSync(dirname(path), { recursive: true });
+		writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** 读取通过 `/login <绑定码>` 持久化的 DSH Principal 登录身份。 */
+export function readDshPrincipalState() {
+	const data = readJsonSafe(dshAuthStatePath(), null);
+	if (!data || typeof data.externalId !== "string" || !data.externalId.trim()) return null;
+	return {
+		externalId: data.externalId.trim(),
+		principalId: typeof data.principalId === "string" ? data.principalId : "",
+		updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : "",
+	};
+}
+
+export function writeDshPrincipalState({ externalId, principalId = "" }) {
+	const clean = String(externalId ?? "").trim();
+	if (!clean) return false;
+	return writeJsonSafe(dshAuthStatePath(), {
+		externalId: clean,
+		principalId: String(principalId ?? "").trim(),
+		updatedAt: new Date().toISOString(),
+	});
+}
+
+export function clearDshPrincipalState() {
+	try {
+		rmSync(dshAuthStatePath(), { force: true });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function generateDshExternalId(label = "") {
+	const slug = String(label ?? "")
+		.trim()
+		.replace(/[^a-zA-Z0-9_-]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 24);
+	const rand = randomBytes(6).toString("hex");
+	return slug ? `dsh:${slug}:${rand}` : `dsh:${rand}`;
+}
+
+/** 读取/保存 DSH sessionId ↔ mbot thread_id 的显式映射（多 Thread 与跨端接力共用）。 */
+export function getPinnedThread(dshSessionId) {
+	const key = String(dshSessionId ?? "").trim();
+	if (!key) return "";
+	const map = readJsonSafe(dshThreadMapPath(), {});
+	const entry = map[key];
+	if (typeof entry === "string") return entry.trim();
+	if (entry && typeof entry === "object" && typeof entry.threadId === "string") {
+		return entry.threadId.trim();
+	}
+	return "";
+}
+
+export function setPinnedThread(dshSessionId, threadId, extra = {}) {
+	const key = String(dshSessionId ?? "").trim();
+	const tid = String(threadId ?? "").trim();
+	if (!key || !tid) return false;
+	const map = readJsonSafe(dshThreadMapPath(), {});
+	map[key] = {
+		threadId: tid,
+		...extra,
+		updatedAt: new Date().toISOString(),
+	};
+	return writeJsonSafe(dshThreadMapPath(), map);
+}
+
+export function clearPinnedThread(dshSessionId) {
+	const key = String(dshSessionId ?? "").trim();
+	if (!key) return true;
+	const map = readJsonSafe(dshThreadMapPath(), {});
+	if (!(key in map)) return true;
+	delete map[key];
+	return writeJsonSafe(dshThreadMapPath(), map);
+}
 
 function readDshChannelToken(rootDir) {
 	const env = process.env;
@@ -60,27 +167,18 @@ export function parseWorkspace(raw) {
 export function labConfig() {
 	const env = process.env;
 	const rootDir = env.MB_ROOT || DEFAULT_ROOT;
+	const savedAuth = readDshPrincipalState();
+	const externalId = (env.LAB_MBOT_EXTERNAL_ID || savedAuth?.externalId || "").trim();
 	return {
 		socket: env.LAB_MBOT_SOCK || join(rootDir, "data/automation/automation.sock"),
 		channelToken: readDshChannelToken(rootDir),
 		hostId: (env.MACCHIATO_HOST_ID || "local").trim() || "local",
-		externalId: (env.LAB_MBOT_EXTERNAL_ID || "").trim(),
+		externalId,
 		workspace: parseWorkspace(env.LAB_MBOT_WORKSPACE),
 		owner: env.LAB_MBOT_OWNER || "dsh",
 		canned: env.LAB_MBOT_MODE === "canned",
 		verbose: env.LAB_MBOT_VERBOSE === "1",
-		/*
-		 * 等模型的容忍度。实测（2026-11-12，24 小时 220 个步骤）：
-		 * p50=5.8s、p90=12s、p95=19s，但**最长有 307s 的合法步骤**（大上下文首 token 慢）。
-		 * 原来 180s 会把这类正常请求误杀，所以默认提到 600s；
-		 * 真正的死锁（以前出现过 668s 无任何输出）仍然会在 10 分钟内被判定。
-		 */
 		stallMs: Math.max(30, Number(env.LAB_MBOT_STALL_S || 600)) * 1000,
-		/*
-		 * 工具执行期的容忍度。工具在跑的时候 daemon 只有心跳、没有事件，
-		 * 拿「等模型」的 180 秒去判会误杀（2026-11-11 23:30 实测：
-		 * 一个长 bash 跑到 200 秒被 MBOT_STALLED 打断）。默认放到 30 分钟。
-		 */
 		toolMs: Math.max(30, Number(env.LAB_MBOT_TOOL_TIMEOUT_S || 1800)) * 1000,
 		turnCapMs: Math.max(30, Number(env.LAB_MBOT_TURN_CAP_S || 1800)) * 1000,
 	};
@@ -89,10 +187,16 @@ export function labConfig() {
 /**
  * DSH 会话 ↔ mbot Principal/Thread 的稳定映射。
  *
- * 每个 DSH 会话对应 Principal 下的一个独立 Thread（标题 `dsh-<sha1>`），
- * 通过 `hello("dsh", token)` + `thread_login` + `thread_list`/`thread_new` 解析。
+ * 每个 DSH 会话默认对应 Principal 下的一个独立 Thread（也可通过 `/thread use <id>` 切换到已有 Thread）。
  */
 export function mbotIdentity(dshSessionId, cfg) {
 	const digest = createHash("sha1").update(String(dshSessionId)).digest("hex").slice(0, 12);
-	return { clientId: `${cfg.owner}:${dshSessionId}`, sessionId: `dsh-${digest}`, threadTitle: `dsh-${digest}` };
+	const pinned = getPinnedThread(dshSessionId);
+	return {
+		dshSessionId: String(dshSessionId ?? ""),
+		clientId: `${cfg.owner}:${dshSessionId}`,
+		sessionId: `dsh-${digest}`,
+		threadTitle: `dsh-${digest}`,
+		pinnedThreadId: pinned,
+	};
 }

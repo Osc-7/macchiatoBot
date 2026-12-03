@@ -86,23 +86,42 @@ def sanitize_json_list(raw: Any) -> list[Any]:
 def _persist_thread_remote_workspace(
     session_id: str, snapshot: Optional[Dict[str, Any]]
 ) -> None:
-    from system.automation.auth.store import AuthStore, default_auth_db_path
-    from system.automation.thread_session import parse_thread_session_id
-
-    parsed = parse_thread_session_id(session_id)
-    if parsed is None:
+    """Persist remote workspace binding strictly onto the owning Thread's ``meta_json``."""
+    store, thread_id = _thread_store_for_session(session_id)
+    if store is None or not thread_id:
         return
-    owner, _tid = parsed
-    auth = AuthStore(default_auth_db_path())
     try:
-        if snapshot:
-            auth.set_remote_workspace(owner, snapshot)
-        else:
-            auth.clear_remote_workspace(owner)
+        if store.get_thread(thread_id) is not None:
+            store.update_thread_meta(thread_id, {"remote_workspace": snapshot})
     except Exception:
-        logger.debug("persist thread remote workspace skipped owner=%s", owner, exc_info=True)
+        logger.debug(
+            "persist thread remote workspace skipped session=%s",
+            session_id,
+            exc_info=True,
+        )
     finally:
-        auth.close()
+        store.close()
+
+
+def _saved_thread_remote_workspace(
+    session_id: str,
+) -> tuple[bool, Optional[Dict[str, Any]]]:
+    """Return ``(has_explicit_key, snapshot_or_none)`` from the Thread's ``meta_json``."""
+    store, thread_id = _thread_store_for_session(session_id)
+    if store is None or not thread_id:
+        return False, None
+    try:
+        meta = store.get_thread(thread_id)
+        if meta is None or not isinstance(meta.meta, dict):
+            return False, None
+        if "remote_workspace" not in meta.meta:
+            return False, None
+        raw = meta.meta.get("remote_workspace")
+        return True, (dict(raw) if isinstance(raw, dict) else None)
+    except Exception:
+        return False, None
+    finally:
+        store.close()
 
 
 def _persist_thread_runtime_pref(
@@ -1543,18 +1562,137 @@ class AutomationCoreGateway:
         from agent_core.remote.workspace_state import get_remote_workspace_state
 
         sid = session_id or self._active_session_id
+        registry = get_remote_worker_registry()
         state = get_remote_workspace_state(sid)
         worker_online: Optional[bool] = None
         state_payload: Optional[Dict[str, Any]] = None
         if state is not None:
-            worker_online = bool(get_remote_worker_registry().is_connected(state.login))
+            worker_online = bool(registry.is_connected(state.login))
             state_payload = state.model_dump()
             state_payload["worker_online"] = worker_online
+        else:
+            has_saved, saved_snap = _saved_thread_remote_workspace(sid)
+            if has_saved and isinstance(saved_snap, dict) and saved_snap.get("login"):
+                login_s = str(saved_snap.get("login") or "")
+                worker_online = bool(registry.is_connected(login_s))
+                state_payload = dict(saved_snap)
+                state_payload["worker_online"] = worker_online
+        raw_snaps = (
+            registry.connected_snapshots()
+            if hasattr(registry, "connected_snapshots")
+            else []
+        )
+        connected_workers = list(raw_snaps) if isinstance(raw_snaps, list) else []
         return {
-            "active": state is not None,
-            # 绑定可跨 daemon 重启持久化；worker 在线与否以当前 WS 连接为准
+            "active": state_payload is not None,
+            # 绑定可跨 daemon 重启按 Thread 持久化；worker 在线与否以当前 WS 连接为准
             "worker_online": worker_online,
             "state": state_payload,
+            "connected_workers": connected_workers,
+        }
+
+    async def execute_tool_for_session(
+        self,
+        session_id: str,
+        tool_name: str,
+        tool_args: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Execute a tool within ``session_id``'s isolated Core & workspace context."""
+        from agent_core.agent.tool_path_resolution import (
+            apply_workspace_path_resolution_to_tool_args,
+        )
+        from agent_core.agent.workspace_paths import is_bash_workspace_admin
+
+        sid = (session_id or "").strip() or self._active_session_id
+        clean_tool = (tool_name or "").strip()
+        if not clean_tool:
+            raise ValueError("tool 不能为空")
+        agent = await self._acquire_keeping_owner(
+            sid, profile=None, create_if_missing=True
+        )
+        registry = getattr(self._kernel, "_tool_registry", None) or getattr(
+            agent, "_tool_registry", None
+        )
+        tool_impl = registry.get(clean_tool) if registry is not None else None
+        if tool_impl is None:
+            return {
+                "success": False,
+                "data": None,
+                "message": f"未知工具: {clean_tool}",
+                "error": "UNKNOWN_TOOL",
+            }
+        profile = getattr(agent, "_core_profile", None)
+        if profile is not None and not profile.is_tool_allowed(clean_tool):
+            return {
+                "success": False,
+                "data": None,
+                "message": f"权限拒绝：当前会话不允许调用工具 {clean_tool}",
+                "error": "TOOL_DENIED",
+            }
+        raw_args = dict(tool_args or {})
+        parsed_args = {
+            k: v for k, v in raw_args.items() if not str(k).startswith("__")
+        }
+        cfg = getattr(agent, "_config", None)
+        source = str(getattr(agent, "_source", "") or "")
+        user_id = str(getattr(agent, "_user_id", "") or "")
+        bash_admin = bool(getattr(profile, "bash_workspace_admin", False))
+        if cfg is not None:
+            bash_admin = is_bash_workspace_admin(
+                cfg.command_tools, source, user_id, profile
+            )
+        exec_ctx = {
+            "profile_mode": (
+                profile.effective_permission_mode() if profile is not None else "full"
+            ),
+            "tool_template": (
+                getattr(profile, "tool_template", "default")
+                if profile is not None
+                else "default"
+            ),
+            "allow_dangerous_commands": (
+                getattr(profile, "allow_dangerous_commands", False)
+                if profile is not None
+                else False
+            ),
+            "approval_bypass_enabled": (
+                getattr(profile, "approval_bypass_enabled", False)
+                if profile is not None
+                else False
+            ),
+            "bash_workspace_admin": bash_admin,
+            "frontend_id": (
+                str(getattr(profile, "frontend_id", "") or "").strip()
+                or source
+                or "dsh"
+            ),
+            "source": source,
+            "user_id": user_id,
+            "owner_ref": str(getattr(agent, "_owner_ref", "") or user_id).strip(),
+            "os_user": str(getattr(agent, "_os_user", "") or "").strip(),
+            "memory_owner_dir": str(
+                getattr(agent, "_memory_owner_dir", "") or ""
+            ).strip(),
+            "session_id": getattr(agent, "_session_id", sid),
+            "parent_session_id": getattr(agent, "_parent_session_id", ""),
+            "require_tool_purpose": False,
+            "tool_purpose": str(
+                parsed_args.get("purpose") or parsed_args.get("description") or "dsh tool_exec"
+            ).strip(),
+        }
+        parsed_args["__execution_context__"] = exec_ctx
+        parsed_args["__require_purpose__"] = False
+        if cfg is not None:
+            parsed_args = apply_workspace_path_resolution_to_tool_args(
+                clean_tool, parsed_args, cfg
+            )
+        res = await tool_impl.execute(**parsed_args)
+        await self.mark_activity(sid)
+        return {
+            "success": bool(res.success),
+            "data": res.data,
+            "message": res.message,
+            "error": res.error,
         }
 
     async def remote_workspace_release(

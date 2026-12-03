@@ -405,6 +405,24 @@ class ThreadStore:
             ).fetchone()
             return self._thread(updated)
 
+    def rename_thread(self, thread_id: str, title: str) -> ThreadMeta:
+        """Update the display title of an owned Thread."""
+        clean_title = (title or "").strip()
+        if not clean_title:
+            raise ValueError("title 不能为空")
+        now = _now()
+        with self._write() as cur:
+            self._thread_for_cursor(cur, thread_id)
+            cur.execute(
+                "UPDATE threads SET title=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
+                (clean_title, now, thread_id, self.owner_ref),
+            )
+            updated = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+                (thread_id, self.owner_ref),
+            ).fetchone()
+            return self._thread(updated)
+
     def list_child_threads(
         self,
         parent_thread_id: str,

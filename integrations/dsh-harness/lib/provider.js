@@ -25,23 +25,31 @@ const EFFORT_LABELS = { low: "低", medium: "中", high: "高", xhigh: "极高" 
 
 /** 候选 provider：一次性全部注册，没模型的会在目录里被自动过滤掉。 */
 const PROVIDER_NAMES = {
+	opencode: "OpenCode Go",
 	deepseek: "DeepSeek 官方",
 	codex: "OpenAI / Codex",
 	gemini: "Google Gemini",
-	kimi: "Moonshot Kimi",
+	qwen: "通义千问 / 百炼",
 	glm: "智谱 GLM",
+	kimi: "Moonshot Kimi",
 	anthropic: "Anthropic",
+	mercury: "Inception Mercury",
+	sjtu: "交大 / 校内算力",
 	tai: "TAI",
 	mbot: "macchiatoBot · 其他",
 };
 
-/** base_url 主机名 → (provider id, 中文名)。顺序即展示顺序。 */
+/** base_url 主机名 → (provider id, 中文名)。顺序即展示顺序（先匹配聚合网关以免被子串误抢）。 */
 const BACKENDS = [
+	{ match: /opencode\.ai/i, id: "opencode", name: "OpenCode Go" },
+	{ match: /sjtu\.edu\.cn|tokenlab\.drewjin\.sh/i, id: "sjtu", name: "交大 / 校内算力" },
 	{ match: /api\.deepseek\.com/i, id: "deepseek", name: "DeepSeek 官方" },
 	{ match: /chatgpt\.com|api\.openai\.com/i, id: "codex", name: "OpenAI / Codex" },
 	{ match: /generativelanguage\.googleapis\.com|googleapis/i, id: "gemini", name: "Google Gemini" },
-	{ match: /api\.kimi\.com|moonshot/i, id: "kimi", name: "Moonshot Kimi" },
+	{ match: /dashscope\.aliyuncs\.com/i, id: "qwen", name: "通义千问 / 百炼" },
 	{ match: /bigmodel\.cn|zhipu/i, id: "glm", name: "智谱 GLM" },
+	{ match: /api\.kimi\.com|moonshot/i, id: "kimi", name: "Moonshot Kimi" },
+	{ match: /inceptionlabs\.ai/i, id: "mercury", name: "Inception Mercury" },
 	{ match: /anthropic|claude/i, id: "anthropic", name: "Anthropic" },
 	{ match: /tai|triverse/i, id: "tai", name: "TAI" },
 ];

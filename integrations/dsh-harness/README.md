@@ -12,7 +12,7 @@ integrations/dsh-harness/
 ├── lib/
 │   ├── index.js            host plugin: agent loop bridge, workspace model, commands
 │   ├── provider.js         exposes macchiatoBot as an LLM provider to DSH
-│   ├── commands.js         /machine /workspace … chat commands
+│   ├── commands.js         /principal /login /thread /workspace /machine /usage commands
 │   ├── client.js           browser plugin: terminal tab, workspace tab, layout, branding
 │   ├── lab/
 │   │   ├── wire.js         IPC transport (unix socket), stall detection with per-phase budgets
@@ -49,6 +49,15 @@ DSH turn
        ├─ permission  → approval.request()  → resolve_permission
        └─ job_id      → job-watch polls job_status → agent.followup() wakes the session
 ```
+
+## Principal, Multi-Thread & In-Thread Workspace
+
+DSH sessions start immediately as flat **Threads** under the logged-in **Principal** (defaulting to the Principal's local workspace — no upfront workspace picker required):
+
+- `/principal` — inspect the active Principal (`principal_id`, `role`, `os_user`, channel bindings); `/principal bind dsh` (or CLI/Feishu `/bind dsh`) issues a 6-digit one-time bind code.
+- `/login <6-digit-code> [label]` / `/logout` — bind this DSH profile to a target Principal or revert to the host's default Principal.
+- `/thread` / `/thread use <id>` / `/thread new [title]` / `/thread title <name>` — manage multiple Threads or attach a DSH window to an existing Feishu/CLI Thread.
+- `/workspace` / `/workspace <login>[:<path>]` / `/workspace local` — inspect online `macchiato-remote` workers and switch workspaces **inside the current Thread** (isolated per Thread).
 
 ## Install
 

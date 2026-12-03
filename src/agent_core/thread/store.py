@@ -62,6 +62,11 @@ class ThreadStore:
         self._lock = threading.RLock()
         self._ensure_schema()
 
+    @property
+    def db_path(self) -> Path:
+        """Path to the underlying ``threads.db`` SQLite file."""
+        return self._path
+
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
             self._conn = sqlite3.connect(

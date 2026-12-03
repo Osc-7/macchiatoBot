@@ -502,10 +502,11 @@ class ThreadCoordinator:
                                 is_cron=is_cron_turn,
                                 channel_id=record.channel_id or "",
                             )
-                except Exception:
-                    logger.debug(
-                        "thread pre-turn live_state flush skipped thread=%s",
+                except Exception as exc:
+                    logger.warning(
+                        "thread pre-turn live_state flush failed thread=%s: %s",
                         thread_id,
+                        exc,
                         exc_info=True,
                     )
 
@@ -601,10 +602,11 @@ class ThreadCoordinator:
                                 thread_id,
                                 channel_id=record.channel_id or "",
                             )
-                    except Exception:
-                        logger.debug(
-                            "thread post-commit live_state notify skipped thread=%s",
+                    except Exception as exc:
+                        logger.warning(
+                            "thread post-commit live_state notify failed thread=%s: %s",
                             thread_id,
+                            exc,
                             exc_info=True,
                         )
                 # Strictly AFTER commit_turn() or failure cleanup: if no other

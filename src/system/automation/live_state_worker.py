@@ -47,6 +47,17 @@ class LiveStateWorker:
     def _cfg(self) -> Config:
         return self._config or get_config()
 
+    @staticmethod
+    def _resolve_memory_dir(
+        store: "ThreadStore", memory_dir: Optional[str | Path]
+    ) -> Path:
+        if memory_dir is not None:
+            return Path(memory_dir)
+        p = getattr(store, "db_path", None) or getattr(store, "_path", None)
+        if p is not None:
+            return Path(p).parent
+        return Path(".")
+
     def _lock_for(self, owner_ref: str) -> asyncio.Lock:
         lock = self._owner_locks.get(owner_ref)
         if lock is None:
@@ -120,9 +131,7 @@ class LiveStateWorker:
         debounce_s = float(
             getattr(cfg.memory, "live_state_debounce_seconds", 900.0) or 900.0
         )
-        resolved_mem_dir = (
-            Path(memory_dir) if memory_dir is not None else store.db_path.parent
-        )
+        resolved_mem_dir = self._resolve_memory_dir(store, memory_dir)
 
         try:
             loop = asyncio.get_running_loop()
@@ -190,9 +199,7 @@ class LiveStateWorker:
         if not unsynced:
             return 0
 
-        resolved_mem_dir = (
-            Path(memory_dir) if memory_dir is not None else store.db_path.parent
-        )
+        resolved_mem_dir = self._resolve_memory_dir(store, memory_dir)
         for tmeta in unsynced:
             tkey = (store.owner_ref, tmeta.thread_id)
             timer = self._debounce_tasks.pop(tkey, None)
@@ -241,9 +248,7 @@ class LiveStateWorker:
         )
         max_items = int(getattr(cfg.memory, "live_state_max_items", 25) or 25)
         export_md = bool(getattr(cfg.memory, "live_state_export_md", True))
-        resolved_mem_dir = (
-            Path(memory_dir) if memory_dir is not None else store.db_path.parent
-        )
+        resolved_mem_dir = self._resolve_memory_dir(store, memory_dir)
 
         async with self._lock_for(store.owner_ref):
             meta = store.get_thread(thread_id)
@@ -308,6 +313,13 @@ class LiveStateWorker:
                 total_applied += applied
 
             self._unsynced_turns.pop((store.owner_ref, thread_id), None)
+            logger.info(
+                "LiveStateWorker: synced owner=%s thread=%s applied=%d version=%d",
+                store.owner_ref,
+                thread_id,
+                total_applied,
+                store.live_state_version(),
+            )
             if total_applied > 0 and export_md:
                 try:
                     export_live_state_markdown(

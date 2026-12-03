@@ -261,21 +261,21 @@ async def test_live_state_worker_cron_flush_malformed_retry_and_skip_channel(
         worker.notify_turn_committed(store, chat_t.thread_id, channel_id="shuiyuan")
         assert (store.owner_ref, chat_t.thread_id) not in worker._debounce_tasks
 
-        # First sync receives malformed JSON -> state_synced_seq MUST remain 0 for retry!
-        applied_bad = await worker.sync_thread(
-            store, chat_t.thread_id, memory_dir=mem_dir
-        )
+        # First sync (with default memory_dir=None exercising store.db_path!) receives malformed JSON -> state_synced_seq MUST remain 0 for retry!
+        assert store.db_path == mem_dir / "threads.db"
+        worker.notify_turn_committed(store, chat_t.thread_id, channel_id="feishu")
+        assert (store.owner_ref, chat_t.thread_id) in worker._debounce_tasks
+        applied_bad = await worker.sync_thread(store, chat_t.thread_id)
         assert applied_bad == 0
         assert (store.get_thread(chat_t.thread_id).meta or {}).get("state_synced_seq", 0) == 0
 
-        # Pre-cron flush retries, succeeds, extracts BOTH early Chenfeng + late ACP turns,
+        # Pre-cron flush (with default memory_dir=None!) retries, succeeds, extracts BOTH early Chenfeng + late ACP turns,
         # and exports LIVE_STATE.md!
         flushed = await worker.flush_owner_before_turn(
             store,
             current_thread_id=cron_t.thread_id,
             is_cron=True,
             channel_id="cron",
-            memory_dir=mem_dir,
         )
         assert flushed == 2
         # Verify BOTH turn 1 (Chenfeng) AND turn 6 (ACP) were included in the prompt!

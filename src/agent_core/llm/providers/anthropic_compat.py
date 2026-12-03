@@ -1046,14 +1046,20 @@ class AnthropicCompatProvider(BaseProvider):
         self,
         messages: List[Dict[str, Any]],
         system_message: Optional[str] = None,
+        max_tokens_override: Optional[int] = None,
     ) -> LLMResponse:
         """不带工具的基础对话。"""
         system, anthropic_messages = self._convert_messages(messages, system_message)
 
+        effective_max_tokens = (
+            int(max_tokens_override)
+            if max_tokens_override and max_tokens_override > 0
+            else self._max_tokens
+        )
         payload: Dict[str, Any] = {
             "model": self._model,
             "messages": anthropic_messages,
-            "max_tokens": self._max_tokens,
+            "max_tokens": effective_max_tokens,
             "temperature": self._temperature,
         }
 

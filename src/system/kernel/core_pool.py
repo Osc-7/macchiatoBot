@@ -667,20 +667,15 @@ class CorePool:
                     if callable(get_msgs):
                         messages = get_msgs()
                 system_message = ""
-                build_system_prompt = getattr(agent, "_build_system_prompt", None)
-                if callable(build_system_prompt):
-                    try:
-                        system_message = (build_system_prompt() or "").strip()
-                    except Exception as exc:
-                        logger.warning(
-                            "CorePool: build system prompt for summarizer failed (session=%s): %s",
-                            session_id,
-                            exc,
-                        )
+                from system.kernel.summary_prompt import resolve_summary_system_message
+
                 owner_id = getattr(agent, "_user_id", None)
                 summary_llm_client = getattr(
                     agent, "_summary_llm_client", None
                 ) or getattr(agent, "_llm_client", None)
+                system_message = resolve_summary_system_message(
+                    agent, summary_llm_client
+                )
                 await self._summarizer.summarize_and_persist(
                     stats=core_stats,
                     long_term_memory=long_term_memory,

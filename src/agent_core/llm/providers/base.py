@@ -52,6 +52,7 @@ class BaseProvider(ABC):
         self,
         messages: List[Dict[str, Any]],
         system_message: Optional[str] = None,
+        max_tokens_override: Optional[int] = None,
     ) -> LLMResponse:
         """不带工具的基础对话。"""
 

@@ -1279,10 +1279,10 @@ async def try_handle_slash_command(
                 return True, f"列出模型失败: {exc}"
             if not models:
                 return True, "当前没有可用的 LLM provider 配置。"
-            # 勿用 ASCII * 作行首标记：飞书会把 * 解析成 Markdown 列表，当前行前会多出空行。
+            # 勿用 ASCII * 作行首标记（飞书会解析成 Markdown 列表），也勿用 <...>（易被当作 HTML 标签过滤）。
             lines = [
-                "Available models ( ★ = current active model, V = vision provider ); switch: /model <model name>",
-                "Example: /model Qwen3.5 Plus",
+                "Available models (★ = current, V = vision provider)",
+                "Switch: /model [name]  (e.g. /model Qwen3.8 Max)",
             ]
             for m in models:
                 mark = "★" if m.get("is_active") else " "
@@ -1294,14 +1294,7 @@ async def try_handle_slash_command(
                     else str(m.get("name") or "—")
                 )
                 display = " ".join(display.split())
-                caps_bits = []
-                if m.get("vision"):
-                    caps_bits.append("vision")
-                if m.get("function_calling"):
-                    caps_bits.append("tools")
-                cap_s = ",".join(caps_bits) if caps_bits else "—"
-                lines.append(f"  {mark}{vp}  {display:<40}  {cap_s}")
-            lines.append("示例: /model Kimi K2.5")
+                lines.append(f"  {mark}{vp}  {display}")
             return True, "\n".join(lines)
         try:
             info = await client.switch_model(sub)

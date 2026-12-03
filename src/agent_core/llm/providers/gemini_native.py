@@ -1088,11 +1088,13 @@ class GeminiNativeProvider(BaseProvider):
         self,
         messages: List[Dict[str, Any]],
         system_message: Optional[str] = None,
+        max_tokens_override: Optional[int] = None,
     ) -> LLMResponse:
         sys_inst, contents = await self._convert_messages(messages, system_message)
         payload = self._build_payload(
             contents=contents,
             system_instruction=sys_inst,
+            max_tokens_override=max_tokens_override,
         )
         if self._stream:
             url = f"{self._model_endpoint('streamGenerateContent')}?alt=sse"

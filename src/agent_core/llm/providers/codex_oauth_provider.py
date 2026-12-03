@@ -679,7 +679,9 @@ class CodexOAuthProvider(BaseProvider):
         self,
         messages: List[Dict[str, Any]],
         system_message: Optional[str] = None,
+        max_tokens_override: Optional[int] = None,
     ) -> LLMResponse:
+        del max_tokens_override
         return await self._do_chat(messages, system_message, None, None)
 
     async def chat_with_tools(

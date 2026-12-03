@@ -38,6 +38,7 @@ from agent_core.kernel_interface import (
 from system.kernel.summary_prompt import (
     COMPRESS_SUMMARY_USER_APPEND,
     SUMMARY_USER_APPEND,
+    resolve_summary_system_message,
 )
 
 if TYPE_CHECKING:
@@ -830,16 +831,8 @@ class AgentKernel:
 
     @staticmethod
     def _system_message_for_compression(agent: "AgentCore") -> str:
-        """使用与主对话完全一致的 system prompt，提高 prefix cache 命中率。"""
-        builder = getattr(agent, "_build_system_prompt", None)
-        if callable(builder):
-            try:
-                return (builder() or "").strip()
-            except Exception as exc:
-                logger.warning(
-                    "AgentKernel: _build_system_prompt failed for compression: %s", exc
-                )
-        return ""
+        """同 provider 时复用主对话 system prompt 命中缓存；独立 summary_model 时用精简摘要提示。"""
+        return resolve_summary_system_message(agent)
 
     @staticmethod
     async def _summarize_messages(

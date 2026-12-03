@@ -162,7 +162,8 @@ async def test_try_handle_slash_command_model_list():
     assert handled is True
     assert reply is not None
     assert "Kimi K2.5" in reply
-    assert "vision,tools" in (reply or "")
+    assert "vision,tools" not in reply
+    assert "示例: /model" not in reply
     client.list_models.assert_awaited_once()
 
 
@@ -720,3 +721,46 @@ async def test_try_handle_slash_command_dangerously_on_off_status(monkeypatch):
     assert "已关闭 yolo" in (reply_off or "")
     client.set_dangerous_mode.assert_any_await(enabled=True)
     client.set_dangerous_mode.assert_any_await(enabled=False)
+
+
+@pytest.mark.asyncio
+async def test_model_list_clean_output_without_capabilities_or_duplicate_example():
+    client = MagicMock()
+    client.list_models = AsyncMock(
+        return_value=[
+            {
+                "name": "deepseek_flash",
+                "label": "DeepSeek V4.1 Flash (OpenCode Go)",
+                "is_active": True,
+                "is_vision_provider": False,
+                "vision": True,
+                "function_calling": True,
+            },
+            {
+                "name": "gemini_37_flash",
+                "label": "Gemini 3.7 Flash",
+                "is_active": False,
+                "is_vision_provider": True,
+                "vision": True,
+                "function_calling": True,
+            },
+            {
+                "name": "sjtu_deepseek_reasoner",
+                "label": "DeepSeek V4 Flash (SJTU)",
+                "is_active": False,
+                "is_vision_provider": False,
+                "vision": False,
+                "function_calling": True,
+            },
+        ]
+    )
+    handled, reply = await try_handle_slash_command(client, "/model")
+    assert handled is True
+    assert reply is not None
+    assert "Switch: /model [name]" in reply
+    assert "<model name>" not in reply
+    assert "vision,tools" not in reply
+    assert "示例: /model" not in reply
+    assert "  ★   DeepSeek V4.1 Flash (OpenCode Go)" in reply
+    assert "   V  Gemini 3.7 Flash" in reply
+    assert "      DeepSeek V4 Flash (SJTU)" in reply

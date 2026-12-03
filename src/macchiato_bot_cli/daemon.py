@@ -1006,8 +1006,10 @@ async def _main() -> None:
     kernel_tool_registry = build_tool_registry(config=cfg)
     kernel = AgentKernel(tool_registry=kernel_tool_registry)
     # 仅作 fallback：正常 evict 时 CorePool 会把 agent._summary_llm_client 传进来，
-    # 从而跟随会话 provider / frontend_providers / /model。全局 client 不感知 session。
-    summary_llm_client = LLMClient(config=cfg)
+    # 从而跟随 summary_model / 会话 provider。全局 client 亦优先遵循 summary_model。
+    summary_llm_client = LLMClient(
+        config=cfg, model_override=getattr(cfg.llm, "summary_model", None)
+    )
     summarizer = SessionSummarizer(llm_client=summary_llm_client)
     from system.automation.live_state_worker import (
         LiveStateWorker,

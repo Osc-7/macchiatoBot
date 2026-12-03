@@ -1700,3 +1700,28 @@ def test_split_compress_summary_fallback() -> None:
         "[累计摘要]\n\n[本段新增]\nB"
     )
     assert cum and delta == "B"
+
+
+def test_resolve_summary_system_message_cross_provider_uses_lightweight_prompt() -> None:
+    from system.kernel.summary_prompt import (
+        STANDALONE_SUMMARY_SYSTEM_PROMPT,
+        resolve_summary_system_message,
+    )
+
+    same_agent = SimpleNamespace(
+        _llm_client=SimpleNamespace(active_provider_name="deepseek_flash"),
+        _summary_llm_client=SimpleNamespace(active_provider_name="deepseek_flash"),
+        _build_system_prompt=lambda: "超大主系统提示",
+    )
+    assert resolve_summary_system_message(same_agent) == "超大主系统提示"
+
+    cross_agent = SimpleNamespace(
+        _llm_client=SimpleNamespace(active_provider_name="deepseek_flash"),
+        _summary_llm_client=SimpleNamespace(
+            active_provider_name="sjtu_deepseek_reasoner"
+        ),
+        _build_system_prompt=lambda: "超大主系统提示",
+    )
+    assert (
+        resolve_summary_system_message(cross_agent) == STANDALONE_SUMMARY_SYSTEM_PROMPT
+    )

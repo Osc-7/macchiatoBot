@@ -475,17 +475,23 @@ class OpenAICompatProvider(BaseProvider):
         self,
         messages: List[Dict[str, Any]],
         system_message: Optional[str] = None,
+        max_tokens_override: Optional[int] = None,
     ) -> LLMResponse:
         full_messages: List[Dict[str, Any]] = []
         if system_message:
             full_messages.append({"role": "system", "content": system_message})
         full_messages.extend(self._prepare_openai_messages(messages))
 
+        effective_max_tokens = (
+            int(max_tokens_override)
+            if max_tokens_override and max_tokens_override > 0
+            else self._max_tokens
+        )
         request_params: Dict[str, Any] = {
             "model": self._model,
             "messages": full_messages,
             "temperature": self._temperature,
-            "max_tokens": self._max_tokens,
+            "max_tokens": effective_max_tokens,
         }
         self._apply_vendor_extra_body(request_params)
 

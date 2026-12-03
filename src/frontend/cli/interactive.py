@@ -1213,10 +1213,10 @@ async def run_interactive_loop(agent: Any) -> str:
                     if not models:
                         print(hint("  未找到可用 provider。"))
                     else:
-                        print(hint("* = Current active model  |  V = vision_provider"))
+                        print(hint("* = current  |  V = vision provider"))
                         print(
                             hint(
-                                "Usage: /model <model name> (e.g., /model Qwen3.5 Plus)"
+                                "Usage: /model [name] (e.g., /model Qwen3.8 Max)"
                             )
                         )
                         print(
@@ -1225,9 +1225,6 @@ async def run_interactive_loop(agent: Any) -> str:
                             )
                         )
                         print()
-                        h_show = "Model Name"
-                        h_cap = "Capabilities"
-                        print(hint(f"    {'':2}{'':2}  {h_show:<42} {h_cap}"))
                         for m in models:
                             mark = " *" if m.get("is_active") else "  "
                             vp = " V" if m.get("is_vision_provider") else "  "
@@ -1237,13 +1234,7 @@ async def run_interactive_loop(agent: Any) -> str:
                                 if raw_label not in (None, "")
                                 else str(m.get("name") or "—")
                             )
-                            caps_bits = []
-                            if m.get("vision"):
-                                caps_bits.append("vision")
-                            if m.get("function_calling"):
-                                caps_bits.append("tools")
-                            cap_s = ",".join(caps_bits) if caps_bits else "—"
-                            print(hint(f"   {mark}{vp}  {display:<42} {cap_s}"))
+                            print(hint(f"   {mark}{vp}  {display}"))
                     print(thin_separator())
                     continue
                 target = sub

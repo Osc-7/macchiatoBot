@@ -467,12 +467,49 @@ class LLMClient:
         """列出所有已注册 provider 的 (name, capabilities)，按注册顺序。"""
         return [(name, p.capabilities) for name, p in self._providers.items()]
 
+    def _clamp_chat_max_tokens(
+        self,
+        messages: List[Dict[str, Any]],
+        system_message: Optional[str],
+        max_tokens_override: Optional[int],
+    ) -> Optional[int]:
+        if max_tokens_override is not None and max_tokens_override > 0:
+            return int(max_tokens_override)
+        prov = self._active_provider()
+        cw = int(getattr(prov.capabilities, "context_window", 0) or 0)
+        cfg_max = int(getattr(prov, "max_tokens", 0) or 0)
+        if cw <= 0 or cfg_max <= 0:
+            return None
+        try:
+            from agent_core.memory.working_memory import (
+                estimate_messages_tokens,
+                estimate_tokens,
+            )
+
+            est = estimate_tokens(system_message or "") + estimate_messages_tokens(
+                messages or []
+            )
+        except Exception:
+            return None
+        budget = max(256, cw - est - 1024)
+        if budget < cfg_max:
+            return budget
+        return None
+
     async def chat(
         self,
         messages: List[Dict[str, Any]],
         system_message: Optional[str] = None,
+        max_tokens_override: Optional[int] = None,
     ) -> LLMResponse:
-        """不带工具的基础对话，走当前 active provider。"""
+        """不带工具的基础对话，走当前 active provider（自动按 context_window 收紧 max_tokens）。"""
+        eff = self._clamp_chat_max_tokens(messages, system_message, max_tokens_override)
+        if eff is not None:
+            return await self._active_provider().chat(
+                messages=messages,
+                system_message=system_message,
+                max_tokens_override=eff,
+            )
         return await self._active_provider().chat(
             messages=messages, system_message=system_message
         )

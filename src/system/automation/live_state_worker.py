@@ -69,7 +69,11 @@ class LiveStateWorker:
         if self._injected_llm is not None:
             return self._injected_llm
         cfg = self._cfg()
-        desired = str(getattr(cfg.memory, "live_state_provider", "") or "").strip()
+        desired = str(
+            getattr(cfg.memory, "live_state_provider", "")
+            or getattr(cfg.llm, "summary_model", "")
+            or ""
+        ).strip()
         if self._cached_llm is not None and self._cached_provider_key == desired:
             return self._cached_llm
         try:

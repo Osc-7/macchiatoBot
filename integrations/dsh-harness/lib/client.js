@@ -2,7 +2,7 @@
  * DSH 客户端插件：右侧栏「终端」标签页（原生 xterm.js + WebSocket + PTY）。
  *
  * 浏览器端模块格式与 DSH 自家客户端包一致：
- *   window.__ModuleLoader__.load({ id, factory })   ← 只注册工厂，不产生副作用
+ *   window.__ModuleLoader__.load({ id, factory })
  * 依赖的模块由 package.json 的 `dsh.client.inject` 声明。
  *
  * 三块：
@@ -10,6 +10,29 @@
  *   - 传输：/pty（WebSocket，lab-pty.service 的 PTY 桥，JSON 帧）
  *   - 外观：VSCode Dark+ 主题，和 DSH 深色界面同一套色板
  */
+/* 在 DSH ui-workspace 读取 localStorage 前，默认强制切换为「会话」扁平多 Thread 视图（不按工作区建文件夹分组）。 */
+try {
+	if (typeof localStorage !== "undefined") {
+		const VIEW_KEY = "dsh.workspace.view.v5";
+		const raw = localStorage.getItem(VIEW_KEY);
+		const parsed = raw ? JSON.parse(raw) : {};
+		if (!parsed || typeof parsed !== "object" || parsed.groupBy !== "flat") {
+			localStorage.setItem(
+				VIEW_KEY,
+				JSON.stringify({
+					groupBy: "flat",
+					orderBy: parsed?.orderBy === "manual" ? "manual" : "updated",
+					groupExpansion: parsed?.groupExpansion ?? {},
+					sessionOrderByAccount: parsed?.sessionOrderByAccount ?? {},
+					sessionUpdatedAtByAccount: parsed?.sessionUpdatedAtByAccount ?? {},
+				}),
+			);
+		}
+	}
+} catch {
+	/* ignore storage restrictions */
+}
+
 window.__ModuleLoader__.load({
 	id: "@lab/dsh-agent-mbot",
 	factory: (require) => {
@@ -1019,11 +1042,12 @@ window.__ModuleLoader__.load({
 			document.head.appendChild(style);
 		}
 
-		/* ── 品牌：把 deepseek 换成 macchiato harness ─────────────────────────── */
+		/* ── 品牌与扁平多 Thread 首屏：去掉前置工作区选择条，统一 macchiato 标识 ── */
 		const BRAND_CSS = `
 [data-slot="sidebar.brand.mark"] > svg:not(.macchiato-mark),
 [data-slot="conversation.hero.brand.mark"] > svg:not(.macchiato-mark) { display: none !important; }
 [data-slot="sidebar.brand.name"] > svg { display: none !important; }
+[class*="heroWorkspaceRow"] { display: none !important; }
 .macchiato-brand { display: inline-flex; align-items: center; gap: 8px; color: inherit; }
 .macchiato-word {
 	font-size: 17px; font-weight: 600; letter-spacing: -0.02em; line-height: 1;

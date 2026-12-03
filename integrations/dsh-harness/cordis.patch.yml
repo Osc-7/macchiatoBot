@@ -43,8 +43,14 @@
 - id: ui-brand-official
   disabled: true
 
-# 注：不再挂载 lab-workspaces-sync 预建机器/proj 侧栏工作区。
-# DSH 会话直接以扁平多 Thread 模式创建（默认本机工作区），工作区在 Thread 内按需用 /workspace、/machine 或对话切换。
+# 扁平多 Thread 模式：收敛历史遗留的工作区文件夹，并禁用侧栏/首屏的前置目录选择器；
+# 工作区在 Thread 内按需用 /workspace、/machine 或对话切换。
+- insert:
+    - id: lab-workspaces-flat
+      name: '@lab/dsh-agent-mbot/workspaces-sync'
+
+- id: directory-picker
+  disabled: true
 
 # 浏览器登录 cookie 有效期：默认 30 天，手机上不想反复登录就拉到一年。
 # 注意：cookie 本身是持久的（签名密钥存在 profile 凭据里，重启 dsh 不失效），

@@ -140,9 +140,17 @@ Subagent 不再使用进程内 `sub:*` 临时会话或 `_zombies` 僵尸表，�
   - `acp`（`ACPRunner`，Zed Agent Client Protocol）：通过本地子进程 stdio JSON-RPC 2.0 驱动外部编码 CLI（Claude Code、Codex、Gemini CLI、OpenCode 等），支持 warm 多轮复用、`fs/read_text_file` / `fs/write_text_file` 工作区沙箱、以及 `session/request_permission` 桥接到 macchiatoBot 审批流。
   - `a2a`（`A2ARunner`，Linux Foundation Agent2Agent Protocol）：通过 HTTP JSON-RPC + SSE 调用远端 A2A Agent（自动发现 `/.well-known/agent-card.json`、支持 `message/stream` 失败降级 `message/send` + `tasks/get` 轮询、`input-required` 多轮交互与 `tasks/cancel`）。
 - **统一持久化与检索**：无论是 Native、ACP 还是 A2A，子任务的对话历史、工具轨迹、思考与产物都会通过 `ThreadStore` 落盘到子 Thread 的 `events` 表并进入 FTS 检索；完成后无需 `reap_subagent`（已退役），结果可随时通过 `get_subagent_status` / `chat_search` 查阅，空闲子 Thread 可直接用 `send_message_to_agent` 发起下一轮。
-- **配置与权限**：外部 Agent 在 `config/config.yaml` 的 `multi_agent.acp_agents` / `multi_agent.a2a_agents` 中声明，按 `allowed_roles` 控制可见性与调用权限；跨 Principal 的 P2P 与子任务访问均被拒绝。
+- **配置与权限**：外部 Agent 在 `config/config.yaml` 的 `multi_agent.acp_agents` / `multi_agent.a2a_agents` 中声明，按 `allowed_roles` 控制可见性与调用权限；跨 Principal 的 P2P 与子任务访问均被拒绝。ACP 子进程在未显式覆盖 `env.HOME` 时自动继承对应 Principal `os_user` 的家目录。
 
-## 9. 命令
+## 9. 跨 Thread 共享实时状态（LIVE_STATE）与多路去重 Recall
+
+为消除同 Principal/Space 多 Thread 间的「4 小时 TTL 摘要真空期」同时保持 `system_prompt` 静态不破坏 KV 前缀缓存：
+
+- **`LIVE_STATE`（`threads.db` 的 `live_state_items` / `live_state_meta`）**：由 `LiveStateWorker`（`src/system/automation/live_state_worker.py`）在对话停顿（默认 15 分钟防抖）、长聊阈值或跨 Thread / `cron` 启动前按需 flush 时增量提炼最新事实，已解决事项以 `status="resolved"` 保留一段 TTL 以压制尚未同步的旧 `MEMORY.md` 条目，并可选导出 `{memory_dir}/LIVE_STATE.md`。
+- **缓存友好的尾插注入**：`system_prompt` 不再包含动态召回结果；`<shared-state>`（仅首轮一次）与 `<shared-state-update>`（仅当其他 Thread 发生变更时尾插 1~3 行 diff，跳过自产变更）以及 `<memory-recall>` 仅注入当前轮内存 `ConversationContext`，不写入 `events.user_input` 原始记录，上下文压缩时自动剥离。
+- **三路去重 Recall**：触发 `RecallPolicy` 时联合检索 `MemoryCorpus`、同 Owner 跨 Thread `events_fts`（排除当前 Thread）以及当前活跃工作区（自动路由本机或远程 worker）下的 `.macchiato/journal/*.md`，并按 `dedup_key` 在本会话内去重。
+
+## 10. 命令
 
 ```text
 macchiato principal bootstrap --name NAME [--uid N] [--host-id ID]

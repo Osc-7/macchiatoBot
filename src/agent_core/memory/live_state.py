@@ -199,13 +199,13 @@ def extract_unsynced_dialogue_batches(
     tz_name: str = "Asia/Shanghai",
     max_batch_chars: int = 12_000,
     max_msg_chars: int = 1_600,
+    max_lookback_events: int = 80,
 ) -> list[tuple[int, str]]:
     """Extract unsynced ``user_input`` / ``assistant_message`` batches after ``state_synced_seq``.
 
-    Returns a list of ``(end_seq, formatted_transcript)``. If events exist after
-    ``state_synced_seq`` but none carry user/assistant text (e.g. only tool traces),
-    returns ``[(head_seq, "")]`` so the caller can fast-forward ``state_synced_seq``
-    without invoking an LLM.
+    Caps cold-start lookback to the most recent ``max_lookback_events`` events so
+    pre-existing long Threads never trigger dozens of backfill LLM calls on old
+    history already covered by ``MEMORY.md`` / ``recent_topic``.
     """
     meta = store.get_thread(thread_id)
     if meta is None:
@@ -214,7 +214,11 @@ def extract_unsynced_dialogue_batches(
     if meta.head_seq <= synced_seq:
         return []
 
-    events = store.events_after(thread_id, synced_seq)
+    effective_since = synced_seq
+    if max_lookback_events > 0 and (meta.head_seq - synced_seq) > max_lookback_events:
+        effective_since = meta.head_seq - max_lookback_events
+
+    events = store.events_after(thread_id, effective_since)
     if not events:
         return [(meta.head_seq, "")]
 

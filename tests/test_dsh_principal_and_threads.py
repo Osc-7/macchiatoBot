@@ -694,10 +694,11 @@ async def test_endpoint_rename_strips_badge_locks_and_incremental_history(
         t1.turn_id,
         base_seq=b1,
         events=[
-            NewEvent(kind="user_message", role="user", text="q1", payload={"content": "q1"}),
+            NewEvent(kind="user_input", role="user", text="q1", payload={"text": "q1"}),
+            NewEvent(kind="assistant_message", role="assistant", text="", payload={"content": "", "tool_calls": [{"id": "c1"}]}),
             NewEvent(kind="assistant_message", role="assistant", text="a1", payload={"content": "a1"}),
         ],
-        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b1 + 2),
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b1 + 3),
     )
     t2 = store.enqueue_turn(th.thread_id, TurnInput(text="q2"))
     b2 = store.start_turn(th.thread_id, t2.turn_id)
@@ -705,9 +706,17 @@ async def test_endpoint_rename_strips_badge_locks_and_incremental_history(
         th.thread_id,
         t2.turn_id,
         base_seq=b2,
-        events=[NewEvent(kind="user_message", role="user", text="q2", payload={"content": "q2"})],
+        events=[NewEvent(kind="user_input", role="user", text="q2", payload={"text": "q2"})],
         checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b2 + 1),
     )
+
+    # Full history includes real TurnBuffer `user_input` rows and skips empty tool-call assistant stubs
+    full_msgs = ep.list_messages(auth, thread_id=th.thread_id, limit=20)
+    assert [(m["role"], m["content"]) for m in full_msgs] == [
+        ("user", "q1"),
+        ("assistant", "a1"),
+        ("user", "q2"),
+    ]
 
     # Incremental list_messages via after_seq returns strictly newer messages
     inc = ep.list_messages(auth, thread_id=th.thread_id, after_seq=seq1)

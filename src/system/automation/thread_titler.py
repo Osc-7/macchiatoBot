@@ -52,10 +52,10 @@ _TITLE_SYSTEM_PROMPT = (
     "3. 提炼核心意图或话题；如果首条只是打招呼，请结合助手回复或后续消息提炼。"
 )
 
-_DEFAULT_TIMEOUT_SECONDS = 25.0
-_MAX_MESSAGES_FOR_TITLE = 6
-_MAX_CHARS_PER_MESSAGE = 400
-_MAX_TOTAL_TRANSCRIPT_CHARS = 1800
+_DEFAULT_TIMEOUT_SECONDS = 45.0
+_MAX_MESSAGES_FOR_TITLE = 4
+_MAX_CHARS_PER_MESSAGE = 240
+_MAX_TOTAL_TRANSCRIPT_CHARS = 1000
 _MAX_TITLE_CHARS = 24
 
 
@@ -154,7 +154,7 @@ def collect_title_messages(
     events = store.events_after(thread_id, 0)
     collected: list[tuple[str, str]] = []
     for ev in events:
-        if ev.kind == "user_message":
+        if ev.kind in ("user_input", "user_message"):
             role = "user"
         elif ev.kind == "assistant_message":
             role = "assistant"
@@ -162,8 +162,8 @@ def collect_title_messages(
             continue
         text = str(
             ev.text
-            or (ev.payload or {}).get("content")
             or (ev.payload or {}).get("text")
+            or (ev.payload or {}).get("content")
             or ""
         ).strip()
         if not text:
@@ -247,6 +247,7 @@ class ThreadTitler:
     ) -> str:
         """Generate a concise title from visible ``(role, text)`` pairs."""
         first_user = next((text for role, text in messages if role == "user" and text.strip()), "")
+        first_any = first_user or next((text for _role, text in messages if text.strip()), "")
         if not messages:
             return ""
         client = self._get_llm_client()
@@ -264,8 +265,8 @@ class ThreadTitler:
                 if candidate and not is_auto_title_placeholder(candidate):
                     return candidate
             except Exception as exc:
-                logger.warning("ThreadTitler: small-model naming failed, using fallback: %s", exc)
-        return fallback_title_from_text(first_user)
+                logger.warning("ThreadTitler: small-model naming failed, using fallback: %r", exc)
+        return fallback_title_from_text(first_any)
 
     async def title_thread_now(
         self,

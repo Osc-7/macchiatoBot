@@ -673,13 +673,15 @@ class AgentEndpoint:
         events = store.events_after(tid, max(0, int(after_seq or 0)))
         rows: list[dict[str, Any]] = []
         for ev in events:
-            if ev.kind == "user_message":
+            if ev.kind in ("user_input", "user_message"):
                 text = str(
                     ev.text
-                    or ev.payload.get("content")
                     or ev.payload.get("text")
+                    or ev.payload.get("content")
                     or ""
                 )
+                if not text.strip():
+                    continue
                 rows.append(
                     {
                         "seq": ev.seq,
@@ -695,6 +697,8 @@ class AgentEndpoint:
                     or ev.payload.get("text")
                     or ""
                 )
+                if not text.strip():
+                    continue
                 rows.append(
                     {
                         "seq": ev.seq,

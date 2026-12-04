@@ -169,10 +169,11 @@ const { Context } = await import(`${DSH_MODULES}/cordis/lib/index.js`);
 console.log("ok: real dsh-session deliverables/presented append & ordering");
 
 /* ── 3. Load real lib/client.js into strict @deepseek-ai/cordis Context ── */
-function loadClientPlugin() {
+function loadClientPlugin(initialStorage = {}) {
 	const src = readFileSync(join(ROOT, "lib/client.js"), "utf8");
 	let captured = null;
 	const noop = () => {};
+	const storageMap = new Map(Object.entries(initialStorage));
 	const fakeEl = () => ({
 		style: {},
 		dataset: {},
@@ -201,7 +202,7 @@ function loadClientPlugin() {
 		location: { pathname: "/" },
 		fetch: async () => ({ ok: false }),
 		localStorage: {
-			_m: new Map(),
+			_m: storageMap,
 			getItem(k) {
 				return this._m.get(k) ?? null;
 			},
@@ -238,6 +239,7 @@ function loadClientPlugin() {
 		if (id === "react/jsx-runtime") return { jsx: noop, jsxs: noop };
 		throw new Error(`unexpected require(${id})`);
 	});
+	plugin._storage = storageMap;
 	return plugin;
 }
 
@@ -472,6 +474,94 @@ for (const order of ["deliv-first", "lab-first"]) {
 		assert.equal(histResolver.resolve(token), undefined, `${order}: false positive on ${JSON.stringify(token)}`);
 	}
 	console.log(`ok: strict Cordis client.js (${order})`);
+}
+
+/* ── 4. Option A default-session navigation & flat view sort reset ── */
+{
+	/* Clears frozen __flat_session_order__ when orderBy === "updated" */
+	const pUpdated = loadClientPlugin({
+		"dsh.workspace.view.v5": JSON.stringify({
+			groupBy: "flat",
+			orderBy: "updated",
+			groupExpansion: {},
+			sessionOrderByAccount: { __flat_session_order__: ["s-cli", "s-feishu"], "ws-1": ["s-cli"] },
+			sessionUpdatedAtByAccount: { __flat_session_order__: { "s-cli": 100 } },
+		}),
+	});
+	const savedUpdated = JSON.parse(pUpdated._storage.get("dsh.workspace.view.v5"));
+	assert.equal(savedUpdated.groupBy, "flat");
+	assert.equal(savedUpdated.orderBy, "updated");
+	assert.equal("__flat_session_order__" in savedUpdated.sessionOrderByAccount, false);
+	assert.equal("__flat_session_order__" in savedUpdated.sessionUpdatedAtByAccount, false);
+	assert.deepEqual(savedUpdated.sessionOrderByAccount["ws-1"], ["s-cli"]);
+
+	/* Preserves manual drag order when user explicitly chose orderBy === "manual" */
+	const pManual = loadClientPlugin({
+		"dsh.workspace.view.v5": JSON.stringify({
+			groupBy: "flat",
+			orderBy: "manual",
+			groupExpansion: {},
+			sessionOrderByAccount: { __flat_session_order__: ["s-cli", "s-feishu"] },
+			sessionUpdatedAtByAccount: {},
+		}),
+	});
+	const savedManual = JSON.parse(pManual._storage.get("dsh.workspace.view.v5"));
+	assert.equal(savedManual.orderBy, "manual");
+	assert.deepEqual(savedManual.sessionOrderByAccount.__flat_session_order__, ["s-cli", "s-feishu"]);
+
+	/* Option A: auto connectWorkspace opens newest real session; explicit openWorkspace creates blank */
+	const { Service } = await import(`${DSH_MODULES}/cordis/lib/index.js`);
+	const sessionsSnap = {
+		current: undefined,
+		ids: ["s-blank", "s-latched-ubuntu", "s-archived", "s-sub", "s-old", "s-newest"],
+		byId: {
+			"s-blank": { id: "s-blank", blank: true, updatedAt: 9999 },
+			"s-latched-ubuntu": {
+				id: "s-latched-ubuntu",
+				blank: false,
+				updatedAt: 9998,
+				projectionValues: { sessionListMetadata: { blank: true } },
+			},
+			"s-archived": { id: "s-archived", blank: false, title: "Archived", updatedAt: 9997 },
+			"s-sub": { id: "s-sub", blank: false, origin: "subagent", title: "Sub", updatedAt: 9996 },
+			"s-old": { id: "s-old", blank: false, title: "CLI", updatedAt: 1000 },
+			"s-newest": { id: "s-newest", blank: false, title: "模型身份与玛奇朵", updatedAt: 5000 },
+		},
+	};
+	const workspacesSnap = { archivedSessionIds: ["s-archived"] };
+	let createdCount = 0;
+	class FakeUiWorkspace extends Service {
+		constructor(ctx) {
+			super(ctx, "uiWorkspace");
+			this.sessions = { list: { getSnapshot: () => sessionsSnap, subscribe: () => () => {} } };
+			this.workspaces = { list: { getSnapshot: () => workspacesSnap, subscribe: () => () => {} } };
+		}
+		async connectWorkspace() {
+			createdCount += 1;
+			return `s-new-draft-${createdCount}`;
+		}
+		async openWorkspace(workspaceId) {
+			return this.connectWorkspace(workspaceId);
+		}
+	}
+	const navRoot = new Context();
+	navRoot.provide("slots", { inject: (_n, fn) => fn(), register: () => () => {} });
+	navRoot.provide("sessions", { list: { getSnapshot: () => sessionsSnap, subscribe: () => () => {} } });
+	let rawUiWs;
+	navRoot.plugin({ name: "ui-ws", apply(ctx) { rawUiWs = new FakeUiWorkspace(ctx); } });
+	navRoot.plugin({ name: "@lab/dsh-agent-mbot", ...pUpdated });
+	await new Promise((r) => setTimeout(r, 25));
+
+	assert.equal(await rawUiWs.connectWorkspace("ws-default"), "s-newest");
+	assert.equal(createdCount, 0);
+	assert.equal(await rawUiWs.openWorkspace("ws-default"), "s-new-draft-1");
+	assert.equal(createdCount, 1);
+
+	/* Empty account fallback: creates a blank draft when no real sessions exist */
+	sessionsSnap.ids = ["s-blank"];
+	assert.equal(await rawUiWs.connectWorkspace("ws-default"), "s-new-draft-2");
+	assert.equal(createdCount, 2);
+	console.log("ok: client.js default-session navigation & flat sort reset");
 }
 
 process.exit(0);

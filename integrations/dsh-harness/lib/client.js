@@ -8,21 +8,51 @@
  * （已移除依赖未部署 `lab-pty` / `lab-bridge` 的历史「工作区」与「终端」右侧栏标签，
  *   文件浏览统一由 DSH 官方「工作区文件」+ 宿主侧 `workspace-files.js` 提供。）
  */
-/* 在 DSH ui-workspace 读取 localStorage 前，默认强制切换为「会话」扁平多 Thread 视图（不按工作区建文件夹分组）。 */
+/* 在 DSH ui-workspace 读取 localStorage 前：
+ *   1. 默认强制切换为「会话」扁平多 Thread 视图（不按工作区建文件夹分组）；
+ *   2. 在 `orderBy === "updated"`（非手动排序）下清理冻结的 `__flat_session_order__`，
+ *      让 FlatList 每次加载都严格按最近 `updatedAt` 倒序排列。
+ */
 try {
 	if (typeof localStorage !== "undefined") {
 		const VIEW_KEY = "dsh.workspace.view.v5";
 		const raw = localStorage.getItem(VIEW_KEY);
 		const parsed = raw ? JSON.parse(raw) : {};
-		if (!parsed || typeof parsed !== "object" || parsed.groupBy !== "flat") {
+		const safe = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+		const orderBy = safe.orderBy === "manual" ? "manual" : "updated";
+		const sessionOrderByAccount =
+			safe.sessionOrderByAccount && typeof safe.sessionOrderByAccount === "object" && !Array.isArray(safe.sessionOrderByAccount)
+				? { ...safe.sessionOrderByAccount }
+				: {};
+		const sessionUpdatedAtByAccount =
+			safe.sessionUpdatedAtByAccount && typeof safe.sessionUpdatedAtByAccount === "object" && !Array.isArray(safe.sessionUpdatedAtByAccount)
+				? { ...safe.sessionUpdatedAtByAccount }
+				: {};
+		let changed = !raw || safe.groupBy !== "flat" || safe.orderBy !== orderBy;
+		if (orderBy === "updated") {
+			for (const key of ["__flat_session_order__", ""]) {
+				if (key in sessionOrderByAccount) {
+					delete sessionOrderByAccount[key];
+					changed = true;
+				}
+				if (key in sessionUpdatedAtByAccount) {
+					delete sessionUpdatedAtByAccount[key];
+					changed = true;
+				}
+			}
+		}
+		if (changed) {
 			localStorage.setItem(
 				VIEW_KEY,
 				JSON.stringify({
 					groupBy: "flat",
-					orderBy: parsed?.orderBy === "manual" ? "manual" : "updated",
-					groupExpansion: parsed?.groupExpansion ?? {},
-					sessionOrderByAccount: parsed?.sessionOrderByAccount ?? {},
-					sessionUpdatedAtByAccount: parsed?.sessionUpdatedAtByAccount ?? {},
+					orderBy,
+					groupExpansion:
+						safe.groupExpansion && typeof safe.groupExpansion === "object" && !Array.isArray(safe.groupExpansion)
+							? safe.groupExpansion
+							: {},
+					sessionOrderByAccount,
+					sessionUpdatedAtByAccount,
 				}),
 			);
 		}
@@ -875,6 +905,80 @@ window.__ModuleLoader__.load({
 			});
 		}
 
+		/**
+		 * 挑选最近活跃的真实会话（排除 subagent、已归档、blank 以及冷加载误判为 `blank:false` 的 0 轮无标题草稿）。
+		 */
+		function pickMostRecentRealSession(sessionsSnap, workspacesSnap) {
+			if (!sessionsSnap || !Array.isArray(sessionsSnap.ids) || !sessionsSnap.byId) return null;
+			const archived = new Set(Array.isArray(workspacesSnap?.archivedSessionIds) ? workspacesSnap.archivedSessionIds : []);
+			let best = null;
+			let bestUpdatedAt = Number.NEGATIVE_INFINITY;
+			for (const id of sessionsSnap.ids) {
+				const s = sessionsSnap.byId[id];
+				if (!s || s.origin === "subagent" || archived.has(s.id) || s.blank === true) continue;
+				const hasTitle = typeof s.title === "string" && s.title.trim().length > 0;
+				const proj = s.projectionValues;
+				const projBlank = proj?.sessionListMetadata?.blank === true;
+				const projZeroTurns = proj?.sessionStats?.turns === 0;
+				if (!hasTitle && (projBlank || projZeroTurns)) continue;
+				const ts = Number.isFinite(Number(s.updatedAt)) ? Number(s.updatedAt) : Number.NEGATIVE_INFINITY;
+				if (best === null || ts > bestUpdatedAt || (ts === bestUpdatedAt && s.id < best)) {
+					best = s.id;
+					bestUpdatedAt = ts;
+				}
+			}
+			return best;
+		}
+
+		/**
+		 * 方案 A：打开首页且未指定会话时，直接打开最近活跃的真实会话，
+		 * 不再由 `UiWorkspaceService.watchNavigation()` 自动创建空白 `ubuntu` 草稿；
+		 * 只有用户显式点击「新会话」（经 `openWorkspace`）或完全没有历史会话时才新建草稿。
+		 */
+		function installDefaultSessionNavigation(ctx) {
+			ctx.inject(["uiWorkspace"], (inner) => {
+				try {
+					const uiWorkspace = inner.get("uiWorkspace");
+					if (
+						!uiWorkspace ||
+						typeof uiWorkspace.connectWorkspace !== "function" ||
+						typeof uiWorkspace.openWorkspace !== "function" ||
+						uiWorkspace.__mbotDefaultNavWrapped
+					) {
+						return;
+					}
+					const origOpenWorkspace = uiWorkspace.openWorkspace;
+					const origConnectWorkspace = uiWorkspace.connectWorkspace;
+					let explicitDepth = 0;
+					uiWorkspace.__mbotDefaultNavWrapped = true;
+					uiWorkspace.openWorkspace = async function (...args) {
+						explicitDepth += 1;
+						try {
+							return await origOpenWorkspace.apply(this, args);
+						} finally {
+							explicitDepth -= 1;
+						}
+					};
+					uiWorkspace.connectWorkspace = async function (workspaceId) {
+						if (explicitDepth === 0) {
+							const sessionsSnap = this?.sessions?.list?.getSnapshot?.() ?? ctx.sessions?.list?.getSnapshot?.();
+							const workspacesSnap = this?.workspaces?.list?.getSnapshot?.();
+							const recentId = pickMostRecentRealSession(sessionsSnap, workspacesSnap);
+							if (recentId) return recentId;
+						}
+						return origConnectWorkspace.call(this, workspaceId);
+					};
+					inner.on("dispose", () => {
+						uiWorkspace.openWorkspace = origOpenWorkspace;
+						uiWorkspace.connectWorkspace = origConnectWorkspace;
+						delete uiWorkspace.__mbotDefaultNavWrapped;
+					});
+				} catch {
+					/* ignore */
+				}
+			});
+		}
+
 		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
@@ -883,6 +987,7 @@ window.__ModuleLoader__.load({
 			setupMobileDrawer();
 			installProgressChip();
 			installChatFileMentions(ctx);
+			installDefaultSessionNavigation(ctx);
 			ctx.effect(() => {
 				try {
 					return installWorkspaceRootLabel(ctx);

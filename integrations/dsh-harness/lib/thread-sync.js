@@ -61,6 +61,7 @@ const DEFAULT_POLL_INTERVAL_MS = 8_000;
 const STARTUP_DELAY_MS = 1_500;
 const MANUAL_RENAME_GRACE_MS = 12_000;
 const RECENT_LOGIN_TTL_MS = 5 * 60_000;
+const STALE_BLANK_IDLE_MS = 30 * 60_000;
 
 function readPollIntervalMs() {
 	const raw = Number(process.env.LAB_MBOT_SYNC_INTERVAL_MS || DEFAULT_POLL_INTERVAL_MS);
@@ -114,6 +115,63 @@ export function chooseSyncedDisplayTitle({
 			? cleanCurrentBase
 			: cleanDaemon;
 	return formatDisplayTitle(effectiveBase, remoteLogin ? { login: remoteLogin } : null);
+}
+
+/**
+ * Pure blank-draft pruning selector exported for unit tests:
+ * identifies unmapped, untitled, 0-turn DSH blank sessions safe to archive locally
+ * without touching daemon Threads:
+ *   - Pre-boot drafts (`createdAtMs < bootStartedAt`): archive on startup.
+ *   - Multiple post-boot drafts: keep only the single newest one, archive older duplicates.
+ *   - Single post-boot draft: archive once detached (`!isLive`) and idle >= `idleGraceMs`.
+ */
+export function selectStaleBlankSessions({
+	candidates,
+	nowMs = Date.now(),
+	bootStartedAt = nowMs,
+	idleGraceMs = STALE_BLANK_IDLE_MS,
+}) {
+	const list = Array.isArray(candidates) ? candidates : [];
+	const toArchive = [];
+	const postBoot = [];
+	for (const item of list) {
+		if (!item || !item.sessionId) continue;
+		if (
+			item.isArchived ||
+			item.isPinned ||
+			item.isRunning ||
+			item.isSubagent ||
+			item.hasParent ||
+			item.hasTurn ||
+			item.hasExplicitTitle
+		) {
+			continue;
+		}
+		const createdAt = Number(item.createdAtMs ?? 0) || 0;
+		const lastEvent = Number(item.lastEventMs ?? 0) || 0;
+		if (createdAt > 0 && createdAt < bootStartedAt) {
+			toArchive.push(item.sessionId);
+			continue;
+		}
+		postBoot.push({
+			sessionId: item.sessionId,
+			createdAt,
+			lastActivity: Math.max(createdAt, lastEvent),
+			isLive: Boolean(item.isLive),
+		});
+	}
+	if (postBoot.length > 0) {
+		postBoot.sort((a, b) => {
+			if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt;
+			return a.sessionId < b.sessionId ? -1 : 1;
+		});
+		const [newest, ...older] = postBoot;
+		for (const dup of older) toArchive.push(dup.sessionId);
+		if (!newest.isLive && newest.lastActivity > 0 && nowMs - newest.lastActivity >= idleGraceMs) {
+			toArchive.push(newest.sessionId);
+		}
+	}
+	return toArchive;
 }
 
 async function readSessionSummaryCold(sessionPersistence, sessionId) {
@@ -233,6 +291,7 @@ async function pushPermissionModeToDaemon({ threadId, mode, dshSessionId, logger
 }
 
 export function apply(ctx) {
+	const bootStartedAt = Date.now();
 	const titles = ctx.sessionTitle;
 	const origRename = titles.rename.bind(titles);
 	const permService = ctx.get?.("permissionPresets") ?? ctx.permissionPresets ?? null;
@@ -641,6 +700,75 @@ export function apply(ctx) {
 		}
 	}
 
+	async function pruneStaleBlankSessions({ storedList, archivedSet }) {
+		const freshPinned = readPinnedThreadMap();
+		const headerById = new Map();
+		for (const snap of Array.isArray(storedList) ? storedList : []) {
+			const sid = String(snap?.header?.id ?? "").trim();
+			if (sid) headerById.set(sid, snap.header);
+		}
+		for (const live of ctx.sessions.list()) {
+			if (live?.id && !headerById.has(live.id)) headerById.set(live.id, live.header ?? {});
+		}
+
+		const candidates = [];
+		for (const [sid, header] of headerById.entries()) {
+			if (disposed) return;
+			if (archivedSet.has(sid)) continue;
+			if (Object.prototype.hasOwnProperty.call(freshPinned, sid)) continue;
+			if (header?.origin === "subagent" || Boolean(header?.parentSessionId)) continue;
+			if (isDshTurnActive(sid) || ctx.agents.get(sid)?.status === "running") continue;
+
+			const live = ctx.sessions.get(sid);
+			let hasTurn = false;
+			let hasExplicitTitle = false;
+			let lastEventMs = 0;
+			if (live) {
+				const events = live.snapshotEvents();
+				hasTurn = events.some((ev) => ev?.type === "turn/start" || ev?.type === "user/message");
+				hasExplicitTitle = Boolean(String(titles.get(live)?.title ?? "").trim());
+				for (const ev of events) {
+					const tm = Number(ev?.time ?? 0);
+					if (Number.isFinite(tm) && tm > lastEventMs) lastEventMs = Math.floor(tm);
+				}
+			} else {
+				const summary = await readSessionSummaryCold(ctx.sessionPersistence, sid);
+				if (!summary) continue;
+				hasTurn = Boolean(summary.hasTurn);
+				hasExplicitTitle = Boolean(String(summary.lastTitle ?? "").trim());
+				lastEventMs = Number(summary.lastTime ?? 0) || 0;
+			}
+			candidates.push({
+				sessionId: sid,
+				createdAtMs: Number(header?.createdAt ?? 0) || 0,
+				lastEventMs,
+				isArchived: false,
+				isPinned: false,
+				isRunning: false,
+				isSubagent: false,
+				hasParent: false,
+				hasTurn,
+				hasExplicitTitle,
+				isLive: Boolean(live),
+			});
+		}
+
+		const staleIds = selectStaleBlankSessions({
+			candidates,
+			nowMs: Date.now(),
+			bootStartedAt,
+			idleGraceMs: STALE_BLANK_IDLE_MS,
+		});
+		for (const sid of staleIds) {
+			if (disposed || archivedSet.has(sid)) continue;
+			await withSuppressedDaemonArchive(sid, () =>
+				ctx.workspaceRegistry.archiveSession(sid).catch(() => {}),
+			);
+			archivedSet.add(sid);
+			ctx.logger?.info?.(`lab-mbot-thread-sync: 已自动归档残留空白草稿会话 ${sid}`);
+		}
+	}
+
 	async function syncOnce({ titleOnly = false } = {}) {
 		if (disposed) return;
 		const config = labConfig();
@@ -750,6 +878,11 @@ export function apply(ctx) {
 						titleOnly,
 					});
 				}
+			}
+
+			/* Auto-archive stale 0-turn unmapped blank DSH drafts (prevents lingering `ubuntu` rows). */
+			if (!titleOnly && !disposed) {
+				await pruneStaleBlankSessions({ storedList, archivedSet });
 			}
 		} catch (error) {
 			ctx.logger?.debug?.(

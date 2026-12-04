@@ -231,6 +231,47 @@ try {
 	assert.equal(cronUsers[1].data.content[0].text, "⏰ 定时任务 · daily_memory_sync（失败）");
 	assert.equal(cronAssistants[0].data.message.content[0].text, "今日日程：10:00 组会");
 
+	/* 10. selectStaleBlankSessions: pre-boot orphan, post-boot duplicate, idle detached, and safety guards */
+	const { selectStaleBlankSessions } = await import("../lib/thread-sync.js");
+	const bootAt = 1_000_000;
+	const nowAt = bootAt + 40 * 60_000;
+	const pruned = selectStaleBlankSessions({
+		bootStartedAt: bootAt,
+		nowMs: nowAt,
+		idleGraceMs: 30 * 60_000,
+		candidates: [
+			{ sessionId: "s-preboot-blank", createdAtMs: bootAt - 60_000, lastEventMs: bootAt - 10_000, hasTurn: false, hasExplicitTitle: false, isLive: true },
+			{ sessionId: "s-preboot-real", createdAtMs: bootAt - 60_000, lastEventMs: bootAt - 10_000, hasTurn: true, hasExplicitTitle: false, isLive: false },
+			{ sessionId: "s-preboot-pinned", createdAtMs: bootAt - 60_000, lastEventMs: bootAt - 10_000, isPinned: true, hasTurn: false },
+			{ sessionId: "s-preboot-titled", createdAtMs: bootAt - 60_000, lastEventMs: bootAt - 10_000, hasExplicitTitle: true, hasTurn: false },
+			{ sessionId: "s-preboot-running", createdAtMs: bootAt - 60_000, isRunning: true, hasTurn: false },
+			{ sessionId: "s-preboot-subagent", createdAtMs: bootAt - 60_000, isSubagent: true, hasTurn: false },
+			{ sessionId: "s-post-dup-old", createdAtMs: bootAt + 1_000, lastEventMs: bootAt + 1_000, hasTurn: false, isLive: true },
+			{ sessionId: "s-post-live-newest", createdAtMs: bootAt + 2_000, lastEventMs: bootAt + 2_000, hasTurn: false, isLive: true },
+		],
+	});
+	assert.deepEqual(pruned, ["s-preboot-blank", "s-post-dup-old"]);
+
+	/* Single detached post-boot draft is archived only after idleGraceMs */
+	assert.deepEqual(
+		selectStaleBlankSessions({
+			bootStartedAt: bootAt,
+			nowMs: bootAt + 10 * 60_000,
+			idleGraceMs: 30 * 60_000,
+			candidates: [{ sessionId: "s-fresh", createdAtMs: bootAt + 1_000, lastEventMs: bootAt + 1_000, hasTurn: false, isLive: false }],
+		}),
+		[],
+	);
+	assert.deepEqual(
+		selectStaleBlankSessions({
+			bootStartedAt: bootAt,
+			nowMs: bootAt + 35 * 60_000,
+			idleGraceMs: 30 * 60_000,
+			candidates: [{ sessionId: "s-idle", createdAtMs: bootAt + 1_000, lastEventMs: bootAt + 1_000, hasTurn: false, isLive: false }],
+		}),
+		["s-idle"],
+	);
+
 	console.log("smoke-thread-sync: PASS");
 } finally {
 	rmSync(tempHome, { recursive: true, force: true });

@@ -421,7 +421,7 @@ window.__ModuleLoader__.load({
 		 */
 		function installWorkspaceRootLabel(ctx) {
 			const HEADER_SEL = '[data-files-root] div[data-files-path]:not([data-files-entry])';
-			const getSessions = () => ctx.get?.("sessions") ?? ctx.sessions ?? null;
+			const sessions = ctx.sessions;
 			const cache = new Map();
 			const lastShownBySession = new Map();
 			let reqSeq = 0;
@@ -429,7 +429,7 @@ window.__ModuleLoader__.load({
 
 			const currentSessionId = () => {
 				try {
-					const fromStore = getSessions()?.list?.getSnapshot?.()?.current;
+					const fromStore = sessions?.list?.getSnapshot?.()?.current;
 					if (typeof fromStore === "string" && fromStore.trim()) return fromStore.trim();
 				} catch {
 					/* ignore */
@@ -510,24 +510,16 @@ window.__ModuleLoader__.load({
 			document.addEventListener("click", onReloadClick, true);
 
 			let unsubSessions = null;
-			const bindSessions = (svc) => {
-				if (unsubSessions || typeof svc?.list?.subscribe !== "function") return;
+			if (typeof sessions?.list?.subscribe === "function") {
 				let lastSid = currentSessionId();
-				unsubSessions = svc.list.subscribe(() => {
+				unsubSessions = sessions.list.subscribe(() => {
 					const nextSid = currentSessionId();
 					if (nextSid !== lastSid) {
 						lastSid = nextSid;
 						void sync({ force: false, allowAutoReload: false });
 					}
 				});
-			};
-			bindSessions(getSessions());
-			const disposeInject =
-				typeof ctx.inject === "function"
-					? ctx.inject(["sessions"], (sCtx) => {
-							bindSessions(sCtx.sessions);
-						})
-					: null;
+			}
 
 			const poll = setInterval(() => {
 				if (document.querySelector(HEADER_SEL)) {
@@ -541,19 +533,24 @@ window.__ModuleLoader__.load({
 				observer.disconnect();
 				document.removeEventListener("click", onReloadClick, true);
 				if (typeof unsubSessions === "function") unsubSessions();
-				if (typeof disposeInject === "function") disposeInject();
 				clearInterval(poll);
 			};
 		}
 
-		const inject = ["slots"];
+		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
 			ensureMobileStyles();
 			applyBrand(ctx);
 			setupMobileDrawer();
 			installProgressChip();
-			ctx.effect(() => installWorkspaceRootLabel(ctx), "lab-mbot: workspace root header label");
+			ctx.effect(() => {
+				try {
+					return installWorkspaceRootLabel(ctx);
+				} catch {
+					return undefined;
+				}
+			}, "lab-mbot: workspace root header label");
 		}
 
 		exports.apply = apply;

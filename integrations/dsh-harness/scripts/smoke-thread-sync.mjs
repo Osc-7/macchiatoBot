@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+/**
+ * 离线验证 DSH 统一 Thread 同步、动态 `@<machine>` 展示标签、手动重命名防循环与去重逻辑。
+ * 不依赖 `@deepseek-ai/*` 与真实 daemon。
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const tempHome = mkdtempSync(join(tmpdir(), "dsh-thread-sync-"));
+process.env.DSH_HOME = tempHome;
+
+try {
+	const {
+		buildMirrorTurnEvents,
+		extractRemoteLogin,
+		formatDisplayTitle,
+		isPlaceholderTitle,
+		maxTurnNumberInEvents,
+		parseDaemonTimestampMs,
+		stripDisplayBadge,
+	} = await import("../lib/lab/title-format.js");
+	const {
+		getPinnedThreadEntry,
+		setPinnedThread,
+		updatePinnedThreadMeta,
+	} = await import("../lib/lab/config.js");
+	const {
+		clearDshTurnActive,
+		isDaemonArchiveSuppressed,
+		isDshTurnActive,
+		markDshTurnActive,
+		registerThreadSyncHandler,
+		triggerThreadSync,
+		withSuppressedDaemonArchive,
+	} = await import("../lib/lab/sync-bus.js");
+	const { chooseSyncedDisplayTitle, resolveManualRename } = await import("../lib/thread-sync.js");
+
+	/* 1. Placeholder detection */
+	assert.equal(isPlaceholderTitle(""), true);
+	assert.equal(isPlaceholderTitle("dsh-4419dcd153ea"), true);
+	assert.equal(isPlaceholderTitle("新会话"), true);
+	assert.equal(isPlaceholderTitle("新对话"), true);
+	assert.equal(isPlaceholderTitle("Untitled"), true);
+	assert.equal(isPlaceholderTitle("飞书"), false);
+	assert.equal(isPlaceholderTitle("CLI"), false);
+	assert.equal(isPlaceholderTitle("主对话"), false);
+	assert.equal(isPlaceholderTitle("暑研面试跟进"), false);
+
+	/* 2. Dynamic @<machine> formatting & idempotency */
+	assert.equal(extractRemoteLogin(null), "");
+	assert.equal(extractRemoteLogin({ login: "macbook" }), "macbook");
+	assert.equal(formatDisplayTitle("飞书", { login: "macbook" }), "飞书 @macbook");
+	assert.equal(formatDisplayTitle("飞书 @macbook", { login: "macbook" }), "飞书 @macbook");
+	assert.equal(formatDisplayTitle("飞书", null), "飞书");
+	assert.equal(formatDisplayTitle("飞书", {}), "飞书");
+
+	/* 3. Badge stripping on manual rename (keeps unrelated @mentions intact) */
+	assert.equal(stripDisplayBadge("论文讨论 @macbook", "macbook"), "论文讨论");
+	assert.equal(stripDisplayBadge("联系 @alice", "macbook"), "联系 @alice");
+	assert.equal(stripDisplayBadge("@macbook", "macbook"), "@macbook");
+
+	const now = Date.now();
+	const onRemote = resolveManualRename(
+		"暑研跟进 @macbook",
+		{ lastRemoteLogin: "macbook", recentRemoteLogin: "macbook", recentRemoteAt: now },
+		now,
+	);
+	assert.deepEqual(onRemote, {
+		cleanTitle: "暑研跟进",
+		displayTitle: "暑研跟进 @macbook",
+		activeLogin: "macbook",
+	});
+
+	const onRemoteUserRemovedBadge = resolveManualRename(
+		"暑研跟进",
+		{ lastRemoteLogin: "macbook" },
+		now,
+	);
+	assert.deepEqual(onRemoteUserRemovedBadge, {
+		cleanTitle: "暑研跟进",
+		displayTitle: "暑研跟进 @macbook",
+		activeLogin: "macbook",
+	});
+
+	const justSwitchedLocal = resolveManualRename(
+		"暑研跟进 @macbook",
+		{ lastRemoteLogin: "", recentRemoteLogin: "macbook", recentRemoteAt: now - 5_000 },
+		now,
+	);
+	assert.deepEqual(justSwitchedLocal, {
+		cleanTitle: "暑研跟进",
+		displayTitle: "暑研跟进",
+		activeLogin: "",
+	});
+
+	/* 4. Avoid flashing ugly dsh-<hex> while small model auto-naming is pending */
+	assert.equal(
+		chooseSyncedDisplayTitle({
+			daemonBaseTitle: "dsh-c84fa03942b3",
+			remoteLogin: "macbook",
+			currentDshTitle: "hello",
+		}),
+		"hello @macbook",
+	);
+	assert.equal(
+		chooseSyncedDisplayTitle({
+			daemonBaseTitle: "dsh-c84fa03942b3",
+			remoteLogin: "",
+			currentDshTitle: "hello @macbook",
+			knownLogins: ["macbook"],
+		}),
+		"hello",
+	);
+	assert.equal(
+		chooseSyncedDisplayTitle({
+			daemonBaseTitle: "暑研面试跟进",
+			remoteLogin: "macbook",
+			currentDshTitle: "hello",
+		}),
+		"暑研面试跟进 @macbook",
+	);
+	assert.equal(
+		chooseSyncedDisplayTitle({
+			daemonBaseTitle: "暑研面试跟进",
+			remoteLogin: "",
+			currentDshTitle: "暑研面试跟进 @macbook",
+			knownLogins: ["macbook"],
+		}),
+		"暑研面试跟进",
+	);
+
+	/* 5. Timestamp parsing & chronological mirror event construction */
+	const t1 = parseDaemonTimestampMs("2026-11-29T17:32:00+00:00");
+	const t2 = parseDaemonTimestampMs("2026-12-04T04:53:00+00:00");
+	assert.ok(t2 > t1);
+	const events = buildMirrorTurnEvents(
+		[
+			{ seq: 1, role: "user", content: "第一句", timestamp: "2026-12-04T01:00:00+00:00" },
+			{ seq: 2, role: "assistant", content: "第一答", timestamp: "2026-12-04T01:00:04+00:00" },
+			{ seq: 3, role: "user", content: "   ", timestamp: "2026-12-04T01:00:05+00:00" },
+			{ seq: 4, role: "assistant", content: "独立通知", timestamp: "2026-12-04T02:00:00+00:00" },
+		],
+		{ startSeq: 10, startTurn: 3 },
+	);
+	assert.equal(events[0].seq, 10);
+	assert.equal(events[0].type, "turn/start");
+	assert.equal(events[0].data.turn, 3);
+	assert.equal(events.at(-1).type, "turn/end");
+	assert.equal(events.at(-1).data.turn, 4);
+	assert.equal(maxTurnNumberInEvents(events), 4);
+	for (let i = 1; i < events.length; i += 1) {
+		assert.equal(events[i].seq, events[i - 1].seq + 1);
+		assert.ok(events[i].time >= events[i - 1].time);
+	}
+
+	/* 6. Pinned thread metadata preserves lastSyncedSeq on same-thread reuse and resets on switch */
+	setPinnedThread("session-1", "t_a", { ownerRef: "p_1", lastSyncedSeq: 18, lastRemoteLogin: "macbook" });
+	setPinnedThread("session-1", "t_a", { ownerRef: "p_1" });
+	assert.equal(getPinnedThreadEntry("session-1")?.lastSyncedSeq, 18);
+	updatePinnedThreadMeta("session-1", { lastSyncedSeq: 22 });
+	assert.equal(getPinnedThreadEntry("session-1")?.lastSyncedSeq, 22);
+	setPinnedThread("session-1", "t_b", { ownerRef: "p_1" });
+	assert.equal(getPinnedThreadEntry("session-1")?.lastSyncedSeq, undefined);
+
+	/* 7. Sync bus active-turn refcount, archive-echo suppression, and trigger dispatch */
+	assert.equal(isDshTurnActive("session-1"), false);
+	markDshTurnActive("session-1");
+	markDshTurnActive("session-1");
+	assert.equal(isDshTurnActive("session-1"), true);
+	clearDshTurnActive("session-1");
+	assert.equal(isDshTurnActive("session-1"), true);
+	clearDshTurnActive("session-1");
+	assert.equal(isDshTurnActive("session-1"), false);
+
+	assert.equal(isDaemonArchiveSuppressed("session-1"), false);
+	await withSuppressedDaemonArchive("session-1", async () => {
+		assert.equal(isDaemonArchiveSuppressed("session-1"), true);
+	});
+	assert.equal(isDaemonArchiveSuppressed("session-1"), false);
+
+	const calls = [];
+	const dispose = registerThreadSyncHandler((opts) => calls.push(opts));
+	triggerThreadSync({ titleOnly: true });
+	assert.deepEqual(calls, [{ titleOnly: true }]);
+	dispose();
+	triggerThreadSync({ titleOnly: false });
+	assert.equal(calls.length, 1);
+
+	console.log("smoke-thread-sync: PASS");
+} finally {
+	rmSync(tempHome, { recursive: true, force: true });
+}

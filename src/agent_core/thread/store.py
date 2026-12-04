@@ -405,18 +405,49 @@ class ThreadStore:
             ).fetchone()
             return self._thread(updated)
 
-    def rename_thread(self, thread_id: str, title: str) -> ThreadMeta:
-        """Update the display title of an owned Thread."""
+    def rename_thread(
+        self,
+        thread_id: str,
+        title: str,
+        *,
+        lock: bool | None = None,
+        touch_updated_at: bool = True,
+        only_if_unlocked: bool = False,
+    ) -> ThreadMeta:
+        """Update the display title of an owned Thread.
+
+        - ``lock=True`` sets ``meta["title_locked"] = True`` (manual rename).
+        - ``lock=False`` removes ``meta["title_locked"]``.
+        - ``lock=None`` preserves existing ``meta_json``.
+        - ``touch_updated_at=False`` keeps ``updated_at`` untouched so renaming
+          or background auto-naming does not reorder chronological lists.
+        - ``only_if_unlocked=True`` atomically skips the update if the thread
+          already has ``meta["title_locked"]`` truthy.
+        """
         clean_title = (title or "").strip()
         if not clean_title:
             raise ValueError("title 不能为空")
         now = _now()
         with self._write() as cur:
-            self._thread_for_cursor(cur, thread_id)
-            cur.execute(
-                "UPDATE threads SET title=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
-                (clean_title, now, thread_id, self.owner_ref),
-            )
+            row = self._thread_for_cursor(cur, thread_id)
+            if only_if_unlocked and bool((row.meta or {}).get("title_locked")):
+                return row
+            next_updated = now if touch_updated_at else row.updated_at
+            if lock is not None:
+                merged = dict(row.meta)
+                if lock:
+                    merged["title_locked"] = True
+                else:
+                    merged.pop("title_locked", None)
+                cur.execute(
+                    "UPDATE threads SET title=?, meta_json=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
+                    (clean_title, _json(merged), next_updated, thread_id, self.owner_ref),
+                )
+            else:
+                cur.execute(
+                    "UPDATE threads SET title=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
+                    (clean_title, next_updated, thread_id, self.owner_ref),
+                )
             updated = cur.execute(
                 "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
                 (thread_id, self.owner_ref),

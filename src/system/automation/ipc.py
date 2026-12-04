@@ -1313,6 +1313,7 @@ class AutomationIPCServer:
             "thread_archive",
             "thread_delete",
             "thread_rename",
+            "thread_auto_title",
             "thread_cancel",
         }:
             if str(getattr(auth, "author_ref", "") or "").startswith("ext:"):
@@ -1324,6 +1325,14 @@ class AutomationIPCServer:
                 auth,
                 str(params.get("thread_id") or ""),
                 str(params.get("title") or ""),
+            )
+        if method == "thread_auto_title":
+            raw_tid = params.get("thread_id")
+            tid = str(raw_tid).strip() if raw_tid is not None else None
+            return await endpoint.auto_title_thread(
+                auth,
+                tid or None,
+                force=bool(params.get("force", False)),
             )
         if method == "thread_cancel":
             tid = str(params.get("thread_id") or "").strip() or None
@@ -1364,9 +1373,16 @@ class AutomationIPCServer:
                 parts = tid.split(":", 2)
                 if len(parts) == 3:
                     tid = parts[2]
+            raw_after = params.get("after_seq")
+            after_seq = 0
+            if raw_after is not None:
+                try:
+                    after_seq = max(0, int(raw_after))
+                except (TypeError, ValueError):
+                    after_seq = 0
             return {
                 "messages": endpoint.list_messages(
-                    auth, thread_id=tid or None, limit=limit
+                    auth, thread_id=tid or None, limit=limit, after_seq=after_seq
                 )
             }
         if method == "thread_switch":
@@ -1497,6 +1513,7 @@ class AutomationIPCServer:
             "thread_fork",
             "thread_archive",
             "thread_rename",
+            "thread_auto_title",
             "thread_cancel",
             "thread_follow",
             "thread_delete",

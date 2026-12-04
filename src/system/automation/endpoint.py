@@ -558,8 +558,10 @@ class AgentEndpoint:
             {
                 "thread_id": item.thread_id,
                 "title": item.title,
+                "title_locked": bool((item.meta or {}).get("title_locked")),
                 "kind": item.kind,
                 "head_seq": item.head_seq,
+                "created_at": getattr(item, "created_at", item.updated_at),
                 "updated_at": item.updated_at,
                 "current": item.thread_id == current,
                 "remote_workspace": (item.meta or {}).get("remote_workspace"),
@@ -570,14 +572,55 @@ class AgentEndpoint:
     def rename_thread(
         self, auth: AuthContext, thread_id: str, title: str
     ) -> dict[str, Any]:
+        from system.automation.thread_titler import strip_remote_workspace_badge
+
         store = self._store_for(auth.owner_ref)
         tid = (thread_id or "").strip() or self.active_thread(auth) or ""
         if not tid:
             raise ValueError("thread_id 不能为空")
-        if store.get_thread(tid) is None:
+        existing = store.get_thread(tid)
+        if existing is None:
             raise AuthError("THREAD_FORBIDDEN")
-        updated = store.rename_thread(tid, title)
-        return {"thread_id": updated.thread_id, "title": updated.title}
+        rw = (existing.meta or {}).get("remote_workspace")
+        active_login = rw.get("login") if isinstance(rw, dict) else None
+        clean_title = strip_remote_workspace_badge(title, active_login=active_login)
+        updated = store.rename_thread(
+            tid,
+            clean_title,
+            lock=True,
+            touch_updated_at=False,
+        )
+        return {
+            "thread_id": updated.thread_id,
+            "title": updated.title,
+            "title_locked": bool((updated.meta or {}).get("title_locked")),
+        }
+
+    async def auto_title_thread(
+        self,
+        auth: AuthContext,
+        thread_id: str | None = None,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        from system.automation.thread_titler import ThreadTitler, get_thread_titler
+
+        store = self._store_for(auth.owner_ref)
+        tid = (thread_id or "").strip() or self.active_thread(auth) or ""
+        if not tid:
+            raise ValueError("thread_id 不能为空")
+        existing = store.get_thread(tid)
+        if existing is None or existing.status != "open":
+            raise AuthError("THREAD_FORBIDDEN")
+        titler = get_thread_titler() or ThreadTitler()
+        generated = await titler.title_thread_now(store, tid, force=force)
+        latest = store.get_thread(tid) or existing
+        return {
+            "thread_id": tid,
+            "title": latest.title,
+            "updated": bool(generated),
+            "title_locked": bool((latest.meta or {}).get("title_locked")),
+        }
 
     async def cancel_thread(
         self, auth: AuthContext, thread_id: str | None = None
@@ -613,7 +656,11 @@ class AgentEndpoint:
         return info
 
     def list_messages(
-        self, auth: AuthContext, thread_id: str | None = None, limit: int = 100
+        self,
+        auth: AuthContext,
+        thread_id: str | None = None,
+        limit: int = 100,
+        after_seq: int = 0,
     ) -> list[dict[str, Any]]:
         """Return visible user/assistant chat messages from an owned Thread."""
         store = self._store_for(auth.owner_ref)
@@ -623,7 +670,7 @@ class AgentEndpoint:
         meta = store.get_thread(tid)
         if meta is None:
             raise AuthError("THREAD_FORBIDDEN")
-        events = store.events_after(tid, 0)
+        events = store.events_after(tid, max(0, int(after_seq or 0)))
         rows: list[dict[str, Any]] = []
         for ev in events:
             if ev.kind == "user_message":

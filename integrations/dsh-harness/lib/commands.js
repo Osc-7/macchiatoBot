@@ -28,6 +28,7 @@ import {
 	writeDshPrincipalState,
 } from "./lab/config.js";
 import { releaseChannel } from "./lab/remote-fs.js";
+import { triggerThreadSync } from "./lab/sync-bus.js";
 import { MbotLink, authenticateDsh, clearDshThreadCache, redeemDshBindCode } from "./lab/wire.js";
 import {
 	deleteBinding,
@@ -78,6 +79,7 @@ async function syncDaemonWorkspaceForSession(dshSessionId, { login = "", path = 
 			await link.request("remote_workspace_release", { client_id: identity.clientId }, { timeoutMs: 30_000 });
 			releaseChannel(dshSessionId);
 			invalidateRemoteWorkspaceCache(dshSessionId);
+			triggerThreadSync({ titleOnly: true });
 			return { threadId: auth.threadId, mode: "local", state: null };
 		}
 		const used = await link.request(
@@ -90,6 +92,7 @@ async function syncDaemonWorkspaceForSession(dshSessionId, { login = "", path = 
 		}
 		releaseChannel(dshSessionId);
 		invalidateRemoteWorkspaceCache(dshSessionId);
+		triggerThreadSync({ titleOnly: true });
 		return { threadId: auth.threadId, mode: "remote", state: used?.state ?? null };
 	} finally {
 		link.close();
@@ -196,6 +199,7 @@ export function apply(ctx) {
 				});
 				clearDshThreadCache();
 				invalidateRemoteWorkspaceCache();
+				triggerThreadSync();
 				return {
 					kind: "success",
 					text:
@@ -220,6 +224,7 @@ export function apply(ctx) {
 			clearDshPrincipalState();
 			clearDshThreadCache();
 			invalidateRemoteWorkspaceCache();
+			triggerThreadSync();
 			return {
 				kind: "success",
 				text: had
@@ -301,12 +306,16 @@ export function apply(ctx) {
 					const target = prefixHits[0];
 					const targetTid = String(target.thread_id);
 					await link.request("thread_switch", { client_id: identity.clientId, thread_id: targetTid }, { timeoutMs: 10_000 });
-					setPinnedThread(sessionId, targetTid, { ownerRef: auth.ownerRef });
+					setPinnedThread(sessionId, targetTid, {
+						ownerRef: auth.ownerRef,
+						lastSyncedSeq: Math.max(0, Number(target.head_seq ?? 0) || 0),
+					});
 					/* 切换 Thread 后清掉窗口级本地工作区覆盖，直接沿用目标 Thread 自己的工作区状态 */
 					deleteBinding(sessionId);
 					releaseChannel(sessionId);
 					clearDshThreadCache();
 					invalidateRemoteWorkspaceCache(sessionId);
+					triggerThreadSync({ titleOnly: true });
 					const rw = target.remote_workspace;
 					const wsDesc =
 						rw && typeof rw === "object" && rw.login
@@ -327,11 +336,12 @@ export function apply(ctx) {
 					);
 					const newTid = String(created?.thread_id || "").trim();
 					if (!newTid) return { kind: "error", text: "创建新 Thread 失败" };
-					setPinnedThread(sessionId, newTid, { ownerRef: auth.ownerRef });
+					setPinnedThread(sessionId, newTid, { ownerRef: auth.ownerRef, lastSyncedSeq: 0 });
 					deleteBinding(sessionId);
 					releaseChannel(sessionId);
 					clearDshThreadCache();
 					invalidateRemoteWorkspaceCache(sessionId);
+					triggerThreadSync();
 					return {
 						kind: "success",
 						text: `已新建并切换到 Thread：${newTid}（标题：${title} · 默认使用本机工作区，可用 /workspace 按需切换远程机器）`,
@@ -345,6 +355,7 @@ export function apply(ctx) {
 						{ client_id: identity.clientId, thread_id: auth.threadId, title: rest },
 						{ timeoutMs: 10_000 },
 					);
+					triggerThreadSync({ titleOnly: true });
 					return { kind: "success", text: `已更新 Thread ${renamed?.thread_id || auth.threadId} 标题为：${renamed?.title || rest}` };
 				}
 

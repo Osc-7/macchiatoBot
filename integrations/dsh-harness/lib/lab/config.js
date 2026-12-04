@@ -101,26 +101,58 @@ export function generateDshExternalId(label = "") {
 }
 
 /** 读取/保存 DSH sessionId ↔ mbot thread_id 的显式映射（多 Thread 与跨端接力共用）。 */
-export function getPinnedThread(dshSessionId) {
-	const key = String(dshSessionId ?? "").trim();
-	if (!key) return "";
-	const map = readJsonSafe(dshThreadMapPath(), {});
-	const entry = map[key];
-	if (typeof entry === "string") return entry.trim();
-	if (entry && typeof entry === "object" && typeof entry.threadId === "string") {
-		return entry.threadId.trim();
+export function readPinnedThreadMap() {
+	const raw = readJsonSafe(dshThreadMapPath(), {});
+	const normalized = {};
+	for (const [key, entry] of Object.entries(raw)) {
+		if (!key) continue;
+		if (typeof entry === "string" && entry.trim()) {
+			normalized[key] = { threadId: entry.trim() };
+		} else if (entry && typeof entry === "object" && typeof entry.threadId === "string" && entry.threadId.trim()) {
+			normalized[key] = { ...entry, threadId: entry.threadId.trim() };
+		}
 	}
-	return "";
+	return normalized;
+}
+
+export function getPinnedThreadEntry(dshSessionId) {
+	const key = String(dshSessionId ?? "").trim();
+	if (!key) return null;
+	const map = readPinnedThreadMap();
+	return map[key] ?? null;
+}
+
+export function getPinnedThread(dshSessionId) {
+	return getPinnedThreadEntry(dshSessionId)?.threadId ?? "";
 }
 
 export function setPinnedThread(dshSessionId, threadId, extra = {}) {
 	const key = String(dshSessionId ?? "").trim();
 	const tid = String(threadId ?? "").trim();
 	if (!key || !tid) return false;
-	const map = readJsonSafe(dshThreadMapPath(), {});
+	const map = readPinnedThreadMap();
+	const prev = map[key];
+	/* 同一 Thread 复用时保留既有同步游标与标题缓存；切换到了新 Thread 时重置旧游标 */
+	const preserved = prev && prev.threadId === tid ? prev : {};
 	map[key] = {
-		threadId: tid,
+		...preserved,
 		...extra,
+		threadId: tid,
+		updatedAt: new Date().toISOString(),
+	};
+	return writeJsonSafe(dshThreadMapPath(), map);
+}
+
+export function updatePinnedThreadMeta(dshSessionId, patch = {}) {
+	const key = String(dshSessionId ?? "").trim();
+	if (!key) return false;
+	const map = readPinnedThreadMap();
+	const prev = map[key];
+	if (!prev?.threadId) return false;
+	map[key] = {
+		...prev,
+		...patch,
+		threadId: prev.threadId,
 		updatedAt: new Date().toISOString(),
 	};
 	return writeJsonSafe(dshThreadMapPath(), map);

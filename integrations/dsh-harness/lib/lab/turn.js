@@ -6,9 +6,11 @@
  * 事件迭代器，由 step() 决定什么时候"停在这一步"。
  */
 import { stageDshAttachments } from "./attachments.js";
-import { labConfig, mbotIdentity } from "./config.js";
+import { getPinnedThreadEntry, labConfig, mbotIdentity, updatePinnedThreadMeta } from "./config.js";
 import { extractBackgroundJob, trackJob } from "./job-watch.js";
 import { cannedEvents, toLabEvents } from "./events.js";
+import { clearDshTurnActive, markDshTurnActive, triggerThreadSync } from "./sync-bus.js";
+import { isPlaceholderTitle } from "./title-format.js";
 import { messageText, turnText } from "./text.js";
 import { MbotError, MbotLink, abortError, authenticateDsh } from "./wire.js";
 import { getBinding, resolveSessionWorkspace } from "./workspace-model.js";
@@ -93,8 +95,10 @@ export class LabTurn {
 		}
 		const dshSessionId = String(this.agent.session.id ?? "");
 		const parentDshSessionId = String(this.agent.session.header?.parentSession ?? "").trim();
-		const displayTitle = String(this.agent.session.header?.title ?? "").trim();
 		const identity = mbotIdentity(dshSessionId, this.config);
+		this.dshSessionId = dshSessionId;
+		this.turnActiveMarked = true;
+		markDshTurnActive(dshSessionId);
 		this.clientId = identity.clientId;
 		this.sessionId = identity.sessionId;
 		this.threadId = "";
@@ -105,23 +109,11 @@ export class LabTurn {
 			dshSessionId,
 			parentDshSessionId,
 			threadTitle: identity.threadTitle,
-			displayTitle,
 			ensureThread: true,
 			timeoutMs: 30_000,
 		});
 		this.threadId = auth.threadId;
 		if (auth.kernelSessionId) this.sessionId = auth.kernelSessionId;
-		if (this.threadId && displayTitle && !displayTitle.startsWith("dsh-")) {
-			try {
-				await this.link.request(
-					"thread_rename",
-					{ client_id: this.clientId, thread_id: this.threadId, title: displayTitle },
-					{ timeoutMs: 5_000 },
-				);
-			} catch {
-				/* ignore best-effort title sync */
-			}
-		}
 		await this.#ensureWorkspace();
 		await this.#switchModel();
 		this.usageBefore = await this.#usageSnapshot();
@@ -210,6 +202,7 @@ export class LabTurn {
 			if (used && used.ok === false) {
 				throw new MbotError(`${workspace.login} 拒绝了工作区 ${workspace.path}`, { code: "MBOT_WORKSPACE" });
 			}
+			triggerThreadSync({ titleOnly: true });
 		} catch (error) {
 			if (error instanceof MbotError && error.code === "MBOT_WORKSPACE") throw error;
 			throw new MbotError(
@@ -228,6 +221,7 @@ export class LabTurn {
 			);
 			if (status?.active !== true) return;
 			await this.link.request("remote_workspace_release", { client_id: this.clientId }, { timeoutMs: 30_000 });
+			triggerThreadSync({ titleOnly: true });
 		} catch (error) {
 			throw new MbotError(`释放远程工作区失败：${String(error?.message || error)}`, { code: "MBOT_WORKSPACE" });
 		}
@@ -316,6 +310,7 @@ export class LabTurn {
 		if (event.type === "final") {
 			this.finished = true;
 			this.usage = usageDelta(this.usageBefore, event.result?.token_usage);
+			await this.#recordSyncedHeadAfterTurn(event.result);
 			if (event.ok === false) {
 				const message = String(event.error?.message ?? "mbot 回合失败");
 				throw new MbotError(message, {
@@ -327,9 +322,48 @@ export class LabTurn {
 		return event;
 	}
 
+	async #recordSyncedHeadAfterTurn(result) {
+		const sid = this.dshSessionId;
+		const tid = this.threadId;
+		if (!sid || !tid) return;
+		let headSeq = Number(result?.head_seq);
+		let currentTitle = getPinnedThreadEntry(sid)?.lastBaseTitle ?? "";
+		if ((!Number.isFinite(headSeq) || headSeq <= 0) && this.link && !this.link.closed) {
+			try {
+				const listed = await this.link.request(
+					"thread_list",
+					{ client_id: this.clientId, limit: 100 },
+					{ timeoutMs: 5_000 },
+				);
+				const threads = Array.isArray(listed?.threads) ? listed.threads : [];
+				const found = threads.find((item) => String(item?.thread_id ?? "") === tid);
+				if (found) {
+					const parsed = Number(found.head_seq);
+					if (Number.isFinite(parsed) && parsed >= 0) headSeq = parsed;
+					currentTitle = String(found.title ?? currentTitle);
+				}
+			} catch {
+				/* ignore */
+			}
+		}
+		if (Number.isFinite(headSeq) && headSeq >= 0) {
+			updatePinnedThreadMeta(sid, { lastSyncedSeq: Math.floor(headSeq) });
+		}
+		/* 立刻刷新动态 @machine 标签；若仍为占位标题，额外延迟拉取 daemon 小模型异步命名结果 */
+		triggerThreadSync({ titleOnly: true, delayMs: 250 });
+		if (isPlaceholderTitle(currentTitle)) {
+			triggerThreadSync({ titleOnly: true, delayMs: 3_500 });
+			triggerThreadSync({ titleOnly: true, delayMs: 9_000 });
+		}
+	}
+
 	close(reason) {
 		if (this.closed) return;
 		this.closed = true;
+		if (this.turnActiveMarked && this.dshSessionId) {
+			this.turnActiveMarked = false;
+			clearDshTurnActive(this.dshSessionId);
+		}
 		this.link?.close();
 		this.iterator?.return?.().catch(() => {});
 		void reason;

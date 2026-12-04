@@ -549,3 +549,192 @@ def test_stage_content_items_to_workspace(tmp_path: Path, monkeypatch) -> None:
     assert "WF Slides" in staged[0]["preview_text"]
     assert staged[1]["path"].startswith(str(owner_dir / "uploads" / "dsh"))
     assert Path(staged[1]["path"]).read_bytes() == b"\x89PNG\r\n\x1a\n1234"
+
+
+@pytest.mark.asyncio
+async def test_thread_titler_auto_naming_and_manual_rename_lock(tmp_path: Path) -> None:
+    from agent_core.thread.models import NewEvent, ThreadCheckpoint, TurnInput
+    from system.automation.thread_titler import (
+        ThreadTitler,
+        is_auto_title_placeholder,
+        sanitize_generated_title,
+        strip_remote_workspace_badge,
+    )
+
+    assert is_auto_title_placeholder("") is True
+    assert is_auto_title_placeholder("dsh-c84fa03942b3") is True
+    assert is_auto_title_placeholder("新会话") is True
+    assert is_auto_title_placeholder("新对话") is True
+    assert is_auto_title_placeholder("Untitled") is True
+    assert is_auto_title_placeholder("飞书") is False
+    assert is_auto_title_placeholder("CLI") is False
+    assert is_auto_title_placeholder("主对话") is False
+
+    assert strip_remote_workspace_badge("飞书 @macbook", active_login="macbook") == "飞书"
+    assert strip_remote_workspace_badge("联系 @alice", active_login="macbook") == "联系 @alice"
+    assert strip_remote_workspace_badge("@macbook", active_login="macbook") == "@macbook"
+    assert (
+        sanitize_generated_title("<think>先分析一下</think>\n「[飞书] 暑研面试准备！」")
+        == "暑研面试准备"
+    )
+
+    store = ThreadStore(tmp_path / "threads.db", owner_ref="p_title")
+    t_auto = store.create_thread(title="dsh-a1b2c3d4e5f6")
+    turn = store.enqueue_turn(t_auto.thread_id, TurnInput(text="hello"))
+    base = store.start_turn(t_auto.thread_id, turn.turn_id)
+    store.commit_turn(
+        t_auto.thread_id,
+        turn.turn_id,
+        base_seq=base,
+        events=[
+            NewEvent(kind="user_message", role="user", text="hello", payload={"content": "hello"}),
+            NewEvent(
+                kind="assistant_message",
+                role="assistant",
+                text="明天早上 8:30 和 Prof. Xu 讨论暑研 offer 细节。",
+                payload={"content": "明天早上 8:30 和 Prof. Xu 讨论暑研 offer 细节。"},
+            ),
+        ],
+        checkpoint=ThreadCheckpoint(thread_id=t_auto.thread_id, upto_seq=base + 2),
+    )
+    before_updated = store.get_thread(t_auto.thread_id).updated_at
+
+    fake_llm = SimpleNamespace(
+        chat=AsyncMock(return_value=SimpleNamespace(content="“Prof. Xu 暑研面谈准备。”"))
+    )
+    titler = ThreadTitler(llm_client=fake_llm)
+    task = titler.notify_turn_committed(store, t_auto.thread_id)
+    assert task is not None
+    result = await task
+    assert result == "Prof. Xu 暑研面谈准备"
+    after = store.get_thread(t_auto.thread_id)
+    assert after is not None
+    assert after.title == "Prof. Xu 暑研面谈准备"
+    assert after.updated_at == before_updated
+    assert not after.meta.get("title_locked")
+    fake_llm.chat.assert_awaited_once()
+
+    # Non-placeholder title is never re-titled automatically
+    assert titler.notify_turn_committed(store, t_auto.thread_id) is None
+
+    # Explicit named thread (e.g. 飞书) is untouched
+    t_feishu = store.create_thread(title="飞书")
+    assert titler.notify_turn_committed(store, t_feishu.thread_id) is None
+
+    # Manual rename sets title_locked=True, preserves updated_at, and blocks concurrent auto-title
+    t_race = store.create_thread(title="dsh-112233445566")
+    turn2 = store.enqueue_turn(t_race.thread_id, TurnInput(text="排查 nginx 502"))
+    base2 = store.start_turn(t_race.thread_id, turn2.turn_id)
+    store.commit_turn(
+        t_race.thread_id,
+        turn2.turn_id,
+        base_seq=base2,
+        events=[NewEvent(kind="user_message", role="user", text="排查 nginx 502", payload={"content": "排查 nginx 502"})],
+        checkpoint=ThreadCheckpoint(thread_id=t_race.thread_id, upto_seq=base2 + 1),
+    )
+    race_updated = store.get_thread(t_race.thread_id).updated_at
+
+    async def _slow_chat(**_kwargs):
+        # User manually renames while small model is still generating
+        store.rename_thread(
+            t_race.thread_id, "我的手动标题", lock=True, touch_updated_at=False
+        )
+        return SimpleNamespace(content="Nginx 502 排查")
+
+    race_titler = ThreadTitler(llm_client=SimpleNamespace(chat=_slow_chat))
+    written = await race_titler.title_thread_now(store, t_race.thread_id)
+    assert written is None
+    final_race = store.get_thread(t_race.thread_id)
+    assert final_race is not None
+    assert final_race.title == "我的手动标题"
+    assert final_race.meta.get("title_locked") is True
+    assert final_race.updated_at == race_updated
+
+
+@pytest.mark.asyncio
+async def test_endpoint_rename_strips_badge_locks_and_incremental_history(
+    tmp_path: Path,
+) -> None:
+    from agent_core.thread.models import NewEvent, ThreadCheckpoint, TurnInput
+    from system.automation.endpoint import AgentEndpoint, ChannelHello, ExternalIdentity
+    from system.automation.thread_coordinator import ThreadCoordinator
+    from system.automation.thread_titler import ThreadTitler, set_thread_titler
+
+    auth_store = AuthStore(tmp_path / "principals.db")
+    mem_dir = tmp_path / "mem"
+    mem_dir.mkdir(parents=True)
+    principal = auth_store.ensure_principal(
+        display_name="osc7", role="admin", memory_dir=str(mem_dir)
+    )
+    auth_store.bind_login(
+        principal_id=principal.principal_id,
+        channel_id="dsh",
+        external_id="dsh:u1",
+    )
+    auth_store.set_channel_token("dsh", "tok")
+    store = ThreadStore(mem_dir / "threads.db", owner_ref=principal.principal_id)
+    coord = ThreadCoordinator()
+    ep = AgentEndpoint(
+        auth_store=auth_store,
+        coordinator=coord,
+        store_for=lambda _owner: store,
+        runner=AsyncMock(),
+    )
+    sess = ep.hello(ChannelHello(channel_id="dsh", channel_token="tok", endpoint_id="dsh:1"))
+    auth = ep.authenticate(sess, ExternalIdentity(channel_id="dsh", external_id="dsh:u1"))
+
+    th = store.create_thread(
+        title="dsh-deadbeef0001",
+        meta={"remote_workspace": {"login": "macbook", "resolved_path": "/Users/osc7"}},
+    )
+    t1 = store.enqueue_turn(th.thread_id, TurnInput(text="q1"))
+    b1 = store.start_turn(th.thread_id, t1.turn_id)
+    seq1 = store.commit_turn(
+        th.thread_id,
+        t1.turn_id,
+        base_seq=b1,
+        events=[
+            NewEvent(kind="user_message", role="user", text="q1", payload={"content": "q1"}),
+            NewEvent(kind="assistant_message", role="assistant", text="a1", payload={"content": "a1"}),
+        ],
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b1 + 2),
+    )
+    t2 = store.enqueue_turn(th.thread_id, TurnInput(text="q2"))
+    b2 = store.start_turn(th.thread_id, t2.turn_id)
+    store.commit_turn(
+        th.thread_id,
+        t2.turn_id,
+        base_seq=b2,
+        events=[NewEvent(kind="user_message", role="user", text="q2", payload={"content": "q2"})],
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b2 + 1),
+    )
+
+    # Incremental list_messages via after_seq returns strictly newer messages
+    inc = ep.list_messages(auth, thread_id=th.thread_id, after_seq=seq1)
+    assert [m["content"] for m in inc] == ["q2"]
+
+    # Manual rename via endpoint strips active @macbook badge and sets title_locked=True
+    orig_updated = store.get_thread(th.thread_id).updated_at
+    renamed = ep.rename_thread(auth, th.thread_id, "笔记本调试 @macbook")
+    assert renamed["title"] == "笔记本调试"
+    assert renamed["title_locked"] is True
+    listed = ep.list_threads(auth, limit=10)
+    row = next(r for r in listed if r["thread_id"] == th.thread_id)
+    assert row["title"] == "笔记本调试"
+    assert row["title_locked"] is True
+    assert row["updated_at"] == orig_updated
+    assert row["remote_workspace"]["login"] == "macbook"
+
+    # auto_title_thread respects lock unless force=True
+    fake_llm = SimpleNamespace(chat=AsyncMock(return_value=SimpleNamespace(content="自动标题")))
+    set_thread_titler(ThreadTitler(llm_client=fake_llm))
+    try:
+        res_locked = await ep.auto_title_thread(auth, th.thread_id, force=False)
+        assert res_locked["updated"] is False
+        assert res_locked["title"] == "笔记本调试"
+        res_forced = await ep.auto_title_thread(auth, th.thread_id, force=True)
+        assert res_forced["updated"] is True
+        assert res_forced["title"] == "自动标题"
+        assert res_forced["title_locked"] is False
+    finally:
+        set_thread_titler(None)

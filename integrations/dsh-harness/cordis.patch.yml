@@ -52,6 +52,16 @@
 - id: directory-picker
   disabled: true
 
+# 禁用 DSH 自带的 LLM 首轮标题插件，统一改由 daemon 侧小模型异步命名 + 手动重命名锁定。
+- id: session-title-llm
+  disabled: true
+
+# 统一平铺 Thread 双向同步：拉齐当前 Principal 全部跨端 Thread（纯按时间排序）、
+# 增量回填跨端消息、动态渲染 `@<machine>` 远程工作区标记、拦截手动重命名并锁定标题。
+- insert:
+    - id: lab-mbot-thread-sync
+      name: '@lab/dsh-agent-mbot/thread-sync'
+
 # 公网/移动网络下把 WebSocket Ping 心跳从默认 2 秒放宽到 15 秒，避免移动弱网或首屏加载抖动导致 6 秒断连。
 - id: typert-gateway
   config:

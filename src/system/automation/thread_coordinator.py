@@ -628,6 +628,22 @@ class ThreadCoordinator:
                             exc,
                             exc_info=True,
                         )
+                    # Schedule non-blocking small-model auto-naming for unlocked placeholder Threads
+                    try:
+                        from system.automation.thread_titler import (
+                            get_thread_titler,
+                        )
+
+                        titler = get_thread_titler()
+                        if titler is not None:
+                            titler.notify_turn_committed(store, thread_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "thread post-commit auto-title notify failed thread=%s: %s",
+                            thread_id,
+                            exc,
+                            exc_info=True,
+                        )
                 # Strictly AFTER commit_turn() or failure cleanup: if no other
                 # turn is queued and wakeable inbox items exist, schedule the
                 # next wake turn inside this single-writer worker. Never spin

@@ -18,6 +18,7 @@ import { LabTurn } from "./turn.js";
 import { MbotError, abortError } from "./wire.js";
 import { requestApproval } from "./approval.js";
 import { handleAskUser } from "./ask-user.js";
+import { triggerThreadSync } from "./sync-bus.js";
 
 /** 失败也要让前端收敛：把错误变成一次 abort，交给 DSH 的 turn/end 收尾。 */
 function asError(error) {
@@ -334,6 +335,9 @@ async function pump({ lab, stream, tools, signal }) {
 					text: event.text,
 					error: event.error,
 				});
+				if (event.name === "switch_workspace") {
+					triggerThreadSync({ titleOnly: true, delayMs: 150 });
+				}
 				textIndex = undefined;
 				reasoningIndex = undefined;
 				break;
@@ -349,7 +353,8 @@ async function pump({ lab, stream, tools, signal }) {
 				break;
 			}
 			case "notice": {
-				/* 工作区切换之类的系统说明：当作一条独立正文 */
+				/* 工作区切换之类的系统说明：当作一条独立正文，并立刻刷新侧栏动态 @<machine> 标签 */
+				triggerThreadSync({ titleOnly: true, delayMs: 150 });
 				sawContent = true;
 				ensureStream();
 				if (textIndex === undefined) textIndex = openBlock("text");

@@ -673,6 +673,9 @@ export function apply(ctx) {
 								await import("./workspace-files.js")
 									.then((m) => m.invalidateRemoteWorkspaceCache?.())
 									.catch(() => {});
+								await import("./lab/sync-bus.js")
+									.then((m) => m.triggerThreadSync?.())
+									.catch(() => {});
 							} catch (error) {
 								recordAuthFailure(ip);
 								sendJson(res, 401, {

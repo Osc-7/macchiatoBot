@@ -15,22 +15,38 @@ import { labConfig, mbotIdentity } from "./config.js";
 const POOL = new Map();
 
 class SessionFsChannel {
-	constructor(link, clientId, sessionId, signature) {
+	constructor(link, clientId, sessionId, signature, { login = "", targetPath = "" } = {}) {
 		this.link = link;
 		this.clientId = clientId;
 		this.sessionId = sessionId;
 		this.signature = signature;
+		this.login = String(login || "").trim();
+		this.targetPath = String(targetPath || "").trim() || "~";
 		this.chain = Promise.resolve();
 	}
 
 	/** 串行执行一条脚本，返回 stdout。 */
 	run(script, { timeoutMs = 60_000 } = {}) {
-		const next = this.chain.then(() => this.#exec(script, timeoutMs));
+		const next = this.chain.then(() => this.#exec(script, timeoutMs, true));
 		this.chain = next.catch(() => {});
 		return next;
 	}
 
-	async #exec(script, timeoutMs) {
+	async #ensureRemoteOpen() {
+		if (!this.login) return;
+		const used = await this.link.request(
+			"remote_workspace_use",
+			{ client_id: this.clientId, login: this.login, path: this.targetPath, profile: "dev" },
+			{ timeoutMs: 40_000 },
+		);
+		if (used && used.ok === false) {
+			throw new MbotError(`${this.login} 拒绝工作区 ${this.targetPath}`, {
+				code: "WORKSPACE_REMOTE_FAILED",
+			});
+		}
+	}
+
+	async #exec(script, timeoutMs, allowReopen) {
 		const response = await this.link.request(
 			"tool_exec",
 			{
@@ -47,6 +63,16 @@ class SessionFsChannel {
 			{ timeoutMs },
 		);
 		const data = response?.data;
+		/* Fail-closed：预期跑在远程 worker 但 daemon 静默回退到了云端本机（如租约过期或重启后未挂载）。 */
+		if (this.login && data && typeof data === "object" && data.remote === false) {
+			if (allowReopen) {
+				await this.#ensureRemoteOpen();
+				return this.#exec(script, timeoutMs, false);
+			}
+			throw new MbotError(`远程机器 ${this.login} 的工作区会话已过期或未就绪，请点击刷新或重新 /workspace ${this.login}`, {
+				code: "WORKSPACE_REMOTE_OFFLINE",
+			});
+		}
 		const stdout = typeof data === "string" ? data : String(data?.stdout ?? "");
 		if (response?.success === false) {
 			const stderr = typeof data === "object" && data !== null ? String(data.stderr ?? "") : "";
@@ -125,7 +151,10 @@ export async function sessionChannel({ key, login = "", path = "", force = false
 					code: "WORKSPACE_REMOTE_OFFLINE",
 				});
 			}
+			const expiresAt = Number(curState?.expires_at ?? 0);
+			const leaseExpired = Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt * 1000 <= Date.now() + 15_000;
 			const alreadyActive =
+				!leaseExpired &&
 				status?.active === true &&
 				status?.worker_online === true &&
 				curState?.login === cleanLogin &&
@@ -143,7 +172,10 @@ export async function sessionChannel({ key, login = "", path = "", force = false
 				}
 			}
 		}
-		const channel = new SessionFsChannel(link, clientId, resolvedSessionId, signature);
+		const channel = new SessionFsChannel(link, clientId, resolvedSessionId, signature, {
+			login: cleanLogin,
+			targetPath: cleanPath || "~",
+		});
 		POOL.set(cacheKey, channel);
 		return channel;
 	} catch (error) {

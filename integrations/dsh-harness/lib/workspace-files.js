@@ -366,7 +366,7 @@ export function installRemoteWorkspaceFiles(service) {
 				targetRoot: workspace.root,
 			});
 			const res = await runScript(sid, workspace, buildListScript(target, maxEntries), 60_000);
-			if (!res?.ok) throwForScriptError(res, String(path || target), workspace, maxEntries);
+			if (!res?.ok) throwForScriptError(res, target, workspace, maxEntries);
 			const entries = Array.isArray(res.entries) ? res.entries : [];
 			return {
 				path: relative,

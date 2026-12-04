@@ -1,89 +1,209 @@
 /**
- * 远程工作区的文件读取实现：把官方 `workspaceFiles` 服务的读文件方法换成
- * 「会话用 /machine 绑过远程 → 走 daemon 的 `tool_exec(bash)` 读远端；否则调用原实现」。
+ * 统一工作区文件读取实现（本机 Principal 隔离目录 + 远端 macOS/Linux worker）：
  *
- * 由 `workspace-files-patch.js` 在宿主侧调用；本文件只做实现，不注册插件。
+ * 覆写官方 `workspaceFiles` 服务的读/列/stat 方法：
+ *   - 远程 Thread：走 daemon `tool_exec(bash)` 在绑定的 `macchiato-remote` worker 上执行
+ *     跨平台 `python3` 脚本（兼容 macOS BSD 与 Linux GNU）；worker 离线时立即给出明确提示。
+ *   - 本机 Thread：走 daemon `tool_exec(bash)` 在当前 Principal 的隔离 `os_user` 工作区中执行，
+ *     与 agent 实际工作目录及上传附件 `uploads/dsh/` 对齐，避免裸露宿主机 `/home/ubuntu`。
+ *   - 所有方法统一通过 `resolveWorkspaceTargetPath` 剥离 DSH 默认本地根前缀并防止相对路径越界。
  *
- * 两个约束（都踩过）：
- *   1. 不能用 `#private` 字段/方法 —— cordis 的服务代理会把 `this` 换成 shadow 对象，
- *      V8 的私有 brand check 会抛 `Receiver must be an instance of class ...`。
- *   2. 补上去的函数是**闭包**，不读 `this`；需要的配置在安装时抓一次。
+ * 注意：不能用 `#private` 字段或依赖 `this` —— cordis 服务代理会把 `this` 换成 shadow 对象。
  */
 import { RemoteError } from "@deepseek-ai/dsh-typert-protocol";
 import { labConfig, mbotIdentity } from "./lab/config.js";
-import { remoteChannel } from "./lab/remote-fs.js";
+import { releaseChannel, sessionChannel } from "./lab/remote-fs.js";
 import { MbotLink, authenticateDsh } from "./lab/wire.js";
+import {
+	buildListScript,
+	buildProbeRootScript,
+	buildReadAllScript,
+	buildReadBytesScript,
+	buildReadScript,
+	buildStatScript,
+	computeListRelativePath,
+	parseJsonResult,
+	resolveRelatedTargetPath,
+	resolveWorkspaceTargetPath,
+} from "./lab/workspace-fs-scripts.js";
 import { getBinding, resolveSessionWorkspace } from "./lab/workspace-model.js";
 
-function quote(value) {
-	return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
-/** Short TTL cache of daemon-side Thread remote workspace so file browser works with `/workspace` and LLM `switch_workspace`. */
-const DAEMON_WS_CACHE = new Map();
-const DAEMON_WS_TTL_MS = 5_000;
+/** sessionId → { at, value: { mode, login, root, online } } short TTL cache. */
+const WORKSPACE_CACHE = new Map();
+const WORKSPACE_TTL_MS = 5_000;
 
 export function invalidateRemoteWorkspaceCache(sessionId) {
-	if (!sessionId) DAEMON_WS_CACHE.clear();
-	else DAEMON_WS_CACHE.delete(String(sessionId));
+	if (!sessionId) {
+		WORKSPACE_CACHE.clear();
+		releaseChannel();
+	} else {
+		WORKSPACE_CACHE.delete(String(sessionId));
+		releaseChannel(String(sessionId));
+	}
 }
 
-/** 查询当前会话所在 Thread 的远程工作区（优先读显式本地三层绑定，其次查 daemon 侧 Thread 真实绑定）。 */
-async function remoteWorkspaceOf(sessionId) {
+/** 探测当前 DSH 会话对应的真实目标工作区（远程 worker 或 Principal 本机隔离根目录）。 */
+async function resolveWorkspaceTarget(sessionId) {
 	const sid = String(sessionId ?? "").trim();
 	if (!sid) return null;
+	const config = labConfig();
+	if (config.canned) return null;
+
+	const cached = WORKSPACE_CACHE.get(sid);
+	if (cached && Date.now() - cached.at < WORKSPACE_TTL_MS) return cached.value;
+
+	/* 显式本地三层绑定（/machine）优先。 */
 	if (getBinding(sid)) {
 		try {
 			const selection = resolveSessionWorkspace(sid);
-			return selection && selection.login ? selection : null;
+			if (selection && selection.login) {
+				const val = { mode: "remote", login: String(selection.login), root: String(selection.root || "~"), online: true };
+				WORKSPACE_CACHE.set(sid, { at: Date.now(), value: val });
+				return val;
+			}
 		} catch {
-			return null;
+			/* fall through to daemon status */
 		}
 	}
-	const cached = DAEMON_WS_CACHE.get(sid);
-	if (cached && Date.now() - cached.at < DAEMON_WS_TTL_MS) return cached.value;
-	const config = labConfig();
-	if (config.canned) return null;
+
 	const identity = mbotIdentity(sid, config);
+	const clientId = `${identity.clientId}:fs-probe`;
 	let link;
 	try {
 		link = await MbotLink.open(config.socket, { timeoutMs: 3_000 });
-		await authenticateDsh(link, {
-			clientId: `${identity.clientId}:fs-probe`,
+		const auth = await authenticateDsh(link, {
+			clientId,
 			config,
 			dshSessionId: sid,
 			threadTitle: identity.threadTitle,
 			ensureThread: Boolean(identity.pinnedThreadId),
-			timeoutMs: 5_000,
+			timeoutMs: 8_000,
 		});
-		if (!identity.pinnedThreadId) {
-			DAEMON_WS_CACHE.set(sid, { at: Date.now(), value: null });
-			return null;
+		if (!auth.threadId || !auth.kernelSessionId) {
+			return { mode: "none", login: "", root: "", online: false };
 		}
 		const status = await link.request(
 			"remote_workspace_status",
-			{ client_id: `${identity.clientId}:fs-probe` },
-			{ timeoutMs: 5_000 },
+			{ client_id: clientId, session_id: auth.kernelSessionId },
+			{ timeoutMs: 8_000 },
 		);
 		const st = status?.state;
-		const val =
-			status?.active === true && st?.login
-				? {
-						login: String(st.login),
-						root: String(st.resolved_path || st.requested_path || "/root"),
-					}
-				: null;
-		DAEMON_WS_CACHE.set(sid, { at: Date.now(), value: val });
-		return val;
-	} catch {
-		return null;
+		if (status?.active === true && st?.login) {
+			const val = {
+				mode: "remote",
+				login: String(st.login),
+				root: String(st.resolved_path || st.requested_path || "/"),
+				online: status?.worker_online !== false,
+			};
+			WORKSPACE_CACHE.set(sid, { at: Date.now(), value: val });
+			return val;
+		}
 	} finally {
 		link?.close();
+	}
+
+	/* 本机 Thread：通过 Principal 隔离会话探测真实主目录（如 `/home/m_principal_...`）。 */
+	const channel = await sessionChannel({ key: sid, login: "", path: "" });
+	if (!channel) return { mode: "none", login: "", root: "", online: false };
+	const probed = parseJsonResult(await channel.run(buildProbeRootScript(), { timeoutMs: 15_000 }));
+	if (!probed?.ok || !probed.root) {
+		throw new RemoteError("workspace-file/unavailable", "无法解析当前 Principal 的本机工作区目录", {});
+	}
+	const val = { mode: "local", login: "", root: String(probed.root), online: true };
+	WORKSPACE_CACHE.set(sid, { at: Date.now(), value: val });
+	return val;
+}
+
+function assertWorkspaceAvailable(workspace) {
+	if (workspace.mode === "none") {
+		throw new RemoteError("workspace-file/unavailable", "请先发送一条消息创建会话后再浏览工作区文件", {});
+	}
+	if (workspace.mode === "remote" && workspace.online === false) {
+		throw new RemoteError(
+			"workspace-file/unavailable",
+			`远程机器 ${workspace.login} 当前离线，暂时无法浏览其工作区文件`,
+			{ login: workspace.login },
+		);
+	}
+}
+
+async function runScript(sessionId, workspace, script, timeoutMs) {
+	assertWorkspaceAvailable(workspace);
+	const runOnce = async (force) => {
+		const channel = await sessionChannel({
+			key: sessionId,
+			login: workspace.login,
+			path: workspace.root,
+			force,
+		});
+		if (!channel) {
+			throw new RemoteError("workspace-file/unavailable", "工作区文件通道不可用", {});
+		}
+		return parseJsonResult(await channel.run(script, { timeoutMs }));
+	};
+	try {
+		return await runOnce(false);
+	} catch (error) {
+		if (error instanceof RemoteError) throw error;
+		if (error?.code === "WORKSPACE_REMOTE_OFFLINE" || error?.code === "WORKSPACE_NO_THREAD") {
+			throw new RemoteError("workspace-file/unavailable", String(error.message), {});
+		}
+		/* 连接空闲断开时重建重试一次。 */
+		if (error?.code === "MBOT_LINK_CLOSED" || error?.code === "MBOT_STREAM_CLOSED" || error?.code === "MBOT_SOCKET_ERROR") {
+			try {
+				return await runOnce(true);
+			} catch (retryErr) {
+				throw new RemoteError("workspace-file/unavailable", String(retryErr?.message || retryErr), {});
+			}
+		}
+		throw new RemoteError("workspace-file/unavailable", String(error?.message || error), {});
+	}
+}
+
+function mapTargetPath(workspaceFileScope, requestedPath, workspace) {
+	assertWorkspaceAvailable(workspace);
+	try {
+		return resolveWorkspaceTargetPath({
+			requestedPath,
+			workspaceRoot: workspaceFileScope?.workspaceRoot ?? "",
+			targetRoot: workspace.root,
+		});
+	} catch (error) {
+		if (error?.code === "PATH_ESCAPE") {
+			throw new RemoteError("workspace-file/forbidden", String(error.message), { path: String(requestedPath ?? "") });
+		}
+		throw new RemoteError("workspace-file/unavailable", String(error?.message || error), { path: String(requestedPath ?? "") });
+	}
+}
+
+function throwForScriptError(res, displayPath, workspace, fallbackLimit) {
+	const hostLabel = workspace.mode === "remote" ? `（${workspace.login}）` : "";
+	switch (res?.code) {
+		case "not_found":
+			throw new RemoteError("workspace-file/not-found", `"${displayPath}" 不存在${hostLabel}`, { path: displayPath });
+		case "not_file":
+			throw new RemoteError("workspace-file/not-regular-file", `"${displayPath}" 不是普通文件`, { path: displayPath, kind: "other" });
+		case "not_dir":
+			throw new RemoteError("workspace-file/not-directory", `"${displayPath}" 不是目录`, { path: displayPath, kind: "file" });
+		case "not_text":
+			throw new RemoteError("workspace-file/not-text", `"${displayPath}" 是二进制文件`, { path: displayPath });
+		case "too_large":
+			throw new RemoteError(
+				"workspace-file/too-large",
+				`"${displayPath}" 超过大小上限（${res.limit ?? fallbackLimit} 字节）`,
+				{ path: displayPath, limit: Number(res.limit ?? fallbackLimit) || fallbackLimit },
+			);
+		case "forbidden":
+			throw new RemoteError("workspace-file/forbidden", `无权限访问 "${displayPath}"${hostLabel}`, { path: displayPath });
+		case "no_python":
+			throw new RemoteError("workspace-file/unavailable", `目标机器${hostLabel}未安装 python3/python，无法读取文件`, {});
+		default:
+			throw new RemoteError("workspace-file/unavailable", `读取 "${displayPath}" 失败${hostLabel}`, { path: displayPath });
 	}
 }
 
 /**
- * 在官方服务实例上安装远程覆盖。
+ * 在官方 `workspaceFiles` 服务实例上安装统一覆盖（本机 Principal 隔离 + 远端 macOS/Linux）。
  * @param service - 已被 cordis 注册的 `workspaceFiles` 服务实例
  */
 export function installRemoteWorkspaceFiles(service) {
@@ -93,7 +213,7 @@ export function installRemoteWorkspaceFiles(service) {
 	const maxLines = Number(config.maxLines) || 5000;
 	const maxEntries = Number(config.maxEntries) || 2000;
 
-	/** 官方实现（绑定好 this，代理下也能正常调用）。 */
+	/** 官方实现仅在 `LAB_MBOT_MODE=canned` 离线模式下兜底使用。 */
 	const base = {
 		read: service.read.bind(service),
 		readBytes: service.readBytes.bind(service),
@@ -105,174 +225,136 @@ export function installRemoteWorkspaceFiles(service) {
 
 	const overrides = {
 		async read(workspaceFileScope, path, range, signal) {
-			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const sid = String(workspaceFileScope?.sessionId ?? "");
+			const workspace = await resolveWorkspaceTarget(sid);
 			if (!workspace) return base.read(workspaceFileScope, path, range, signal);
-			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
-			if (!channel) return base.read(workspaceFileScope, path, range, signal);
+			const target = mapTargetPath(workspaceFileScope, path, workspace);
 			const limit = Math.min(Number(range?.limit ?? maxLines) || maxLines, maxLines);
 			const offset = Math.max(1, Number(range?.offset ?? 1) || 1);
-			const end = offset + limit - 1;
-			const stdout = await channel.run(
-				`f=${quote(path)}; ` +
-					`[ -e "$f" ] || { echo '@@MISSING'; exit 0; }; ` +
-					`[ -f "$f" ] || { echo '@@NOTFILE'; exit 0; }; ` +
-					`awk -v s=${offset} -v e=${end} 'NR>=s && NR<=e' "$f" | base64 -w0; echo; ` +
-					`stat -c '%s|%Y' "$f"; ` +
-					`awk 'END{print NR}' "$f"`,
-				{ timeoutMs: 60_000 },
-			);
-			const [pageB64 = "", statLine = "", totalRaw = "0"] = stdout.split("\n");
-			if (pageB64 === "@@MISSING" || statLine === "@@MISSING") {
-				throw new RemoteError("workspace-file/not-found", `"${path}" 在 ${workspace.login} 上不存在`, { path });
-			}
-			if (pageB64 === "@@NOTFILE") {
-				throw new RemoteError("workspace-file/not-regular-file", `"${path}" 不是普通文件`, { path, kind: "other" });
-			}
-			const text = Buffer.from(pageB64, "base64").toString("utf8");
-			if (text.includes("\0")) throw new RemoteError("workspace-file/not-text", `"${path}" 是二进制`, { path });
-			if (Buffer.byteLength(text, "utf8") > maxBytes) {
-				throw new RemoteError("workspace-file/too-large", `"${path}" 这一页超过 ${maxBytes} 字节`, { path, limit: maxBytes });
-			}
-			const [sizeRaw, mtimeRaw] = statLine.split("|");
-			const total = Number(totalRaw.trim()) || 0;
-			const lines = text.length === 0 ? 0 : text.split("\n").length;
+			const res = await runScript(sid, workspace, buildReadScript(target, offset, limit, maxBytes), 60_000);
+			if (!res?.ok) throwForScriptError(res, String(path ?? target), workspace, maxBytes);
+			const text = Buffer.from(String(res.textB64 ?? ""), "base64").toString("utf8");
+			const size = Number(res.size) || 0;
+			const mtime = Number(res.mtime) || 0;
 			return {
-				absolutePath: String(path),
-				version: `${mtimeRaw}-${sizeRaw}`,
-				bytes: Number(sizeRaw) || 0,
+				absolutePath: String(res.absolutePath || target),
+				version: `${mtime}-${size}`,
+				bytes: size,
 				offset,
 				text,
-				lines,
-				eof: offset + Math.max(lines, 1) - 1 >= total,
+				lines: Number(res.lines) || 0,
+				eof: Boolean(res.eof),
 			};
 		},
 
 		async readBytes(workspaceFileScope, path, range, signal) {
-			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const sid = String(workspaceFileScope?.sessionId ?? "");
+			const workspace = await resolveWorkspaceTarget(sid);
 			if (!workspace) return base.readBytes(workspaceFileScope, path, range, signal);
-			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
-			if (!channel) return base.readBytes(workspaceFileScope, path, range, signal);
+			const target = mapTargetPath(workspaceFileScope, path, workspace);
 			const offset = Math.max(0, Number(range?.offset ?? 0) || 0);
 			const length = Math.min(Number(range?.length ?? maxBytes) || maxBytes, maxBytes);
-			const stdout = await channel.run(
-				`f=${quote(path)}; [ -f "$f" ] || { echo '@@NOTFILE'; exit 0; }; ` +
-					`dd if="$f" bs=1 skip=${offset} count=${length} 2>/dev/null | base64 -w0; echo; ` +
-					`stat -c '%s|%Y' "$f"`,
-				{ timeoutMs: 60_000 },
-			);
-			const [dataRaw = "", statLine = ""] = stdout.split("\n");
-			if (dataRaw === "@@NOTFILE") {
-				throw new RemoteError("workspace-file/not-regular-file", `"${path}" 不是普通文件`, { path, kind: "other" });
-			}
-			const [sizeRaw, mtimeRaw] = statLine.split("|");
-			const size = Number(sizeRaw) || 0;
-			const data = dataRaw.trim();
+			const res = await runScript(sid, workspace, buildReadBytesScript(target, offset, length), 60_000);
+			if (!res?.ok) throwForScriptError(res, String(path ?? target), workspace, maxBytes);
+			const size = Number(res.size) || 0;
+			const mtime = Number(res.mtime) || 0;
 			return {
-				absolutePath: String(path),
-				version: `${mtimeRaw}-${sizeRaw}`,
+				absolutePath: String(res.absolutePath || target),
+				version: `${mtime}-${size}`,
 				bytes: size,
 				offset,
-				data,
-				eof: offset + Math.floor((data.length * 3) / 4) >= size,
+				data: String(res.data ?? ""),
+				eof: Boolean(res.eof),
 			};
 		},
 
 		async readAll(workspaceFileScope, path, signal) {
-			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const sid = String(workspaceFileScope?.sessionId ?? "");
+			const workspace = await resolveWorkspaceTarget(sid);
 			if (!workspace) return base.readAll(workspaceFileScope, path, signal);
-			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
-			if (!channel) return base.readAll(workspaceFileScope, path, signal);
-			const stdout = await channel.run(
-				`f=${quote(path)}; [ -f "$f" ] || { echo '@@NOTFILE'; exit 0; }; ` +
-					`stat -c '%s|%Y' "$f"; base64 -w0 "$f"; echo`,
-				{ timeoutMs: 90_000 },
-			);
-			const newline = stdout.indexOf("\n");
-			const statLine = newline < 0 ? stdout : stdout.slice(0, newline);
-			if (statLine === "@@NOTFILE") {
-				throw new RemoteError("workspace-file/not-regular-file", `"${path}" 不是普通文件`, { path, kind: "other" });
-			}
-			const [sizeRaw, mtimeRaw] = statLine.split("|");
-			const size = Number(sizeRaw) || 0;
-			if (size > maxFileBytes) {
-				throw new RemoteError("workspace-file/too-large", `"${path}" 有 ${size} 字节，超过 ${maxFileBytes}`, {
-					path,
-					limit: maxFileBytes,
-				});
-			}
+			const target = mapTargetPath(workspaceFileScope, path, workspace);
+			const res = await runScript(sid, workspace, buildReadAllScript(target, maxFileBytes), 90_000);
+			if (!res?.ok) throwForScriptError(res, String(path ?? target), workspace, maxFileBytes);
+			const size = Number(res.size) || 0;
+			const mtime = Number(res.mtime) || 0;
 			return {
-				absolutePath: String(path),
-				version: `${mtimeRaw}-${sizeRaw}`,
+				absolutePath: String(res.absolutePath || target),
+				version: `${mtime}-${size}`,
 				bytes: size,
 				offset: 0,
-				data: (newline < 0 ? "" : stdout.slice(newline + 1)).trim(),
+				data: String(res.data ?? ""),
 				eof: true,
 			};
 		},
 
 		async readRelated(workspaceFileScope, path, relativePath, signal) {
-			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const sid = String(workspaceFileScope?.sessionId ?? "");
+			const workspace = await resolveWorkspaceTarget(sid);
 			if (!workspace) return base.readRelated(workspaceFileScope, path, relativePath, signal);
-			const joined = `${String(path).replace(/\/[^/]*$/, "")}/${relativePath}`.replace(/\/\.\//g, "/");
-			return overrides.readAll(workspaceFileScope, joined, signal);
+			assertWorkspaceAvailable(workspace);
+			let target;
+			try {
+				target = resolveRelatedTargetPath({
+					baseFilePath: path,
+					relativePath,
+					workspaceRoot: workspaceFileScope?.workspaceRoot ?? "",
+					targetRoot: workspace.root,
+				});
+			} catch (error) {
+				throw new RemoteError("workspace-file/forbidden", String(error?.message || error), { path: String(relativePath ?? "") });
+			}
+			const res = await runScript(sid, workspace, buildReadAllScript(target, maxFileBytes), 90_000);
+			if (!res?.ok) throwForScriptError(res, target, workspace, maxFileBytes);
+			const size = Number(res.size) || 0;
+			const mtime = Number(res.mtime) || 0;
+			return {
+				absolutePath: String(res.absolutePath || target),
+				version: `${mtime}-${size}`,
+				bytes: size,
+				offset: 0,
+				data: String(res.data ?? ""),
+				eof: true,
+			};
 		},
 
 		async stat(workspaceFileScope, path, signal) {
-			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const sid = String(workspaceFileScope?.sessionId ?? "");
+			const workspace = await resolveWorkspaceTarget(sid);
 			if (!workspace) return base.stat(workspaceFileScope, path, signal);
-			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
-			if (!channel) return base.stat(workspaceFileScope, path, signal);
-			const stdout = (
-				await channel.run(
-					`f=${quote(path)}; if [ ! -e "$f" ]; then echo '@@MISSING'; ` +
-						`elif [ -L "$f" ] && [ ! -e "$f" ]; then echo '@@BROKEN'; ` +
-						`else stat -c '%s|%Y' "$f"; fi`,
-					{ timeoutMs: 30_000 },
-				)
-			).trim();
-			if (stdout === "@@MISSING" || stdout === "@@BROKEN" || stdout === "") return undefined;
-			const [sizeRaw, mtimeRaw] = stdout.split("|");
-			return { absolutePath: String(path), version: `${mtimeRaw}-${sizeRaw}`, bytes: Number(sizeRaw) || 0 };
+			const target = mapTargetPath(workspaceFileScope, path, workspace);
+			const res = await runScript(sid, workspace, buildStatScript(target), 30_000);
+			if (!res?.ok) return undefined;
+			const size = Number(res.size) || 0;
+			const mtime = Number(res.mtime) || 0;
+			return {
+				absolutePath: String(res.absolutePath || target),
+				version: `${mtime}-${size}`,
+				bytes: size,
+			};
 		},
 
 		async list(workspaceFileScope, path, signal) {
-			const workspace = await remoteWorkspaceOf(workspaceFileScope?.sessionId);
+			const sid = String(workspaceFileScope?.sessionId ?? "");
+			const workspace = await resolveWorkspaceTarget(sid);
 			if (!workspace) return base.list(workspaceFileScope, path, signal);
-			const channel = await remoteChannel({ key: String(workspaceFileScope.sessionId), login: workspace.login, path: workspace.root });
-			if (!channel) return base.list(workspaceFileScope, path, signal);
-			const base_ = (workspace.root || "/root").replace(/\/+$/, "") || "/";
-			const requested = String(path ?? "");
-			/*
-			 * 前端传的路径以「会话工作区根」为基准（那是宿主本地的 cwd），
-			 * 而这里要的是远端 proj 根下的相对路径，所以先把本地前缀剥掉。
-			 */
-			let relative = requested.replace(/^\/+/, "");
-			const localRoot = String(workspaceFileScope?.workspaceRoot ?? "").replace(/^\/+/, "").replace(/\/+$/, "");
-			if (localRoot.length > 0) {
-				if (relative === localRoot) relative = "";
-				else if (relative.startsWith(`${localRoot}/`)) relative = relative.slice(localRoot.length + 1);
-			}
-			const target = relative.length === 0 ? base_ : `${base_}/${relative}`;
-			const stdout = await channel.run(
-				`d=${quote(target)}; [ -d "$d" ] || { echo '@@NOTDIR'; exit 0; }; ` +
-					`find "$d" -mindepth 1 -maxdepth 1 -printf '%f\\t%Y\\t%s\\n' 2>/dev/null | head -n ${maxEntries + 1}`,
-				{ timeoutMs: 60_000 },
-			);
-			if (stdout.startsWith("@@NOTDIR")) {
-				throw new RemoteError("workspace-file/not-directory", `"${target}" 不是目录`, { path: requested, kind: "file" });
-			}
-			const rows = stdout.split("\n").filter((line) => line.length > 0);
-			const truncated = rows.length > maxEntries;
-			const entries = rows.slice(0, maxEntries).map((line) => {
-				const [name, typeChar, size] = line.split("\t");
-				const type = typeChar === "d" ? "directory" : typeChar === "f" ? "file" : "other";
-				return type === "file" ? { name, type, size: Number(size) || 0 } : { name, type };
+			const target = mapTargetPath(workspaceFileScope, path, workspace);
+			const relative = computeListRelativePath({
+				requestedPath: path,
+				workspaceRoot: workspaceFileScope?.workspaceRoot ?? "",
+				targetRoot: workspace.root,
 			});
-			return { path: relative, entries, truncated };
+			const res = await runScript(sid, workspace, buildListScript(target, maxEntries), 60_000);
+			if (!res?.ok) throwForScriptError(res, String(path || target), workspace, maxEntries);
+			const entries = Array.isArray(res.entries) ? res.entries : [];
+			return {
+				path: relative,
+				entries,
+				truncated: Boolean(res.truncated),
+			};
 		},
 	};
 
-	/* 只覆盖方法，不动服务实例的其它部分（typert 绑定、lookups、changes 流都保持官方实现） */
+	/* 只覆盖方法，保留 typert 绑定、lookups 与 changes 流。 */
 	service.read = (...args) => overrides.read(...args);
 	service.readBytes = (...args) => overrides.readBytes(...args);
 	service.readAll = (...args) => overrides.readAll(...args);

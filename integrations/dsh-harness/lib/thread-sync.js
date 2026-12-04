@@ -33,10 +33,12 @@ import {
 } from "./lab/sync-bus.js";
 import {
 	buildMirrorTurnEvents,
+	dshPresetToMode,
 	extractRemoteLogin,
 	formatDisplayTitle,
 	isPlaceholderTitle,
 	maxTurnNumberInEvents,
+	modeToDshPreset,
 	parseDaemonTimestampMs,
 	stripDisplayBadge,
 } from "./lab/title-format.js";
@@ -48,6 +50,7 @@ export const inject = [
 	"sessions",
 	"sessionPersistence",
 	"sessionTitle",
+	"permissionPresets",
 	"agents",
 	"sessionController",
 ];
@@ -178,11 +181,66 @@ async function pushManualRenameToDaemon({ threadId, cleanTitle, dshSessionId, lo
 	}
 }
 
+async function pushPermissionModeToDaemon({ threadId, mode, dshSessionId, logger }) {
+	const config = labConfig();
+	if (config.canned || !threadId || !mode) return false;
+	const clientId = `${config.owner || "dsh"}:perm:${dshSessionId || "ui"}`;
+	let link;
+	try {
+		link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
+		await authenticateDsh(link, {
+			clientId,
+			config,
+			ensureThread: false,
+			timeoutMs: 10_000,
+		});
+		await link.request(
+			"thread_switch",
+			{ client_id: clientId, thread_id: threadId },
+			{ timeoutMs: 10_000 },
+		);
+		if (mode === "yolo") {
+			await link.request(
+				"session_set_dangerous_mode",
+				{ client_id: clientId, enabled: true },
+				{ timeoutMs: 10_000 },
+			);
+			return true;
+		}
+		try {
+			await link.request(
+				"session_set_dangerous_mode",
+				{ client_id: clientId, enabled: false },
+				{ timeoutMs: 10_000 },
+			);
+		} catch {
+			/* 非管理员用户无法调用 dangerous_mode 开关，继续设置审查模式 */
+		}
+		await link.request(
+			"session_set_review_mode",
+			{ client_id: clientId, mode: mode === "auto" ? "auto_review" : "user" },
+			{ timeoutMs: 10_000 },
+		);
+		return true;
+	} catch (error) {
+		logger?.warn?.(
+			`lab-mbot-thread-sync: 同步审批模式 (${mode}) 到 daemon 失败 (${threadId}): ${String(error?.message || error)}`,
+		);
+		return false;
+	} finally {
+		link?.close();
+	}
+}
+
 export function apply(ctx) {
 	const titles = ctx.sessionTitle;
 	const origRename = titles.rename.bind(titles);
+	const permService = ctx.get?.("permissionPresets") ?? ctx.permissionPresets ?? null;
+	const origPermApply = typeof permService?.apply === "function" ? permService.apply.bind(permService) : null;
 	/** sessionId → { cleanTitle, until } grace guard while `thread_rename` is committing. */
 	const pendingManualRenames = new Map();
+	/** sessionId → { mode, until } grace guard while `/permission` is committing. */
+	const pendingManualModes = new Map();
 	let disposed = false;
 	let running = false;
 	let queued = false;
@@ -224,6 +282,58 @@ export function apply(ctx) {
 			titles.rename = origRename;
 		};
 	}, "lab-mbot-thread-sync: 拦截手动重命名并锁定 daemon 标题");
+
+	/* 1b. Intercept composer /permission preset switches → persist ask/auto/yolo to daemon. */
+	if (permService && origPermApply) {
+		const wrappedPermApply = (session, presetName, setApproval) => {
+			const res = origPermApply(session, presetName, setApproval);
+			const sid = String(session?.id ?? "").trim();
+			const mode = dshPresetToMode(presetName);
+			const entry = sid && mode ? getPinnedThreadEntry(sid) : null;
+			if (entry?.threadId && mode) {
+				pendingManualModes.set(sid, { mode, until: Date.now() + MANUAL_RENAME_GRACE_MS });
+				updatePinnedThreadMeta(sid, { lastEffectiveMode: mode });
+				void pushPermissionModeToDaemon({
+					threadId: entry.threadId,
+					mode,
+					dshSessionId: sid,
+					logger: ctx.logger,
+				}).then((ok) => {
+					if (!ok) pendingManualModes.delete(sid);
+				});
+			}
+			return res;
+		};
+		ctx.effect(() => {
+			permService.apply = wrappedPermApply;
+			return () => {
+				permService.apply = origPermApply;
+			};
+		}, "lab-mbot-thread-sync: 同步底部审批模式到 daemon");
+	}
+
+	function applyDaemonModeLocally(session, mode) {
+		if (!permService || !origPermApply || !session) return false;
+		const desiredPreset = modeToDshPreset(mode);
+		if (!desiredPreset) return false;
+		try {
+			if (permService.current(session) === desiredPreset) return true;
+			const agent = ctx.agents.get(session.id);
+			origPermApply(session, desiredPreset, (policy) => {
+				if (agent && typeof ctx.approval?.setPolicy === "function") {
+					ctx.approval.setPolicy(agent, policy);
+				} else {
+					session.append("approval/policy", { policy });
+				}
+			});
+			return true;
+		} catch (error) {
+			ctx.logger?.debug?.(
+				`lab-mbot-thread-sync: 同步会话 ${session.id} 审批模式 → ${desiredPreset} 跳过：${String(error?.message || error)}`,
+			);
+			return false;
+		}
+	}
 
 	async function ensureLiveSession(sessionId) {
 		const existing = ctx.sessions.get(sessionId);
@@ -306,16 +416,19 @@ export function apply(ctx) {
 			await handle.close();
 		}
 		await workspace.attachSession(sessionId);
+		const effectiveMode = dshPresetToMode(modeToDshPreset(thread.effective_mode)) || "ask";
 		setPinnedThread(sessionId, tid, {
 			ownerRef,
 			lastSyncedSeq: headSeq,
 			lastBaseTitle: baseTitle,
 			lastDisplayTitle: desiredDisplay,
 			lastRemoteLogin: remoteLogin,
+			lastEffectiveMode: effectiveMode,
 			...(remoteLogin ? { recentRemoteLogin: remoteLogin, recentRemoteAt: Date.now() } : {}),
 		});
 		try {
-			await ensureLiveSession(sessionId);
+			const liveSession = await ensureLiveSession(sessionId);
+			if (liveSession) applyDaemonModeLocally(liveSession, effectiveMode);
 		} catch (error) {
 			ctx.logger?.warn?.(
 				`lab-mbot-thread-sync: 激活镜像会话 ${sessionId} (${tid}) 失败：${String(error?.message || error)}`,
@@ -480,12 +593,47 @@ export function apply(ctx) {
 		}
 		if ((entry.lastRemoteLogin ?? "") !== remoteLogin) {
 			metaPatch.lastRemoteLogin = remoteLogin;
+			/* 远程/本机工作区切换时立刻清掉 workspace-files 缓存与旧通道。 */
+			void import("./workspace-files.js")
+				.then((m) => m.invalidateRemoteWorkspaceCache?.(sessionId))
+				.catch(() => {});
 		}
 		if (remoteLogin && entry.recentRemoteLogin !== remoteLogin) {
 			metaPatch.recentRemoteLogin = remoteLogin;
 			metaPatch.recentRemoteAt = Date.now();
 		} else if (remoteLogin && !entry.recentRemoteAt) {
 			metaPatch.recentRemoteAt = Date.now();
+		}
+
+		/* Sync daemon effective approval mode (ask/auto/yolo) → DSH bottom preset picker. */
+		const daemonMode = dshPresetToMode(modeToDshPreset(thread.effective_mode));
+		if (daemonMode && permService && origPermApply) {
+			let targetMode = daemonMode;
+			const pendingMode = pendingManualModes.get(sessionId);
+			if (pendingMode) {
+				if (daemonMode === pendingMode.mode || Date.now() >= pendingMode.until) {
+					pendingManualModes.delete(sessionId);
+				} else {
+					targetMode = pendingMode.mode;
+				}
+			}
+			const liveModeSession = ctx.sessions.get(sessionId);
+			const currentPreset = liveModeSession ? permService.current(liveModeSession) : modeToDshPreset(entry.lastEffectiveMode);
+			const desiredPreset = modeToDshPreset(targetMode);
+			const needsModeSync =
+				entry.lastEffectiveMode === undefined ||
+				entry.lastEffectiveMode !== targetMode ||
+				(liveModeSession && currentPreset !== desiredPreset);
+			if (needsModeSync) {
+				try {
+					const session = await ensureLiveSession(sessionId);
+					if (session && applyDaemonModeLocally(session, targetMode)) {
+						metaPatch.lastEffectiveMode = targetMode;
+					}
+				} catch {
+					/* ignore */
+				}
+			}
 		}
 
 		if (Object.keys(metaPatch).length > 0) {

@@ -67,6 +67,23 @@ export function formatDisplayTitle(baseTitle, remoteWorkspace) {
 	return login ? `${clean} @${login}` : clean;
 }
 
+/** Map daemon approval mode (`ask` / `auto` / `yolo`) ↔ DSH permission preset key. */
+export function modeToDshPreset(mode) {
+	const norm = String(mode ?? "").trim().toLowerCase();
+	if (norm === "yolo" || norm === "danger-full-access") return "danger-full-access";
+	if (norm === "auto" || norm === "auto_review" || norm === "workspace-write") return "workspace-write";
+	if (norm === "ask" || norm === "user" || norm === "read-only") return "read-only";
+	return "";
+}
+
+export function dshPresetToMode(preset) {
+	const norm = String(preset ?? "").trim().toLowerCase();
+	if (norm === "danger-full-access" || norm === "yolo") return "yolo";
+	if (norm === "workspace-write" || norm === "auto") return "auto";
+	if (norm === "read-only" || norm === "ask") return "ask";
+	return "";
+}
+
 /** Parse daemon ISO-8601 string or epoch timestamp into non-negative safe integer ms. */
 export function parseDaemonTimestampMs(raw, fallbackMs = Date.now()) {
 	const safeFallback = Number.isSafeInteger(fallbackMs) && fallbackMs >= 0 ? fallbackMs : Math.max(0, Math.floor(Date.now()));

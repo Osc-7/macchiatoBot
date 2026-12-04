@@ -1,0 +1,268 @@
+/**
+ * Cross-platform (macOS BSD + Linux GNU) `python3` scripts and safe path mapping
+ * for DSH `workspaceFiles` over daemon `tool_exec(bash)`.
+ *
+ * Intentionally zero `@deepseek-ai/*` dependencies for standalone unit testing.
+ */
+import path from "node:path";
+
+const posix = path.posix;
+
+/** Safely wrap an arbitrary value inside POSIX shell single quotes. */
+export function shellQuote(value) {
+	return `'${String(value ?? "").replace(/'/g, `'\\''`)}'`;
+}
+
+function stripTrailingSlashes(raw) {
+	const value = String(raw ?? "").trim();
+	if (!value) return "";
+	const trimmed = value.replace(/\/+$/, "");
+	return trimmed || "/";
+}
+
+function isWithinRoot(candidate, root) {
+	const normRoot = stripTrailingSlashes(root);
+	const normCand = stripTrailingSlashes(candidate);
+	if (normRoot === "/") return normCand.startsWith("/");
+	return normCand === normRoot || normCand.startsWith(`${normRoot}/`);
+}
+
+/**
+ * Map a DSH frontend path (which may be empty, relative, prefixed with the DSH
+ * session's dummy local `workspaceRoot` like `/home/ubuntu/...`, or already an
+ * explicit absolute target path like `/Users/osc7/...`) to the real path on the
+ * target workspace (local Principal home or remote worker root).
+ *
+ * Throws an `Error` with `code = "PATH_ESCAPE"` when a relative or
+ * `workspaceRoot`-prefixed path tries to escape above `targetRoot` via `..`.
+ */
+export function resolveWorkspaceTargetPath({ requestedPath, workspaceRoot = "", targetRoot }) {
+	const root = stripTrailingSlashes(targetRoot);
+	if (!root || !root.startsWith("/")) {
+		throw new Error(`Invalid targetRoot: ${String(targetRoot)}`);
+	}
+	const localRoot = stripTrailingSlashes(workspaceRoot);
+	const raw = String(requestedPath ?? "").trim();
+	if (!raw || raw === ".") return root;
+
+	/* Relative path → strictly confined inside `targetRoot`. */
+	if (!raw.startsWith("/")) {
+		const joined = posix.resolve(root, raw);
+		if (!isWithinRoot(joined, root)) {
+			const err = new Error(`路径越界：${raw}`);
+			err.code = "PATH_ESCAPE";
+			throw err;
+		}
+		return joined;
+	}
+
+	const normalized = posix.normalize(raw);
+	/* Already rooted inside `targetRoot` (e.g. clicking a real absolute path in chat). */
+	if (localRoot !== root && isWithinRoot(normalized, root)) {
+		return stripTrailingSlashes(normalized);
+	}
+
+	/* Prefixed with DSH's dummy local workspace root (e.g. `/home/ubuntu/sub/a.py`). */
+	if (localRoot && localRoot !== "/" && isWithinRoot(raw, localRoot)) {
+		const suffix = raw.slice(localRoot.length).replace(/^\/+/, "");
+		const joined = suffix ? posix.resolve(root, suffix) : root;
+		if (!isWithinRoot(joined, root)) {
+			const err = new Error(`路径越界：${raw}`);
+			err.code = "PATH_ESCAPE";
+			throw err;
+		}
+		return joined;
+	}
+
+	/* Explicit absolute path outside both roots (e.g. `/tmp/macchiato/...` chat citation). */
+	return stripTrailingSlashes(normalized);
+}
+
+/**
+ * Compute the relative display path returned by `workspaceFiles.list()` for the
+ * DSH sidebar tree (`""` at root, `"sub/dir"` inside a subdirectory).
+ */
+export function computeListRelativePath({ requestedPath, workspaceRoot = "", targetRoot }) {
+	const target = resolveWorkspaceTargetPath({ requestedPath, workspaceRoot, targetRoot });
+	const root = stripTrailingSlashes(targetRoot);
+	if (isWithinRoot(target, root)) {
+		if (target === root) return "";
+		return root === "/" ? target.replace(/^\/+/, "") : target.slice(root.length + 1);
+	}
+	return target.replace(/^\/+/, "");
+}
+
+/** Resolve a relative asset path next to a document (e.g. Markdown image via `readRelated`). */
+export function resolveRelatedTargetPath({ baseFilePath, relativePath, workspaceRoot = "", targetRoot }) {
+	const resolvedBase = resolveWorkspaceTargetPath({
+		requestedPath: baseFilePath,
+		workspaceRoot,
+		targetRoot,
+	});
+	const dir = posix.dirname(resolvedBase);
+	const rel = String(relativePath ?? "").trim();
+	if (!rel) return resolvedBase;
+	return posix.resolve(dir, rel);
+}
+
+/** Wrap a Python snippet so it works on both macOS and Linux using `python3` (fallback `python`). */
+function wrapPython(code, args = []) {
+	const quotedArgs = args.map((item) => shellQuote(item)).join(" ");
+	const suffix = quotedArgs ? ` ${quotedArgs}` : "";
+	return (
+		`PY=$(command -v python3 || command -v python || true); ` +
+		`[ -n "$PY" ] || { printf '{"ok":false,"code":"no_python"}\\n'; exit 0; }; ` +
+		`"$PY" -c ${shellQuote(code)}${suffix}`
+	);
+}
+
+/** Resolve the session's real default workspace root (`~` expanded to absolute canonical path). */
+export function buildProbeRootScript() {
+	const code =
+		"import json,os\n" +
+		"p=os.path.realpath(os.path.expanduser('~'))\n" +
+		"if not os.path.isdir(p): p=os.path.realpath(os.getcwd())\n" +
+		"print(json.dumps({'ok':True,'root':p},ensure_ascii=False))\n";
+	return wrapPython(code);
+}
+
+/** List direct children of `targetPath` (dirs first, then case-insensitive name), macOS + Linux safe. */
+export function buildListScript(targetPath, maxEntries = 2000) {
+	const cap = Math.max(1, Math.min(10_000, Math.floor(Number(maxEntries) || 2000)));
+	const code =
+		"import json,os,sys\n" +
+		"d=os.path.expanduser(sys.argv[1]); cap=int(sys.argv[2])\n" +
+		"if not os.path.exists(d):\n" +
+		" print(json.dumps({'ok':False,'code':'not_found','path':d},ensure_ascii=False)); sys.exit(0)\n" +
+		"if not os.path.isdir(d):\n" +
+		" print(json.dumps({'ok':False,'code':'not_dir','path':d},ensure_ascii=False)); sys.exit(0)\n" +
+		"rows=[]\n" +
+		"try:\n" +
+		" with os.scandir(d) as it:\n" +
+		"  for e in it:\n" +
+		"   try:\n" +
+		"    st=os.stat(e.path)\n" +
+		"    if os.path.isdir(e.path): rows.append((0,e.name.lower(),{'name':e.name,'type':'directory'}))\n" +
+		"    elif os.path.isfile(e.path): rows.append((1,e.name.lower(),{'name':e.name,'type':'file','size':int(st.st_size)}))\n" +
+		"    else: rows.append((2,e.name.lower(),{'name':e.name,'type':'other'}))\n" +
+		"   except OSError:\n" +
+		"    rows.append((2,e.name.lower(),{'name':e.name,'type':'other'}))\n" +
+		"except PermissionError:\n" +
+		" print(json.dumps({'ok':False,'code':'forbidden','path':d},ensure_ascii=False)); sys.exit(0)\n" +
+		"rows.sort(key=lambda x:(x[0],x[1]))\n" +
+		"trunc=len(rows)>cap\n" +
+		"print(json.dumps({'ok':True,'path':os.path.realpath(d),'entries':[r[2] for r in rows[:cap]],'truncated':trunc},ensure_ascii=False))\n";
+	return wrapPython(code, [targetPath, String(cap)]);
+}
+
+/** Read a 1-based line window from a UTF-8 text file, checking NUL bytes and `maxBytes`. */
+export function buildReadScript(targetPath, offset = 1, limit = 5000, maxBytes = 2 * 1024 * 1024) {
+	const start = Math.max(1, Math.floor(Number(offset) || 1));
+	const lim = Math.max(1, Math.floor(Number(limit) || 5000));
+	const byteCap = Math.max(1024, Math.floor(Number(maxBytes) || 2 * 1024 * 1024));
+	const code =
+		"import base64,json,os,sys\n" +
+		"p=os.path.expanduser(sys.argv[1]); s=int(sys.argv[2]); lim=int(sys.argv[3]); cap=int(sys.argv[4])\n" +
+		"if not os.path.exists(p):\n" +
+		" print(json.dumps({'ok':False,'code':'not_found','path':p})); sys.exit(0)\n" +
+		"if not os.path.isfile(p):\n" +
+		" print(json.dumps({'ok':False,'code':'not_file','path':p})); sys.exit(0)\n" +
+		"try:\n" +
+		" st=os.stat(p); e=s+lim-1; buf=[]; tot=0; kept=0; bytes_acc=0\n" +
+		" with open(p,'rb') as f:\n" +
+		"  head=f.read(8192)\n" +
+		"  if b'\\x00' in head:\n" +
+		"   print(json.dumps({'ok':False,'code':'not_text','path':p})); sys.exit(0)\n" +
+		"  f.seek(0)\n" +
+		"  for idx,line in enumerate(f,1):\n" +
+		"   tot=idx\n" +
+		"   if s<=idx<=e:\n" +
+		"    if b'\\x00' in line:\n" +
+		"     print(json.dumps({'ok':False,'code':'not_text','path':p})); sys.exit(0)\n" +
+		"    bytes_acc+=len(line)\n" +
+		"    if bytes_acc>cap:\n" +
+		"     print(json.dumps({'ok':False,'code':'too_large','path':p,'limit':cap})); sys.exit(0)\n" +
+		"    buf.append(line); kept+=1\n" +
+		"except PermissionError:\n" +
+		" print(json.dumps({'ok':False,'code':'forbidden','path':p})); sys.exit(0)\n" +
+		"raw=b''.join(buf)\n" +
+		"if raw.endswith(b'\\n'): raw=raw[:-1]\n" +
+		"print(json.dumps({'ok':True,'absolutePath':p,'size':int(st.st_size),'mtime':int(st.st_mtime),'totalLines':tot,'lines':kept,'eof':(tot==0 or s+max(kept,1)-1>=tot),'textB64':base64.b64encode(raw).decode('ascii')}))\n";
+	return wrapPython(code, [targetPath, String(start), String(lim), String(byteCap)]);
+}
+
+/** Read a raw byte window from a regular file, returned as base64. */
+export function buildReadBytesScript(targetPath, offset = 0, length = 2 * 1024 * 1024) {
+	const start = Math.max(0, Math.floor(Number(offset) || 0));
+	const len = Math.max(0, Math.floor(Number(length) || 2 * 1024 * 1024));
+	const code =
+		"import base64,json,os,sys\n" +
+		"p=os.path.expanduser(sys.argv[1]); off=int(sys.argv[2]); n=int(sys.argv[3])\n" +
+		"if not os.path.exists(p):\n" +
+		" print(json.dumps({'ok':False,'code':'not_found','path':p})); sys.exit(0)\n" +
+		"if not os.path.isfile(p):\n" +
+		" print(json.dumps({'ok':False,'code':'not_file','path':p})); sys.exit(0)\n" +
+		"try:\n" +
+		" st=os.stat(p); size=int(st.st_size)\n" +
+		" with open(p,'rb') as f:\n" +
+		"  f.seek(off); chunk=f.read(n)\n" +
+		"except PermissionError:\n" +
+		" print(json.dumps({'ok':False,'code':'forbidden','path':p})); sys.exit(0)\n" +
+		"print(json.dumps({'ok':True,'absolutePath':p,'size':size,'mtime':int(st.st_mtime),'offset':off,'data':base64.b64encode(chunk).decode('ascii'),'eof':off+len(chunk)>=size}))\n";
+	return wrapPython(code, [targetPath, String(start), String(len)]);
+}
+
+/** Read an entire regular file as base64, checking `st_size <= maxFileBytes` BEFORE reading. */
+export function buildReadAllScript(targetPath, maxFileBytes = 32 * 1024 * 1024) {
+	const cap = Math.max(1024, Math.floor(Number(maxFileBytes) || 32 * 1024 * 1024));
+	const code =
+		"import base64,json,os,sys\n" +
+		"p=os.path.expanduser(sys.argv[1]); cap=int(sys.argv[2])\n" +
+		"if not os.path.exists(p):\n" +
+		" print(json.dumps({'ok':False,'code':'not_found','path':p})); sys.exit(0)\n" +
+		"if not os.path.isfile(p):\n" +
+		" print(json.dumps({'ok':False,'code':'not_file','path':p})); sys.exit(0)\n" +
+		"try:\n" +
+		" st=os.stat(p); size=int(st.st_size)\n" +
+		" if size>cap:\n" +
+		"  print(json.dumps({'ok':False,'code':'too_large','path':p,'size':size,'limit':cap})); sys.exit(0)\n" +
+		" with open(p,'rb') as f:\n" +
+		"  raw=f.read(cap+1)\n" +
+		" if len(raw)>cap:\n" +
+		"  print(json.dumps({'ok':False,'code':'too_large','path':p,'size':len(raw),'limit':cap})); sys.exit(0)\n" +
+		"except PermissionError:\n" +
+		" print(json.dumps({'ok':False,'code':'forbidden','path':p})); sys.exit(0)\n" +
+		"print(json.dumps({'ok':True,'absolutePath':p,'size':size,'mtime':int(st.st_mtime),'data':base64.b64encode(raw).decode('ascii')}))\n";
+	return wrapPython(code, [targetPath, String(cap)]);
+}
+
+/** Stat a path, treating missing entries and broken symlinks as `{ ok: false, code: "missing" }`. */
+export function buildStatScript(targetPath) {
+	const code =
+		"import json,os,sys\n" +
+		"p=os.path.expanduser(sys.argv[1])\n" +
+		"try:\n" +
+		" st=os.stat(p)\n" +
+		"except OSError:\n" +
+		" print(json.dumps({'ok':False,'code':'missing'})); sys.exit(0)\n" +
+		"print(json.dumps({'ok':True,'absolutePath':p,'size':int(st.st_size),'mtime':int(st.st_mtime)}))\n";
+	return wrapPython(code, [targetPath]);
+}
+
+/** Parse the last valid JSON object printed on stdout (tolerant of stray shell preamble lines). */
+export function parseJsonResult(stdout) {
+	const lines = String(stdout ?? "")
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter(Boolean);
+	for (let i = lines.length - 1; i >= 0; i -= 1) {
+		if (!lines[i].startsWith("{")) continue;
+		try {
+			const parsed = JSON.parse(lines[i]);
+			if (parsed && typeof parsed === "object") return parsed;
+		} catch {
+			/* try earlier line */
+		}
+	}
+	throw new Error(`工作区命令未返回有效 JSON：${String(stdout ?? "").slice(0, 160)}`);
+}

@@ -52,6 +52,28 @@
 - id: directory-picker
   disabled: true
 
+# 将 DSH 底部权限预设文案与 macchiatoBot 真实三档审批模式（/ask · /auto · /yolo）对齐。
+# 沿用内置 preset key 以兼容既有会话日志、图标与「完全权限」二次确认弹窗。
+- id: permission
+  config:
+    defaultPreset: read-only
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+        name: 询问
+        description: 越界动作等待人工批准（/ask）
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+        name: 自动审批
+        description: 越界动作由小模型自动审查（/auto）
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+        name: 完全权限
+        description: 跳过审批，直接执行（/yolo，仅管理员）
+
 # 禁用 DSH 自带的 LLM 首轮标题插件，统一改由 daemon 侧小模型异步命名 + 手动重命名锁定。
 - id: session-title-llm
   disabled: true

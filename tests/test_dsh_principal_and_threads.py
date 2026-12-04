@@ -733,6 +733,38 @@ async def test_endpoint_rename_strips_badge_locks_and_incremental_history(
     assert row["title_locked"] is True
     assert row["updated_at"] == orig_updated
     assert row["remote_workspace"]["login"] == "macbook"
+    assert row["effective_mode"] in ("ask", "auto")
+
+    # list_threads reflects per-thread approval mode runtime prefs (ask / auto / yolo)
+    store.set_runtime_prefs(
+        th.thread_id,
+        approvals_reviewer="auto_review",
+        approval_bypass=False,
+        update_reviewer=True,
+        update_bypass=True,
+    )
+    row_auto = next(r for r in ep.list_threads(auth, limit=10) if r["thread_id"] == th.thread_id)
+    assert row_auto["effective_mode"] == "auto"
+
+    store.set_runtime_prefs(
+        th.thread_id,
+        approvals_reviewer="user",
+        approval_bypass=True,
+        update_reviewer=True,
+        update_bypass=True,
+    )
+    row_yolo = next(r for r in ep.list_threads(auth, limit=10) if r["thread_id"] == th.thread_id)
+    assert row_yolo["effective_mode"] == "yolo"
+
+    store.set_runtime_prefs(
+        th.thread_id,
+        approvals_reviewer="user",
+        approval_bypass=False,
+        update_reviewer=True,
+        update_bypass=True,
+    )
+    row_ask = next(r for r in ep.list_threads(auth, limit=10) if r["thread_id"] == th.thread_id)
+    assert row_ask["effective_mode"] == "ask"
 
     # auto_title_thread respects lock unless force=True
     fake_llm = SimpleNamespace(chat=AsyncMock(return_value=SimpleNamespace(content="自动标题")))

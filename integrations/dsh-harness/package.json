@@ -52,6 +52,7 @@
     "smoke:threads": "node scripts/smoke-threads.mjs",
     "smoke:webauth": "node scripts/smoke-webauth.mjs",
     "smoke:interactions": "node scripts/smoke-interactions.mjs",
-    "smoke:thread-sync": "node scripts/smoke-thread-sync.mjs"
+    "smoke:thread-sync": "node scripts/smoke-thread-sync.mjs",
+    "smoke:workspace-files": "node scripts/smoke-workspace-files.mjs"
   }
 }

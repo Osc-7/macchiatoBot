@@ -1,67 +1,48 @@
 /**
- * 远程文件访问：把 daemon 的 `tool_exec(bash)` 当成一条「远程 shell 通道」用。
+ * 会话工作区文件通道：把 daemon 的 `tool_exec(bash)` 当成按 Principal + Thread 隔离的文件读取通道。
  *
- * 为什么是 bash 而不是专门的 file IPC：
- *   daemon 的 `tool_exec` 会走会话绑定的工作区（远程就是 worker 上的目录），
- *   而 worker 没有对外暴露 HTTP/ssh。实测 `tool_exec` 必须带 `client_id`，
- *   否则 daemon 会用 "default" 会话（= 本机），这是最容易踩的坑。
+ * - 远程 Thread（`login` 非空）：路由到该 Thread 绑定的 `macchiato-remote` worker；
+ *   worker 离线时立刻报错，不阻塞 40 秒重连。
+ * - 本机 Thread（`login` 为空）：在当前 Principal 的隔离 `os_user` 会话上下文中执行，
+ *   避免 DSH 侧栏裸露宿主机 `/home/ubuntu` 造成目录不对口或跨 Principal 越权。
  *
- * 每条连接的请求是串行的（daemon 一个连接一次处理一条），所以这里用
- * promise 链做互斥，避免并发请求互相吃掉应答。
+ * 每条 unix socket 连接串行收发，这里用 promise 链做互斥，避免并发读互相串帧。
  */
 import { MbotError, MbotLink, authenticateDsh } from "./wire.js";
 import { labConfig, mbotIdentity } from "./config.js";
 
-/** key（通常是会话 id）→ 已绑定的远程通道。 */
+/** key（DSH sessionId）→ 已绑定的文件通道。 */
 const POOL = new Map();
 
-class RemoteChannel {
-	constructor(link, clientId, sessionId, workspace) {
+class SessionFsChannel {
+	constructor(link, clientId, sessionId, signature) {
 		this.link = link;
 		this.clientId = clientId;
 		this.sessionId = sessionId;
-		this.workspace = workspace;
+		this.signature = signature;
 		this.chain = Promise.resolve();
-		this.warmed = false;
 	}
 
-	/** 串行执行一条命令，返回 stdout。 */
+	/** 串行执行一条脚本，返回 stdout。 */
 	run(script, { timeoutMs = 60_000 } = {}) {
 		const next = this.chain.then(() => this.#exec(script, timeoutMs));
 		this.chain = next.catch(() => {});
 		return next;
 	}
 
-	/**
-	 * 确保 daemon 的 core pool 里有这个会话的 AgentCore。
-	 * `tool_exec` 直接取 core_pool.get_entry(session_id)，会话空闲被回收后就没有工具注册表了；
-	 * `terminal_spawn` 内部走 CorePool.acquire()，只实例化不跑模型，是最便宜的热身。
-	 */
-	async warmup() {
-		try {
-			await this.link.request(
-				"terminal_spawn",
-				{ client_id: this.clientId, session_id: this.sessionId, source: "system", user_id: "root" },
-				{ timeoutMs: 30_000 },
-			);
-			return true;
-		} catch {
-			return false;
-		}
-	}
-
 	async #exec(script, timeoutMs) {
-		if (!this.warmed) {
-			this.warmed = true;
-			await this.warmup();
-		}
 		const response = await this.link.request(
 			"tool_exec",
 			{
-				/* daemon 用 params.client_id 找 active_session；漏了它命令就跑到本机。 */
+				/* daemon 用 params.client_id 找 active_session；漏了会跑偏到默认会话。 */
 				client_id: this.clientId,
+				session_id: this.sessionId,
 				tool: "bash",
-				args: { command: script, description: "dsh workspace-files", timeout_seconds: Math.ceil(timeoutMs / 1000) },
+				args: {
+					command: script,
+					description: "dsh workspace-files",
+					timeout_seconds: Math.max(5, Math.ceil(timeoutMs / 1000)),
+				},
 			},
 			{ timeoutMs },
 		);
@@ -69,8 +50,8 @@ class RemoteChannel {
 		const stdout = typeof data === "string" ? data : String(data?.stdout ?? "");
 		if (response?.success === false) {
 			const stderr = typeof data === "object" && data !== null ? String(data.stderr ?? "") : "";
-			throw new MbotError(stderr.trim() || String(response?.message || "远程命令失败"), {
-				code: "WORKSPACE_REMOTE_FAILED",
+			throw new MbotError(stderr.trim() || String(response?.message || "工作区命令失败"), {
+				code: "WORKSPACE_FS_FAILED",
 			});
 		}
 		return stdout;
@@ -85,71 +66,99 @@ class RemoteChannel {
 	}
 }
 
-/** 把字符串安全地放进 shell 单引号里。 */
-function quote(value) {
-	return `'${String(value).replace(/'/g, `'\\''`)}'`;
-}
-
 /**
- * 拿到一条远程通道（同一 key + 同一机器复用同一条连接）。
+ * 获取一条绑定到指定 DSH 会话（及其 Principal / Thread / 远程或本机工作区）的文件通道。
  *
  * @param {object} params
- * @param {string} params.key - 复用键（会话 id / WS 连接 id）
- * @param {string} params.login - 机器登录名（空 = 本机，不建通道）
- * @param {string} params.path - 该机器上的工作区绝对路径
- * @param {boolean} [params.force] - 忽略缓存重建
+ * @param {string} params.key - DSH sessionId
+ * @param {string} [params.login] - 远程机器登录名（空 = Principal 本机隔离工作区）
+ * @param {string} [params.path] - 远端或本机目标根目录
+ * @param {boolean} [params.force] - 忽略缓存重建连接
  */
-export async function remoteChannel({ key, login, path, force = false }) {
-	if (!login) return null;
-	const signature = `${login}:${path}`;
-	const existing = POOL.get(key);
-	if (!force && existing && existing.workspace === signature && !existing.link.closed) return existing;
+export async function sessionChannel({ key, login = "", path = "", force = false }) {
+	const cacheKey = String(key ?? "").trim();
+	if (!cacheKey) return null;
+	const cleanLogin = String(login ?? "").trim();
+	const cleanPath = String(path ?? "").trim();
+	const config = labConfig();
+	if (config.canned) return null;
+	const identity = mbotIdentity(cacheKey, config);
+	const signature = `${config.externalId || "default"}|${identity.pinnedThreadId || "active"}|${cleanLogin}:${cleanPath}`;
+
+	const existing = POOL.get(cacheKey);
+	if (!force && existing && existing.signature === signature && !existing.link.closed) {
+		return existing;
+	}
 	if (existing) {
 		existing.close();
-		POOL.delete(key);
+		POOL.delete(cacheKey);
 	}
-	const config = labConfig();
-	const identity = mbotIdentity(key, config);
+
+	const clientId = `${identity.clientId}:fs`;
 	const link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
-	const auth = await authenticateDsh(link, {
-		clientId: identity.clientId,
-		config,
-		dshSessionId: String(key),
-		threadTitle: identity.threadTitle,
-		ensureThread: true,
-		timeoutMs: 30_000,
-	});
-	const resolvedSessionId = auth.kernelSessionId || identity.sessionId;
-	const status = await link.request(
-		"remote_workspace_status",
-		{ client_id: identity.clientId },
-		{ timeoutMs: 20_000 },
-	);
-	const curState = status?.state;
-	const targetPath = path || "~";
-	const alreadyActive =
-		status?.active === true &&
-		status?.worker_online === true &&
-		curState?.login === login &&
-		(curState?.resolved_path === targetPath || curState?.requested_path === targetPath);
-	if (!alreadyActive) {
-		const used = await link.request(
-			"remote_workspace_use",
-			{ client_id: identity.clientId, login, path: targetPath, profile: "dev" },
-			{ timeoutMs: 40_000 },
-		);
-		if (used && used.ok === false) {
-			link.close();
-			throw new MbotError(`${login} 拒绝工作区 ${path}`, { code: "WORKSPACE_REMOTE_FAILED" });
+	try {
+		const auth = await authenticateDsh(link, {
+			clientId,
+			config,
+			dshSessionId: cacheKey,
+			threadTitle: identity.threadTitle,
+			/* 仅为已有映射（或显式切远程）的会话绑定 Thread；空白草稿复用已有活跃 Thread，不刷空 Thread。 */
+			ensureThread: Boolean(identity.pinnedThreadId || cleanLogin),
+			timeoutMs: 20_000,
+		});
+		if (!auth.threadId || !auth.kernelSessionId) {
+			throw new MbotError("请先发送一条消息创建会话后再浏览工作区文件", {
+				code: "WORKSPACE_NO_THREAD",
+			});
 		}
+		const resolvedSessionId = auth.kernelSessionId;
+		if (cleanLogin) {
+			const status = await link.request(
+				"remote_workspace_status",
+				{ client_id: clientId, session_id: resolvedSessionId },
+				{ timeoutMs: 15_000 },
+			);
+			const curState = status?.state;
+			const targetPath = cleanPath || "~";
+			if (status?.active === true && curState?.login === cleanLogin && status?.worker_online === false) {
+				throw new MbotError(`远程机器 ${cleanLogin} 当前离线，暂时无法浏览其工作区文件`, {
+					code: "WORKSPACE_REMOTE_OFFLINE",
+				});
+			}
+			const alreadyActive =
+				status?.active === true &&
+				status?.worker_online === true &&
+				curState?.login === cleanLogin &&
+				(curState?.resolved_path === targetPath || curState?.requested_path === targetPath);
+			if (!alreadyActive) {
+				const used = await link.request(
+					"remote_workspace_use",
+					{ client_id: clientId, login: cleanLogin, path: targetPath, profile: "dev" },
+					{ timeoutMs: 40_000 },
+				);
+				if (used && used.ok === false) {
+					throw new MbotError(`${cleanLogin} 拒绝工作区 ${targetPath}`, {
+						code: "WORKSPACE_REMOTE_FAILED",
+					});
+				}
+			}
+		}
+		const channel = new SessionFsChannel(link, clientId, resolvedSessionId, signature);
+		POOL.set(cacheKey, channel);
+		return channel;
+	} catch (error) {
+		link.close();
+		throw error;
 	}
-	const channel = new RemoteChannel(link, identity.clientId, resolvedSessionId, signature);
-	POOL.set(key, channel);
-	return channel;
 }
 
-/** 会话不再绑定远程时释放连接。 */
+/** 会话切换工作区/Thread/Principal 时释放对应文件通道。 */
 export function releaseChannel(key) {
+	if (!key) {
+		for (const ch of POOL.values()) ch.close();
+		POOL.clear();
+		return;
+	}
 	const existing = POOL.get(String(key));
 	if (existing) {
 		existing.close();

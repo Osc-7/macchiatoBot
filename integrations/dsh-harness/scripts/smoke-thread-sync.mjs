@@ -14,10 +14,12 @@ process.env.DSH_HOME = tempHome;
 try {
 	const {
 		buildMirrorTurnEvents,
+		dshPresetToMode,
 		extractRemoteLogin,
 		formatDisplayTitle,
 		isPlaceholderTitle,
 		maxTurnNumberInEvents,
+		modeToDshPreset,
 		parseDaemonTimestampMs,
 		stripDisplayBadge,
 	} = await import("../lib/lab/title-format.js");
@@ -187,6 +189,15 @@ try {
 	dispose();
 	triggerThreadSync({ titleOnly: false });
 	assert.equal(calls.length, 1);
+
+	/* 8. Permission mode ↔ DSH preset bidirectional mapping */
+	assert.equal(modeToDshPreset("ask"), "read-only");
+	assert.equal(modeToDshPreset("auto"), "workspace-write");
+	assert.equal(modeToDshPreset("yolo"), "danger-full-access");
+	assert.equal(dshPresetToMode("read-only"), "ask");
+	assert.equal(dshPresetToMode("workspace-write"), "auto");
+	assert.equal(dshPresetToMode("danger-full-access"), "yolo");
+	assert.equal(dshPresetToMode("custom"), "");
 
 	console.log("smoke-thread-sync: PASS");
 } finally {

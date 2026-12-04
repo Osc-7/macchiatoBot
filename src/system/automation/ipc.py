@@ -907,15 +907,17 @@ class AutomationIPCServer:
                 and not str(getattr(auth, "author_ref", "") or "").startswith("ext:")
             ):
                 prof = metadata["_core_profile"]
-                if dsh_preset == "danger-full-access":
-                    prof.approval_bypass_enabled = True
-                elif dsh_preset == "workspace-write":
+                if dsh_preset in ("danger-full-access", "yolo"):
+                    is_admin = str(getattr(auth, "role", "") or "") == "admin"
+                    is_group = str(getattr(auth, "owner_ref", "") or "").startswith("s_")
+                    if is_admin and not is_group:
+                        prof.approval_bypass_enabled = True
+                elif dsh_preset in ("workspace-write", "auto"):
                     prof.approval_bypass_enabled = False
-                elif dsh_preset == "read-only":
+                    prof.approvals_reviewer = "auto_review"
+                elif dsh_preset in ("read-only", "ask"):
                     prof.approval_bypass_enabled = False
-                    deny_set = set(prof.deny_tools or [])
-                    deny_set.update({"write_file", "edit_file", "delete_file", "patch_file"})
-                    prof.deny_tools = sorted(deny_set)
+                    prof.approvals_reviewer = "user"
             hooks = metadata.pop("_endpoint_hooks", None)
             commit_sink: list[CommitPayload] = []
             metadata["_thread_commit_sink"] = commit_sink

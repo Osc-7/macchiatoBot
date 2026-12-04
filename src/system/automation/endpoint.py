@@ -554,20 +554,42 @@ class AgentEndpoint:
     def list_threads(self, auth: AuthContext, limit: int = 20) -> list[dict[str, Any]]:
         store = self._store_for(auth.owner_ref)
         current = self.active_thread(auth)
-        return [
-            {
-                "thread_id": item.thread_id,
-                "title": item.title,
-                "title_locked": bool((item.meta or {}).get("title_locked")),
-                "kind": item.kind,
-                "head_seq": item.head_seq,
-                "created_at": getattr(item, "created_at", item.updated_at),
-                "updated_at": item.updated_at,
-                "current": item.thread_id == current,
-                "remote_workspace": (item.meta or {}).get("remote_workspace"),
-            }
-            for item in store.list_threads(limit=limit)
-        ]
+        default_reviewer = "user"
+        try:
+            from agent_core.config import get_config
+
+            perms = getattr(get_config(), "permissions", None)
+            cand = getattr(perms, "approvals_reviewer", None)
+            if cand in ("user", "auto_review"):
+                default_reviewer = cand
+        except Exception:
+            pass
+        rows: list[dict[str, Any]] = []
+        for item in store.list_threads(limit=limit):
+            reviewer, bypass = store.get_runtime_prefs(item.thread_id)
+            eff_reviewer = (
+                reviewer if reviewer in ("user", "auto_review") else default_reviewer
+            )
+            effective_mode = (
+                "yolo"
+                if bypass is True
+                else ("auto" if eff_reviewer == "auto_review" else "ask")
+            )
+            rows.append(
+                {
+                    "thread_id": item.thread_id,
+                    "title": item.title,
+                    "title_locked": bool((item.meta or {}).get("title_locked")),
+                    "kind": item.kind,
+                    "head_seq": item.head_seq,
+                    "created_at": getattr(item, "created_at", item.updated_at),
+                    "updated_at": item.updated_at,
+                    "current": item.thread_id == current,
+                    "remote_workspace": (item.meta or {}).get("remote_workspace"),
+                    "effective_mode": effective_mode,
+                }
+            )
+        return rows
 
     def rename_thread(
         self, auth: AuthContext, thread_id: str, title: str

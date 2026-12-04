@@ -454,6 +454,84 @@ class ThreadStore:
             ).fetchone()
             return self._thread(updated)
 
+    def append_notice_event(
+        self,
+        thread_id: str,
+        *,
+        kind: str,
+        text: str,
+        payload: dict[str, Any] | None = None,
+        channel_id: str | None = "cron",
+        dedupe_key: str | None = None,
+    ) -> int | None:
+        """Atomically append a non-turn display notice event (``role=None``) to an owned Thread.
+
+        Because ``role`` is ``None``, ``ContextBuilder`` ignores it (avoiding duplicate
+        prompt injection when the same item also sits in ``thread_inbox``), while
+        ``threads.head_seq`` and ``threads.updated_at`` advance so frontends (DSH, CLI,
+        Dashboard) sync it chronologically and bubble the Thread to the top.
+        Returns the assigned ``seq``, or ``None`` when deduplicated by ``dedupe_key``.
+        """
+        clean_kind = str(kind or "").strip()
+        if not clean_kind:
+            raise ValueError("kind 不能为空")
+        clean_text = str(text or "")
+        body = dict(payload or {})
+        clean_dedupe = str(dedupe_key or "").strip()
+        if clean_dedupe:
+            body["dedupe_key"] = clean_dedupe
+        now = _now()
+        with self._write() as cur:
+            row = self._thread_for_cursor(cur, thread_id)
+            if clean_dedupe:
+                dup = cur.execute(
+                    "SELECT seq FROM events WHERE thread_id=? AND kind=? "
+                    "AND json_extract(payload, '$.dedupe_key')=? LIMIT 1",
+                    (thread_id, clean_kind, clean_dedupe),
+                ).fetchone()
+                if dup is not None:
+                    return None
+            next_seq = int(row.head_seq) + 1
+            cur.execute(
+                """
+                INSERT INTO events(
+                    thread_id, seq, turn_id, kind, role, text, payload,
+                    channel_id, endpoint_id, author_ref, created_at
+                ) VALUES (?, ?, NULL, ?, NULL, ?, ?, ?, NULL, NULL, ?)
+                """,
+                (
+                    thread_id,
+                    next_seq,
+                    clean_kind,
+                    clean_text,
+                    _json(body),
+                    channel_id,
+                    now,
+                ),
+            )
+            if clean_text.strip():
+                cur.execute(
+                    """
+                    INSERT INTO events_fts(
+                        text, thread_id, event_seq, created_at, channel_id, role, kind
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_text,
+                        thread_id,
+                        next_seq,
+                        now,
+                        channel_id or "",
+                        "",
+                        clean_kind,
+                    ),
+                )
+            cur.execute(
+                "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
+                (next_seq, now, thread_id, self.owner_ref),
+            )
+            return next_seq
+
     def list_child_threads(
         self,
         parent_thread_id: str,

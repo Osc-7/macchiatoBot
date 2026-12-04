@@ -738,6 +738,39 @@ export function apply(ctx) {
 						return;
 					}
 
+					if (req.method === "GET" && sub === "workspace-root") {
+						const probeRes = {
+							writeHead() {},
+							end() {},
+						};
+						if (!origAuthorizeIndex(req, probeRes)) {
+							sendJson(res, 401, { ok: false, error: "unauthorized" });
+							return;
+						}
+						const sessionId = String(url.searchParams.get("sessionId") || "").trim();
+						const refresh = url.searchParams.get("refresh") === "1";
+						if (!sessionId) {
+							sendJson(res, 200, { ok: true, mode: "none", login: "", root: "", online: false, display: "" });
+							return;
+						}
+						try {
+							const mod = await import("./workspace-files.js");
+							const info = await mod.describeWorkspaceTarget(sessionId, { refresh });
+							sendJson(res, 200, { ok: true, ...info });
+						} catch (error) {
+							sendJson(res, 200, {
+								ok: false,
+								mode: "none",
+								login: "",
+								root: "",
+								online: false,
+								display: "",
+								error: String(error?.message || error),
+							});
+						}
+						return;
+					}
+
 					sendJson(res, 404, { ok: false, error: "not found" });
 				},
 			}),

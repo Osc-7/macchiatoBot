@@ -729,6 +729,26 @@ class AgentEndpoint:
                         "timestamp": ev.created_at,
                     }
                 )
+            elif ev.kind == "cron_result":
+                text = str(
+                    ev.text
+                    or ev.payload.get("text")
+                    or ev.payload.get("content")
+                    or ""
+                )
+                if not text.strip():
+                    continue
+                rows.append(
+                    {
+                        "seq": ev.seq,
+                        "role": "assistant",
+                        "kind": "cron_result",
+                        "job_name": str(ev.payload.get("job_name") or "定时任务").strip() or "定时任务",
+                        "status": str(ev.payload.get("status") or "finished").strip() or "finished",
+                        "content": text,
+                        "timestamp": ev.created_at,
+                    }
+                )
         cap = max(1, min(1000, int(limit or 100)))
         return rows[-cap:]
 

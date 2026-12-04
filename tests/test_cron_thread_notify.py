@@ -152,6 +152,19 @@ def test_notify_thread_of_cron_result_writes_inbox_not_new_thread(
     state2 = store.load_state(main.thread_id)
     assert len(list(state2.pending_inbox)) == 2
 
+    # Silent cron deliveries also append deduplicated `cron_result` notice events
+    # (role=None so ContextBuilder skips them and avoids double LLM prompt injection).
+    from agent_core.thread.context_builder import ContextBuilder
+
+    cron_events = [e for e in store.events_after(main.thread_id, 0) if e.kind == "cron_result"]
+    assert len(cron_events) == 2
+    assert cron_events[0].role is None
+    assert cron_events[0].payload["job_name"] == "daily_digest"
+    assert cron_events[0].payload["status"] == "finished"
+    assert cron_events[1].payload["status"] == "failed"
+    assert ContextBuilder().build(state2) == []
+    assert store.get_thread(main.thread_id).head_seq == 2
+
     store.close()
 
 

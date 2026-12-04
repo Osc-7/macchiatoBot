@@ -264,6 +264,14 @@ window.__ModuleLoader__.load({
 [data-slot="conversation.hero.brand.mark"] > svg:not(.macchiato-mark) { display: none !important; }
 [data-slot="sidebar.brand.name"] > svg { display: none !important; }
 [class*="heroWorkspaceRow"] { display: none !important; }
+[data-files-root] div[data-files-path]:not([data-files-entry])[data-mbot-root] > * { display: none !important; }
+[data-files-root] div[data-files-path]:not([data-files-entry])[data-mbot-root]::before {
+	content: attr(data-mbot-root);
+	display: block;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
 .macchiato-brand { display: inline-flex; align-items: center; gap: 8px; color: inherit; }
 .macchiato-word {
 	font-size: 17px; font-weight: 600; letter-spacing: -0.02em; line-height: 1;
@@ -406,6 +414,138 @@ window.__ModuleLoader__.load({
 		}
 
 
+		/**
+		 * 将右侧「工作区文件」顶部路径栏显示替换为当前 Thread 真实工作区（如 `macbook:/Users/osc7`、
+		 * `sii:/...` 或 `/home/m_principal_...`）。仅写 `data-mbot-root` 属性配合 CSS `::before`，
+		 * 不改任何 React 托管的 DOM 文本节点。
+		 */
+		function installWorkspaceRootLabel(ctx) {
+			const HEADER_SEL = '[data-files-root] div[data-files-path]:not([data-files-entry])';
+			const getSessions = () => ctx.get?.("sessions") ?? ctx.sessions ?? null;
+			const cache = new Map();
+			const lastShownBySession = new Map();
+			let reqSeq = 0;
+			let disposed = false;
+
+			const currentSessionId = () => {
+				try {
+					const fromStore = getSessions()?.list?.getSnapshot?.()?.current;
+					if (typeof fromStore === "string" && fromStore.trim()) return fromStore.trim();
+				} catch {
+					/* ignore */
+				}
+				const match = String(location.pathname || "").match(/\/(session-[a-zA-Z0-9-]+)/);
+				return match ? match[1] : "";
+			};
+
+			const applyDisplay = (headerEl, display, sid, { allowAutoReload = false } = {}) => {
+				if (!headerEl || !headerEl.isConnected) return;
+				if (!display) {
+					headerEl.removeAttribute("data-mbot-root");
+					return;
+				}
+				const prevForSession = lastShownBySession.get(sid);
+				lastShownBySession.set(sid, display);
+				if (headerEl.getAttribute("data-mbot-root") !== display) {
+					headerEl.setAttribute("data-mbot-root", display);
+				}
+				if (headerEl.getAttribute("title") !== display) {
+					headerEl.setAttribute("title", display);
+				}
+				if (allowAutoReload && prevForSession && prevForSession !== display) {
+					const rootEl = headerEl.closest("[data-files-root]");
+					const reloadBtn = rootEl?.querySelector?.("[data-files-reload]");
+					reloadBtn?.click?.();
+				}
+			};
+
+			const sync = async ({ force = false, allowAutoReload = false } = {}) => {
+				if (disposed) return;
+				const headerEl = document.querySelector(HEADER_SEL);
+				if (!headerEl) return;
+				const sid = currentSessionId();
+				if (!sid) return;
+				const hit = cache.get(sid);
+				if (!force && hit && Date.now() - hit.at < 5_000) {
+					applyDisplay(headerEl, hit.display, sid, { allowAutoReload: false });
+					return;
+				}
+				const seq = ++reqSeq;
+				try {
+					const qs = `sessionId=${encodeURIComponent(sid)}${force ? "&refresh=1" : ""}`;
+					const resp = await fetch(`/mbot-auth/workspace-root?${qs}`, {
+						credentials: "same-origin",
+						cache: "no-store",
+					});
+					if (!resp.ok || disposed || seq !== reqSeq) return;
+					const data = await resp.json();
+					const display = typeof data?.display === "string" ? data.display.trim() : "";
+					cache.set(sid, { at: Date.now(), display });
+					const liveHeader = document.querySelector(HEADER_SEL);
+					if (liveHeader && currentSessionId() === sid) {
+						applyDisplay(liveHeader, display, sid, { allowAutoReload });
+					}
+				} catch {
+					/* ignore transient network hiccup */
+				}
+			};
+
+			let queued = false;
+			const schedule = () => {
+				if (queued || disposed) return;
+				queued = true;
+				queueMicrotask(() => {
+					queued = false;
+					if (document.querySelector(HEADER_SEL)) void sync();
+				});
+			};
+
+			const observer = new MutationObserver(schedule);
+			observer.observe(document.body, { childList: true, subtree: true });
+
+			const onReloadClick = (event) => {
+				const btn = event.target?.closest?.("[data-files-reload]");
+				if (btn) void sync({ force: true, allowAutoReload: false });
+			};
+			document.addEventListener("click", onReloadClick, true);
+
+			let unsubSessions = null;
+			const bindSessions = (svc) => {
+				if (unsubSessions || typeof svc?.list?.subscribe !== "function") return;
+				let lastSid = currentSessionId();
+				unsubSessions = svc.list.subscribe(() => {
+					const nextSid = currentSessionId();
+					if (nextSid !== lastSid) {
+						lastSid = nextSid;
+						void sync({ force: false, allowAutoReload: false });
+					}
+				});
+			};
+			bindSessions(getSessions());
+			const disposeInject =
+				typeof ctx.inject === "function"
+					? ctx.inject(["sessions"], (sCtx) => {
+							bindSessions(sCtx.sessions);
+						})
+					: null;
+
+			const poll = setInterval(() => {
+				if (document.querySelector(HEADER_SEL)) {
+					void sync({ force: false, allowAutoReload: true });
+				}
+			}, 10_000);
+
+			schedule();
+			return () => {
+				disposed = true;
+				observer.disconnect();
+				document.removeEventListener("click", onReloadClick, true);
+				if (typeof unsubSessions === "function") unsubSessions();
+				if (typeof disposeInject === "function") disposeInject();
+				clearInterval(poll);
+			};
+		}
+
 		const inject = ["slots"];
 
 		function apply(ctx) {
@@ -413,6 +553,7 @@ window.__ModuleLoader__.load({
 			applyBrand(ctx);
 			setupMobileDrawer();
 			installProgressChip();
+			ctx.effect(() => installWorkspaceRootLabel(ctx), "lab-mbot: workspace root header label");
 		}
 
 		exports.apply = apply;

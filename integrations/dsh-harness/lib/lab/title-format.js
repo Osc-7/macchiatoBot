@@ -125,18 +125,37 @@ export function buildMirrorTurnEvents(
 		.map((item) => ({
 			seq: Number(item?.seq ?? 0),
 			role: item?.role === "assistant" ? "assistant" : item?.role === "user" ? "user" : "",
+			kind: typeof item?.kind === "string" ? item.kind : "",
+			jobName: typeof item?.job_name === "string" ? item.job_name.trim() : "",
+			status: typeof item?.status === "string" ? item.status.trim().toLowerCase() : "",
 			text: String(item?.content ?? ""),
 			time: parseDaemonTimestampMs(item?.timestamp, defaultTimeMs),
 		}))
 		.filter((item) => item.role && item.text.trim().length > 0);
 
-	/* Pair adjacent user + assistant messages into single DSH turns for crisp rendering. */
+	/* Pair adjacent user + assistant messages into single DSH turns for crisp rendering.
+	 * For `cron_result` notices, synthesize a compact trigger header (`user/message`) so
+	 * DSH natively updates `lastPromptAt` & `api-session/activity`, bubbling the Thread
+	 * straight to the top of the chronological sidebar. */
 	const groups = [];
 	for (let i = 0; i < filtered.length; i += 1) {
 		const cur = filtered[i];
+		if (cur.kind === "cron_result") {
+			const jobLabel = cur.jobName || "定时任务";
+			const failed = cur.status && !["finished", "ok", "success", "completed"].includes(cur.status);
+			groups.push({
+				user: {
+					...cur,
+					role: "user",
+					text: `⏰ 定时任务 · ${jobLabel}${failed ? "（失败）" : ""}`,
+				},
+				assistant: cur,
+			});
+			continue;
+		}
 		if (cur.role === "user") {
 			const next = filtered[i + 1];
-			if (next && next.role === "assistant") {
+			if (next && next.role === "assistant" && next.kind !== "cron_result") {
 				groups.push({ user: cur, assistant: next });
 				i += 1;
 			} else {

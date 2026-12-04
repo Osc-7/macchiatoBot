@@ -199,6 +199,38 @@ try {
 	assert.equal(dshPresetToMode("danger-full-access"), "yolo");
 	assert.equal(dshPresetToMode("custom"), "");
 
+	/* 9. cron_result notice events synthesize a compact user trigger so DSH bumps lastPromptAt */
+	const cronEvents = buildMirrorTurnEvents(
+		[
+			{
+				seq: 50,
+				role: "assistant",
+				kind: "cron_result",
+				job_name: "morning_update",
+				status: "finished",
+				content: "今日日程：10:00 组会",
+				timestamp: "2026-12-04T23:00:00+00:00",
+			},
+			{
+				seq: 51,
+				role: "assistant",
+				kind: "cron_result",
+				job_name: "daily_memory_sync",
+				status: "failed",
+				content: "同步失败：超时",
+				timestamp: "2026-12-04T23:05:00+00:00",
+			},
+		],
+		{ startSeq: 0, startTurn: 1 },
+	);
+	const cronUsers = cronEvents.filter((e) => e.type === "user/message");
+	const cronAssistants = cronEvents.filter((e) => e.type === "assistant/message");
+	assert.equal(cronUsers.length, 2);
+	assert.equal(cronUsers[0].data.source.kind, "user");
+	assert.equal(cronUsers[0].data.content[0].text, "⏰ 定时任务 · morning_update");
+	assert.equal(cronUsers[1].data.content[0].text, "⏰ 定时任务 · daily_memory_sync（失败）");
+	assert.equal(cronAssistants[0].data.message.content[0].text, "今日日程：10:00 组会");
+
 	console.log("smoke-thread-sync: PASS");
 } finally {
 	rmSync(tempHome, { recursive: true, force: true });

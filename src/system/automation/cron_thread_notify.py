@@ -436,6 +436,30 @@ def notify_thread_of_cron_result(
                 dedupe_key=dedupe,
             )
             wrote = wrote or inbox_id is not None
+            if inbox_id is not None and not wake:
+                try:
+                    store.append_notice_event(
+                        thread_id,
+                        kind="cron_result",
+                        text=summary,
+                        payload={
+                            "job_name": job_name,
+                            "task_id": task_id,
+                            "status": status_norm,
+                            "text": summary,
+                            "memory_owner": memory_owner,
+                        },
+                        channel_id="cron",
+                        dedupe_key=dedupe,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "cron_thread_notify: notice event append failed owner=%s thread=%s job=%s: %s",
+                        owner_ref,
+                        thread_id,
+                        job_name,
+                        exc,
+                    )
             logger.info(
                 "cron_thread_notify: inbox owner=%s thread=%s job=%s inbox_id=%s",
                 owner_ref,

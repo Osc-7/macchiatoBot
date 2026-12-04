@@ -114,6 +114,28 @@ async function resolveWorkspaceTarget(sessionId) {
 	return val;
 }
 
+/** 供 `/mbot-auth/workspace-root` 返回给前端文件面板顶部路径栏展示的真实工作区描述。 */
+export async function describeWorkspaceTarget(sessionId, { refresh = false } = {}) {
+	const sid = String(sessionId ?? "").trim();
+	if (!sid) return { mode: "none", login: "", root: "", online: false, display: "" };
+	if (refresh) WORKSPACE_CACHE.delete(sid);
+	const target = await resolveWorkspaceTarget(sid);
+	if (!target || target.mode === "none" || !target.root) {
+		return { mode: "none", login: "", root: "", online: false, display: "" };
+	}
+	if (target.mode === "remote" && target.login) {
+		const suffix = target.online === false ? "（离线）" : "";
+		return {
+			...target,
+			display: `${target.login}:${target.root}${suffix}`,
+		};
+	}
+	return {
+		...target,
+		display: target.root,
+	};
+}
+
 function assertWorkspaceAvailable(workspace) {
 	if (workspace.mode === "none") {
 		throw new RemoteError("workspace-file/unavailable", "请先发送一条消息创建会话后再浏览工作区文件", {});

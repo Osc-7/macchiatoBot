@@ -537,6 +537,344 @@ window.__ModuleLoader__.load({
 			};
 		}
 
+		/* ================================================================
+		 * 对话行内路径点击预览（包装 DSH 原生 `chatFileMentions`）：
+		 *   1. `ui-deliverables` 默认点行内 `deliverables/presented` 路径会 POST
+		 *      `/api/present.open`（尝试宿主机桌面打开，无头 Linux 报 409），这里统一
+		 *      改为 `owner.openFile(...)` 直接在右侧栏预览；
+		 *   2. 补充追踪 mbot 工具名（`write_file`/`modify_file`/`attach_*`），让本轮
+		 *      改动/交付文件的精确路径、相对后缀与唯一文件名都可点击且复用同一侧栏标签；
+		 *   3. 对历史消息和跨渠道同步消息里的行内文件路径（含 `:line` / `#L123`）做严格
+		 *      白名单识别，避免误伤 `/api/present.open`、`image/png`、`HTTP/1.1` 等代码片段。
+		 * ================================================================ */
+
+		const KNOWN_FILE_EXTENSIONS = new Set([
+			/* 图片与音视频 */
+			"svg", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "tif", "tiff", "heic",
+			"mp4", "webm", "mov", "mkv", "avi", "m4v", "mp3", "wav", "ogg", "flac", "m4a", "aac",
+			/* 文档与网页 */
+			"pdf", "html", "htm", "xhtml", "css", "scss", "sass", "less",
+			"md", "mdx", "markdown", "rst", "txt", "rtf", "tex", "latex", "bib", "org", "adoc",
+			"doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub",
+			/* 数据、配置与日志 */
+			"json", "jsonl", "ndjson", "jsonc", "json5", "yaml", "yml", "toml",
+			"ini", "cfg", "conf", "env", "properties", "xml", "plist",
+			"csv", "tsv", "sql", "log", "out", "err", "diff", "patch", "lock", "sum",
+			"har", "graphql", "gql", "proto", "avsc",
+			/* 代码与脚本 */
+			"py", "pyi", "pyx", "ipynb", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+			"vue", "svelte", "astro", "go", "rs", "c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx",
+			"cu", "cuh", "cs", "java", "kt", "kts", "scala", "swift", "m", "mm",
+			"rb", "php", "pl", "pm", "lua", "r", "rmd", "jl", "hs", "ml", "mli",
+			"ex", "exs", "erl", "clj", "cljs", "dart", "zig", "nim", "v", "sol",
+			"sh", "bash", "zsh", "fish", "ps1", "bat", "cmd", "awk", "sed",
+			"mk", "cmake", "gradle", "tf", "tfvars", "hcl", "nix",
+			"service", "socket", "timer", "target", "nginx", "pem", "crt", "pub",
+			"wat", "asm", "s",
+		]);
+
+		const KNOWN_FILENAMES = new Set([
+			"Makefile", "Dockerfile", "Containerfile", "Jenkinsfile", "Vagrantfile",
+			"Procfile", "Gemfile", "Rakefile", "Brewfile",
+			"README", "LICENSE", "CHANGELOG", "NOTICE",
+			".gitignore", ".gitattributes", ".dockerignore", ".editorconfig",
+			".env", ".env.local", ".env.example", ".bashrc", ".zshrc", ".vimrc",
+		]);
+
+		const HOSTNAME_TLD_RE =
+			/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|ai|cn|edu|gov|co|app|me|tv|gg|xyz|uk|de|jp|fr|ru|local))(?::\d+)?$/i;
+		const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+		const UNSAFE_PATH_CHARS_RE = /[\s\x00-\x1f\x7f*?<>|"'`;$()[\]{}]/;
+		const LINE_HASH_RE = /#L(\d+)(?:-L?\d+)?$/;
+		const LINE_COLON_RE = /:(\d+)(?::\d+)?$/;
+
+		function mentionBasename(filePath) {
+			const at = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
+			return at === -1 ? filePath : filePath.slice(at + 1);
+		}
+
+		function stripDotSlash(filePath) {
+			return filePath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+		}
+
+		function splitLineSuffix(raw) {
+			const hash = raw.match(LINE_HASH_RE);
+			if (hash) {
+				const line = Number(hash[1]);
+				if (Number.isSafeInteger(line) && line >= 1 && line <= 10_000_000) {
+					return { path: raw.slice(0, raw.length - hash[0].length), line };
+				}
+			}
+			const colon = raw.match(LINE_COLON_RE);
+			if (colon) {
+				const line = Number(colon[1]);
+				if (Number.isSafeInteger(line) && line >= 1 && line <= 10_000_000) {
+					return { path: raw.slice(0, raw.length - colon[0].length), line };
+				}
+			}
+			return { path: raw, line: undefined };
+		}
+
+		function parseInlineFileMention(rawValue) {
+			if (typeof rawValue !== "string") return null;
+			const trimmed = rawValue.trim();
+			if (!trimmed || trimmed.length > 512) return null;
+			const { path: candidateRaw, line } = splitLineSuffix(trimmed);
+			const candidate = candidateRaw.trim();
+			if (!candidate || !candidate.includes("/")) return null;
+			if (UNSAFE_PATH_CHARS_RE.test(candidate)) return null;
+			if (
+				candidate.startsWith("//") ||
+				candidate.startsWith("-") ||
+				candidate.startsWith("@") ||
+				candidate.startsWith("~") ||
+				URI_SCHEME_RE.test(candidate)
+			) {
+				return null;
+			}
+			const normalized = candidate.replace(/\\/g, "/");
+			if (normalized.endsWith("/")) return null;
+			const segments = normalized.split("/");
+			if (segments.some((seg) => seg === "..")) return null;
+			if (!normalized.startsWith("/")) {
+				const first = segments[0];
+				if (first && first !== "." && HOSTNAME_TLD_RE.test(first)) return null;
+			}
+			const base = segments[segments.length - 1];
+			if (!base || base === "." || base === "..") return null;
+			if (!KNOWN_FILENAMES.has(base)) {
+				const dot = base.lastIndexOf(".");
+				if (dot <= 0 || dot === base.length - 1) return null;
+				const ext = base.slice(dot + 1).toLowerCase();
+				if (!KNOWN_FILE_EXTENSIONS.has(ext)) return null;
+			}
+			const openPath = normalized.startsWith("/") ? normalized : stripDotSlash(normalized);
+			if (!openPath) return null;
+			return { path: openPath, line };
+		}
+
+		function extractMbotToolPaths(name, rawArgs) {
+			let args = rawArgs;
+			if (typeof args === "string") {
+				if (!args.trim()) return [];
+				try {
+					args = JSON.parse(args);
+				} catch {
+					return [];
+				}
+			}
+			if (!args || typeof args !== "object" || Array.isArray(args)) return [];
+			const out = [];
+			const add = (value) => {
+				if (typeof value !== "string") return;
+				const trimmed = value.trim();
+				if (!trimmed || /^https?:\/\//i.test(trimmed)) return;
+				out.push(trimmed);
+			};
+			switch (name) {
+				case "write_file":
+				case "modify_file":
+				case "edit_file":
+				case "create_file":
+				case "patch_file":
+					add(args.path ?? args.file_path);
+					break;
+				case "attach_image_to_reply":
+					add(args.image_path);
+					break;
+				case "attach_file_to_reply":
+					add(args.file_path);
+					break;
+				case "attach_media":
+					add(args.path);
+					if (Array.isArray(args.paths)) {
+						for (const item of args.paths) add(item);
+					}
+					break;
+				default:
+					break;
+			}
+			return out;
+		}
+
+		const mbotFilesDefinition = {
+			kind: "mbot-files",
+			match: (event) => {
+				if (event?.type === "turn/start" && event.data?.turn !== undefined) {
+					return { id: String(event.data.turn), role: "start" };
+				}
+				if (event?.type === "tool/call" && event.data?.turn !== undefined) {
+					return { id: String(event.data.turn), role: "update" };
+				}
+				if (event?.type === "tool/result" && event.surfaceOp === "append" && event.data?.turn !== undefined) {
+					return { id: String(event.data.turn), role: "update" };
+				}
+				return null;
+			},
+			start: (_context, match) => ({
+				turn: match.event.data.turn,
+				calls: new Map(),
+				paths: [],
+			}),
+			update: (context, match) => {
+				const event = match.event;
+				if (event.type === "tool/call") {
+					const found = extractMbotToolPaths(event.data?.name, event.data?.arguments);
+					if (found.length === 0) return context.state;
+					const calls = new Map(context.state.calls);
+					calls.set(String(event.data.callId), found);
+					return { ...context.state, calls };
+				}
+				if (event.type !== "tool/result") return context.state;
+				const firstBlock = event.data?.message?.content?.[0];
+				if (firstBlock?.isError === true) return context.state;
+				const callId = String(event.data?.message?.source?.callId ?? "");
+				const found = context.state.calls.get(callId);
+				if (!found || found.length === 0) return context.state;
+				const next = [...context.state.paths];
+				for (const path of found) next.push({ seq: event.seq, path });
+				return { ...context.state, paths: next };
+			},
+			buildLocationData: (context, scope, previous) => {
+				if (scope !== "turn" || context.state === undefined) return null;
+				if (
+					previous?.kind === "turn" &&
+					previous.turn === context.state.turn &&
+					previous.key === "mbot-files" &&
+					previous.value?.paths === context.state.paths
+				) {
+					return previous;
+				}
+				return {
+					kind: "turn",
+					turn: context.state.turn,
+					key: "mbot-files",
+					value: { paths: context.state.paths },
+				};
+			},
+		};
+
+		function collectTurnKnownPaths(owner) {
+			const dataMap = owner?.turn?.data;
+			const ownerSeq = typeof owner?.seq === "number" ? owner.seq : Number.POSITIVE_INFINITY;
+			if (!dataMap || typeof dataMap.get !== "function") return [];
+			const seen = new Set();
+			const paths = [];
+			const push = (value) => {
+				if (typeof value !== "string") return;
+				const trimmed = value.trim();
+				if (!trimmed || seen.has(trimmed)) return;
+				seen.add(trimmed);
+				paths.push(trimmed);
+			};
+			const deliv = dataMap.get("deliverables");
+			for (const file of deliv?.presented ?? []) {
+				if (typeof file?.seq === "number" && file.seq < ownerSeq) push(file.path);
+			}
+			for (const item of deliv?.produced ?? []) {
+				if (typeof item?.seq === "number" && item.seq <= ownerSeq) push(item.path);
+			}
+			const mbot = dataMap.get("mbot-files");
+			for (const item of mbot?.paths ?? []) {
+				if (typeof item?.seq === "number" && item.seq <= ownerSeq) push(item.path);
+			}
+			/* 若同时记录了绝对路径（如 presented）与指向同一文件的相对路径（如 write_file），保留绝对路径以复用同一侧栏标签并保持 basename 唯一。 */
+			const absolutes = paths.filter((p) => p.replace(/\\/g, "/").startsWith("/")).map((p) => p.replace(/\\/g, "/"));
+			return paths.filter((p) => {
+				const norm = p.replace(/\\/g, "/");
+				if (norm.startsWith("/")) return true;
+				const rel = stripDotSlash(norm);
+				if (!rel) return false;
+				const suffix = `/${rel}`;
+				return absolutes.filter((abs) => abs.endsWith(suffix)).length !== 1;
+			});
+		}
+
+		function matchKnownPath(knownPaths, rawCandidate) {
+			if (!rawCandidate || knownPaths.length === 0) return undefined;
+			if (knownPaths.includes(rawCandidate)) return rawCandidate;
+			const clean = stripDotSlash(rawCandidate);
+			if (!clean) return undefined;
+			const exactNorm = knownPaths.filter((item) => stripDotSlash(item) === clean);
+			if (exactNorm.length === 1) return exactNorm[0];
+			if (clean.includes("/") && !clean.startsWith("/")) {
+				const suffix = `/${clean}`;
+				const bySuffix = knownPaths.filter((item) => item.replace(/\\/g, "/").endsWith(suffix));
+				if (bySuffix.length === 1) return bySuffix[0];
+			} else if (!clean.includes("/")) {
+				const byBase = knownPaths.filter((item) => mentionBasename(item) === clean);
+				if (byBase.length === 1) return byBase[0];
+			}
+			return undefined;
+		}
+
+		function buildChatFileMentions(owner) {
+			if (!owner || typeof owner.openFile !== "function") return undefined;
+			const knownPaths = collectTurnKnownPaths(owner);
+			return {
+				resolve(value) {
+					if (typeof value !== "string") return undefined;
+					const trimmed = value.trim();
+					if (!trimmed) return undefined;
+
+					let targetPath = matchKnownPath(knownPaths, trimmed);
+					let line;
+					if (targetPath === undefined) {
+						const split = splitLineSuffix(trimmed);
+						if (split.line !== undefined) {
+							const matched = matchKnownPath(knownPaths, split.path.trim());
+							if (matched !== undefined) {
+								targetPath = matched;
+								line = split.line;
+							}
+						}
+					}
+					if (targetPath === undefined) {
+						const parsed = parseInlineFileMention(trimmed);
+						if (!parsed) return undefined;
+						targetPath = parsed.path;
+						line = parsed.line;
+					}
+					const displayTitle = line !== undefined ? `${targetPath}:${line}` : targetPath;
+					return {
+						open: () => {
+							if (line !== undefined) owner.openFile(targetPath, { line });
+							else owner.openFile(targetPath);
+						},
+						label: `在侧边栏预览 ${displayTitle}`,
+						title: displayTitle,
+					};
+				},
+			};
+		}
+
+		function installChatFileMentions(ctx) {
+			ctx.inject(["uiConversation"], (inner) => {
+				try {
+					const uc = inner.get("uiConversation");
+					const dispose = uc?.events?.register?.(mbotFilesDefinition);
+					if (typeof dispose === "function") inner.on("dispose", dispose);
+				} catch {
+					/* ignore if already registered or unavailable */
+				}
+			});
+			ctx.inject(["chatFileMentions"], (inner) => {
+				try {
+					const service = inner.get("chatFileMentions");
+					if (!service || typeof service.forClosing !== "function" || service.__mbotWrapped) return;
+					const origForClosing = service.forClosing;
+					service.__mbotWrapped = true;
+					service.forClosing = (owner) => buildChatFileMentions(owner);
+					inner.on("dispose", () => {
+						service.forClosing = origForClosing;
+						delete service.__mbotWrapped;
+					});
+				} catch {
+					/* ignore */
+				}
+			});
+		}
+
 		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
@@ -544,6 +882,7 @@ window.__ModuleLoader__.load({
 			applyBrand(ctx);
 			setupMobileDrawer();
 			installProgressChip();
+			installChatFileMentions(ctx);
 			ctx.effect(() => {
 				try {
 					return installWorkspaceRootLabel(ctx);

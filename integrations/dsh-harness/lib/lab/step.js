@@ -18,7 +18,20 @@ import { LabTurn } from "./turn.js";
 import { MbotError, abortError } from "./wire.js";
 import { requestApproval } from "./approval.js";
 import { handleAskUser } from "./ask-user.js";
+import { extractAttachToolPaths, partitionReplyAttachments } from "./deliverables.js";
 import { triggerThreadSync } from "./sync-bus.js";
+
+/** 跨 step 跟踪同一回合内成功执行的 `attach_*` 请求路径，供远程附件还原真实路径。 */
+const turnAttachState = new WeakMap();
+
+function getTurnAttachState(lab) {
+	let state = turnAttachState.get(lab);
+	if (!state) {
+		state = { pending: new Map(), succeeded: [] };
+		turnAttachState.set(lab, state);
+	}
+	return state;
+}
 
 /** 失败也要让前端收敛：把错误变成一次 abort，交给 DSH 的 turn/end 收尾。 */
 function asError(error) {
@@ -158,6 +171,14 @@ async function stepOnce(agent, decision, rt) {
 					...(callSeq === undefined ? {} : { sourceEventSeqs: [callSeq] }),
 				},
 			);
+		},
+		appendPresented(files) {
+			if (!Array.isArray(files) || files.length === 0) return;
+			agent.session.append("deliverables/presented", {
+				turn,
+				callId: `mbot-deliver-${turn}-${step}`,
+				files,
+			});
 		},
 	};
 
@@ -315,6 +336,9 @@ async function pump({ lab, stream, tools, signal }) {
 					name: event.name,
 					argumentsDelta: event.arguments,
 				});
+				const attachState = getTurnAttachState(lab);
+				const attachPaths = extractAttachToolPaths(event.name, event.arguments);
+				if (attachPaths.length > 0) attachState.pending.set(callId, attachPaths);
 				tools.appendCall(callId, event.name, event.arguments);
 				/* 工具之后通常是新一轮模型调用，正文/思考要重新开块 */
 				textIndex = undefined;
@@ -328,6 +352,12 @@ async function pump({ lab, stream, tools, signal }) {
 					break;
 				}
 				calls.delete(event.callId);
+				const attachState = getTurnAttachState(lab);
+				const pendingPaths = attachState.pending.get(event.callId);
+				if (pendingPaths) {
+					attachState.pending.delete(event.callId);
+					if (event.ok !== false) attachState.succeeded.push(...pendingPaths);
+				}
 				tools.appendResult({
 					callId: event.callId,
 					name: event.name,
@@ -375,24 +405,33 @@ async function pump({ lab, stream, tools, signal }) {
 				}
 				const replyAttachments = Array.isArray(event.result?.attachments) ? event.result.attachments : [];
 				if (replyAttachments.length > 0) {
-					const lines = replyAttachments
-						.map((att) => {
-							if (!att || typeof att !== "object") return "";
-							const kind = String(att.type || "file");
-							const label = String(att.file_name || att.name || "").trim();
-							const loc = String(att.path || att.url || "").trim();
-							if (!label && !loc) return "";
-							return `- [${kind}] ${label ? `${label} ` : ""}${loc ? `\`${loc}\`` : ""}`.trim();
-						})
-						.filter(Boolean);
-					if (lines.length > 0) {
+					const attachState = getTurnAttachState(lab);
+					const { presented, fallbackLines } = partitionReplyAttachments(replyAttachments, {
+						requestedPaths: attachState.succeeded,
+					});
+					if (fallbackLines.length > 0) {
 						if (textIndex === undefined) textIndex = openBlock("text");
 						const prefix = sawText ? "\n\n" : "";
 						stream.push({
 							type: "text-delta",
 							index: textIndex,
-							text: `${prefix}**附件产物：**\n${lines.join("\n")}`,
+							text: `${prefix}**附件链接：**\n${fallbackLines.join("\n")}`,
 						});
+						sawText = true;
+					}
+					if (presented.length > 0) {
+						/* 确保存在 closing assistant/message，供 DSH turnTail 挂载交付卡片。 */
+						if (!sawText) {
+							if (textIndex === undefined) textIndex = openBlock("text");
+							stream.push({
+								type: "text-delta",
+								index: textIndex,
+								text: `已生成 ${presented.length} 个附件产物。`,
+							});
+							sawText = true;
+						}
+						/* 必须在 settleAssistant() 之前落库，满足 ui-deliverables 的 file.seq < owner.seq。 */
+						tools.appendPresented(presented);
 					}
 				}
 				if (lab.usage !== undefined) stream.push({ type: "usage", usage: lab.usage });

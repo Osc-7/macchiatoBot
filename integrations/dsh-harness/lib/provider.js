@@ -63,28 +63,52 @@ function backendOf(entry) {
 	return hit ?? FALLBACK;
 }
 
-/** 一次 `model_list` 的结果缓存（目录很短命，30 秒足够）。 */
+/** 一次 `model_list` 的结果缓存：合并并发请求，daemon 短暂重启时保留旧缓存不闪空。 */
 class ModelDirectory {
-	constructor(config) {
-		this.config = config;
+	constructor() {
 		this.cache = null;
 		this.loadedAt = 0;
+		this.inflight = null;
+		this.signature = "";
 	}
 
-	async models({ maxAgeMs = 30_000 } = {}) {
+	static computeSignature(models) {
+		return models
+			.map((m) => `${m?.name ?? ""}|${m?.label ?? ""}|${m?.base_url ?? ""}|${m?.vision === true ? 1 : 0}`)
+			.sort()
+			.join("\n");
+	}
+
+	async models({ maxAgeMs = 30_000, allowStale = true } = {}) {
 		if (this.cache !== null && Date.now() - this.loadedAt < maxAgeMs) return this.cache;
-		const link = await MbotLink.open(this.config.socket, { timeoutMs: 5_000 });
-		try {
-			await authenticateDsh(link, { clientId: "dsh:catalog", config: this.config, timeoutMs: 8_000 });
-			const result = await link.request("model_list", { client_id: "dsh:catalog" }, { timeoutMs: 8_000 });
-			const models = Array.isArray(result?.models) ? result.models : [];
-			if (models.length > 0) {
-				this.cache = models;
-				this.loadedAt = Date.now();
+		if (this.inflight !== null) return this.inflight;
+		const fetchPromise = (async () => {
+			const config = labConfig();
+			if (config.canned) return this.cache ?? [];
+			const link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
+			try {
+				await authenticateDsh(link, { clientId: "dsh:catalog", config, timeoutMs: 8_000 });
+				const result = await link.request("model_list", { client_id: "dsh:catalog" }, { timeoutMs: 8_000 });
+				const models = Array.isArray(result?.models) ? result.models : [];
+				if (models.length > 0) {
+					this.cache = models;
+					this.loadedAt = Date.now();
+					this.signature = ModelDirectory.computeSignature(models);
+					return models;
+				}
+				return allowStale && this.cache !== null ? this.cache : models;
+			} finally {
+				link.close();
 			}
-			return models;
+		})();
+		this.inflight = fetchPromise;
+		try {
+			return await fetchPromise;
+		} catch (error) {
+			if (allowStale && this.cache !== null) return this.cache;
+			throw error;
 		} finally {
-			link.close();
+			if (this.inflight === fetchPromise) this.inflight = null;
 		}
 	}
 }
@@ -174,13 +198,61 @@ function trace(message) {
 	}
 }
 
+function notifyAdaptersUpdated(ctx) {
+	try {
+		if (typeof ctx.llm?.emitAdaptersUpdated === "function") {
+			ctx.llm.emitAdaptersUpdated();
+		} else {
+			ctx.emit("llm/adapters-updated");
+		}
+	} catch (error) {
+		trace(`广播 llm/adapters-updated 失败：${String(error?.message || error)}`);
+	}
+}
+
 export function apply(ctx) {
 	try {
 		trace(`apply 进入 · llm=${typeof ctx.llm}`);
-		const adapter = new MbotAdapter(new ModelDirectory(labConfig()));
+		const directory = new ModelDirectory();
+		const adapter = new MbotAdapter(directory);
 		/* 同步注册：cordis 不等 async apply，注册晚了前端目录就是空的。 */
 		ctx.llm.registerAdapter(Object.keys(PROVIDER_NAMES), adapter);
 		trace(`已注册 ${Object.keys(PROVIDER_NAMES).join(",")}`);
+
+		/* 启动期 daemon 可能尚未就绪（或运行时执行了 /model add / reload）：
+		 * 首次拉到非空目录或目录发生变化时，主动推送 `llm/adapters-updated` 通知浏览器刷新模型选择器。 */
+		ctx.effect(() => {
+			let disposed = false;
+			let timer = null;
+			let announcedSig = "";
+			const schedule = (ms) => {
+				if (disposed) return;
+				timer = setTimeout(() => {
+					void probe();
+				}, ms);
+				timer.unref?.();
+			};
+			const probe = async () => {
+				if (disposed) return;
+				try {
+					const models = await directory.models({ maxAgeMs: 0, allowStale: false });
+					const sig = directory.signature;
+					if (models.length > 0 && sig && sig !== announcedSig) {
+						announcedSig = sig;
+						notifyAdaptersUpdated(ctx);
+						trace(`目录就绪/更新：${models.length} 个模型，已通知前端刷新`);
+					}
+					schedule(models.length > 0 ? 60_000 : 2_500);
+				} catch {
+					schedule(announcedSig ? 30_000 : 2_500);
+				}
+			};
+			schedule(500);
+			return () => {
+				disposed = true;
+				if (timer !== null) clearTimeout(timer);
+			};
+		}, "lab-mbot-provider: daemon 目录就绪监听与自动刷新");
 	} catch (error) {
 		trace(`注册失败：${error && error.stack ? error.stack : error}`);
 		throw error;

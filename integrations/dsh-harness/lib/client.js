@@ -70,6 +70,9 @@ window.__ModuleLoader__.load({
 		const react = require("react");
 		const React = react;
 		const jsxRuntime = require("react/jsx-runtime");
+		const useEffectSafe = typeof react.useEffect === "function" ? react.useEffect : () => {};
+		const useRefSafe = typeof react.useRef === "function" ? react.useRef : (initial) => ({ current: initial });
+		let notifyWorkspaceSwitched = null;
 
 		/**
 		 * 手机端抽屉：窄屏且侧栏被展开时给 body 加 lab-drawer-open，
@@ -190,11 +193,17 @@ window.__ModuleLoader__.load({
 	--mbot-logo-foam: #d6b89c;
 	--mbot-logo-crema: #b46d34;
 	--mbot-logo-espresso: #18181b;
+	--mbot-ws-bg: rgba(180, 109, 52, 0.09);
+	--mbot-ws-border: rgba(180, 109, 52, 0.28);
+	--mbot-ws-fg: #8c5122;
 }
 body[data-ds-dark-theme] {
 	--mbot-logo-foam: #f4f4f5;
 	--mbot-logo-crema: #d49762;
 	--mbot-logo-espresso: #525866;
+	--mbot-ws-bg: rgba(212, 151, 98, 0.12);
+	--mbot-ws-border: rgba(212, 151, 98, 0.30);
+	--mbot-ws-fg: #deb184;
 }
 [data-slot="sidebar.brand.mark"] > svg:not(.macchiato-mark),
 [data-slot="conversation.hero.brand.mark"] > svg:not(.macchiato-mark) { display: none !important; }
@@ -236,6 +245,118 @@ body[data-ds-dark-theme] {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+/* ── 会话工作区 Tag（侧栏远程胶囊 + 顶部对话标题栏标签，不拼接到标题文本里） ── */
+[class*="_crumbCurrent"] {
+	max-width: min(460px, 48vw);
+}
+[class*="_sessionRow"][data-mbot-ws] > [class*="_scheduleIndicator"],
+[class*="_sessionRow"][data-mbot-ws] > [class*="_time"],
+[class*="_sessionRow"][data-mbot-ws] > [class*="_rowActions"] {
+	order: 2;
+}
+[class*="_sessionRow"][data-mbot-ws]:not([class*="_dropAfter"])::after {
+	content: attr(data-mbot-ws);
+	order: 1;
+	flex: none;
+	box-sizing: border-box;
+	display: inline-block;
+	height: 17px;
+	max-width: 68px;
+	padding: 0 5px;
+	margin-right: 6px;
+	border-radius: 4px;
+	border: 0.5px solid var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 10px;
+	font-weight: 500;
+	line-height: 16px;
+	letter-spacing: -0.01em;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+[class*="_sessionRow"][data-mbot-ws][data-mbot-ws-offline="true"]:not([class*="_dropAfter"])::after {
+	border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	opacity: 0.8;
+}
+[class*="_hoverTitle"][data-mbot-ws]::after {
+	content: attr(data-mbot-ws);
+	display: inline-block;
+	box-sizing: border-box;
+	margin-left: 6px;
+	padding: 0 5px;
+	height: 17px;
+	line-height: 16px;
+	vertical-align: 1px;
+	border-radius: 4px;
+	border: 0.5px solid rgba(212, 151, 98, 0.38);
+	background: rgba(212, 151, 98, 0.18);
+	color: #e6ba8e;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 10.5px;
+	font-weight: 500;
+	letter-spacing: -0.01em;
+	white-space: nowrap;
+}
+.mbot-ws-header-tag {
+	box-sizing: border-box;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	height: 22px;
+	max-width: 180px;
+	padding: 0 8px 0 6px;
+	border-radius: 6px;
+	border: 0.5px solid var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-size: 11.5px;
+	font-weight: 500;
+	line-height: 1;
+	white-space: nowrap;
+	user-select: none;
+	cursor: default;
+}
+.mbot-ws-header-tag > svg {
+	flex: none;
+	opacity: 0.88;
+}
+.mbot-ws-header-tag[data-kind="remote"] .mbot-ws-header-name {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 11px;
+	letter-spacing: -0.01em;
+}
+.mbot-ws-header-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.mbot-ws-header-state {
+	flex: none;
+	font-size: 10px;
+	opacity: 0.78;
+}
+.mbot-ws-header-tag[data-offline="true"] {
+	border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+}
+.mbot-ws-header-tag[data-kind="local"] {
+	border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font-weight: 400;
+}
+@media (max-width: 640px) {
+	[class*="_crumbCurrent"] { max-width: 44vw; }
+	.mbot-ws-header-tag { max-width: 112px; padding: 0 6px 0 5px; gap: 4px; }
+	.mbot-ws-header-tag[data-kind="local"] { display: none; }
 }
 .macchiato-mark { display: block; flex: none; }
 .macchiato-brand { display: inline-flex; align-items: center; color: inherit; }
@@ -513,12 +634,544 @@ body[data-ds-dark-theme] {
 		}
 
 
+		/** 将服务端返回的工作区信息归一为头部/侧栏 tag 展示模型。 */
+		function deriveWorkspaceTagView(info) {
+			if (!info || typeof info !== "object") return null;
+			const mode = String(info.mode || "").trim();
+			const login = String(info.login || "").trim();
+			const root = String(info.root || "").trim();
+			if (mode === "remote" && login) {
+				const offline = info.online === false;
+				const loc = root ? `${login}:${root}` : login;
+				return {
+					kind: "remote",
+					label: login,
+					offline,
+					root,
+					title: `远程工作区：${loc}${offline ? "（离线）" : ""}`,
+				};
+			}
+			if (mode === "local") {
+				return {
+					kind: "local",
+					label: "云端",
+					offline: false,
+					root,
+					title: root ? `云端工作区：${root}` : "云端工作区",
+				};
+			}
+			return null;
+		}
+
+		/**
+		 * 只读反查侧栏 `sessionRow` DOM 对应的 `sessionId`：
+		 * 优先沿 React fiber 读取 `SessionNodeItem` 的 `node.id`（重名、分组、拖拽、搜索均精确），
+		 * 缺失时回退到无歧义的标题索引。
+		 */
+		function resolveSidebarRowSessionId(rowEl, titleIndex) {
+			if (!rowEl || typeof rowEl !== "object") return "";
+			try {
+				const keys = Object.keys(rowEl);
+				const fiberKey = keys.find(
+					(k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
+				);
+				if (fiberKey) {
+					let cur = rowEl[fiberKey];
+					for (let hops = 0; hops < 14 && cur; hops += 1) {
+						const props = cur.memoizedProps;
+						const candidate = props?.node?.id ?? props?.result?.id;
+						if (typeof candidate === "string" && candidate.startsWith("session-")) {
+							return candidate;
+						}
+						cur = cur.return;
+					}
+				}
+			} catch {
+				/* ignore fiber inspection errors */
+			}
+			if (titleIndex && typeof titleIndex.get === "function") {
+				const titleEl = rowEl.querySelector?.('[class*="_title"]');
+				const raw = String(titleEl?.textContent || "").trim();
+				if (raw) {
+					const matched = titleIndex.get(raw);
+					if (typeof matched === "string" && matched) return matched;
+				}
+			}
+			return "";
+		}
+
+		function normalizeWorkspaceEntry(raw) {
+			if (!raw || typeof raw !== "object") return null;
+			const mode = String(raw.mode || "").trim();
+			const login = String(raw.login || "").trim();
+			const root = String(raw.root || "").trim();
+			if (mode === "remote" && login) {
+				const online = typeof raw.online === "boolean" ? raw.online : null;
+				return { mode: "remote", login, root, online };
+			}
+			if (mode === "local") {
+				return { mode: "local", login: "", root, online: true };
+			}
+			return null;
+		}
+
+		function workspaceEntryEqual(a, b) {
+			if (a === b) return true;
+			if (!a || !b) return false;
+			return a.mode === b.mode && a.login === b.login && a.root === b.root && a.online === b.online;
+		}
+
+		/** 共享轻量工作区元数据 store（供侧栏远程胶囊、HoverCard 与顶部对话标题栏标签共用）。 */
+		function createWorkspaceTagStore(ctx) {
+			const bySession = new Map();
+			const probedAt = new Map();
+			const listeners = new Set();
+			let inflightAll = null;
+			let lastAllAt = 0;
+			let disposed = false;
+			const switchTimers = new Set();
+
+			const emit = () => {
+				for (const fn of Array.from(listeners)) {
+					try {
+						fn();
+					} catch {
+						/* ignore listener errors */
+					}
+				}
+			};
+
+			const merge = (sid, raw) => {
+				const id = String(sid || "").trim();
+				if (!id || disposed) return false;
+				const next = normalizeWorkspaceEntry(raw);
+				const prev = bySession.get(id) ?? null;
+				if (!next) {
+					if (raw && raw.mode === "none" && prev !== null) {
+						bySession.delete(id);
+						emit();
+						return true;
+					}
+					return false;
+				}
+				const merged =
+					next.mode === "remote" &&
+					prev?.mode === "remote" &&
+					prev.login === next.login
+						? {
+								mode: "remote",
+								login: next.login,
+								root: next.root || prev.root,
+								online: next.online !== null ? next.online : prev.online,
+							}
+						: next.mode === "local" && prev?.mode === "local"
+							? { mode: "local", login: "", root: next.root || prev.root, online: true }
+							: next;
+				if (workspaceEntryEqual(prev, merged)) return false;
+				bySession.set(id, merged);
+				emit();
+				return true;
+			};
+
+			const refreshAll = async ({ force = false } = {}) => {
+				if (disposed || typeof fetch !== "function") return;
+				if (!force && Date.now() - lastAllAt < 2_500) return;
+				if (inflightAll) return inflightAll;
+				inflightAll = (async () => {
+					try {
+						const resp = await fetch("/mbot-auth/session-workspaces", {
+							credentials: "same-origin",
+							cache: "no-store",
+						});
+						if (!resp.ok || disposed) return;
+						const data = await resp.json();
+						const map = data?.sessions;
+						if (!map || typeof map !== "object") return;
+						lastAllAt = Date.now();
+						let changed = false;
+						const seen = new Set();
+						for (const [sid, raw] of Object.entries(map)) {
+							const id = String(sid || "").trim();
+							if (!id) continue;
+							seen.add(id);
+							const next = normalizeWorkspaceEntry(raw);
+							const prev = bySession.get(id) ?? null;
+							if (!next) {
+								if (prev !== null) {
+									bySession.delete(id);
+									changed = true;
+								}
+								continue;
+							}
+							const merged =
+								next.mode === "remote" && prev?.mode === "remote" && prev.login === next.login
+									? {
+											mode: "remote",
+											login: next.login,
+											root: next.root || prev.root,
+											online: next.online !== null ? next.online : prev.online,
+										}
+									: next.mode === "local" && prev?.mode === "local"
+										? { mode: "local", login: "", root: next.root || prev.root, online: true }
+										: next;
+							if (!workspaceEntryEqual(prev, merged)) {
+								bySession.set(id, merged);
+								changed = true;
+							}
+						}
+						for (const existingId of Array.from(bySession.keys())) {
+							if (!seen.has(existingId)) {
+								bySession.delete(existingId);
+								changed = true;
+							}
+						}
+						if (changed) emit();
+					} catch {
+						/* ignore transient network hiccup */
+					} finally {
+						inflightAll = null;
+					}
+				})();
+				return inflightAll;
+			};
+
+			const refreshOne = async (sid, { force = false } = {}) => {
+				const id = String(sid || "").trim();
+				if (!id || disposed || typeof fetch !== "function") return;
+				const last = probedAt.get(id) ?? 0;
+				if (!force && Date.now() - last < 30_000) return;
+				probedAt.set(id, Date.now());
+				try {
+					const qs = `sessionId=${encodeURIComponent(id)}${force ? "&refresh=1" : ""}`;
+					const resp = await fetch(`/mbot-auth/workspace-root?${qs}`, {
+						credentials: "same-origin",
+						cache: "no-store",
+					});
+					if (!resp.ok || disposed) return;
+					const data = await resp.json();
+					merge(id, data);
+				} catch {
+					/* ignore transient network hiccup */
+				}
+			};
+
+			const currentSessionId = () => {
+				try {
+					const cur = ctx.sessions?.list?.getSnapshot?.()?.current;
+					if (typeof cur === "string" && cur.trim()) return cur.trim();
+				} catch {
+					/* ignore */
+				}
+				return "";
+			};
+
+			const scheduleAfterSwitch = () => {
+				if (disposed) return;
+				for (const delay of [400, 1_800]) {
+					const timer = setTimeout(() => {
+						switchTimers.delete(timer);
+						if (disposed) return;
+						void refreshAll({ force: true });
+						const cur = currentSessionId();
+						if (cur) void refreshOne(cur, { force: true });
+					}, delay);
+					switchTimers.add(timer);
+				}
+			};
+
+			const onVisibility = () => {
+				if (typeof document !== "undefined" && !document.hidden) {
+					void refreshAll({ force: false });
+				}
+			};
+			if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+				document.addEventListener("visibilitychange", onVisibility);
+			}
+
+			const poll = setInterval(() => {
+				if (typeof document !== "undefined" && document.hidden) return;
+				void refreshAll({ force: false });
+			}, 6_000);
+
+			void refreshAll({ force: true });
+
+			return {
+				get(sid) {
+					return bySession.get(String(sid || "").trim()) ?? null;
+				},
+				merge,
+				refreshAll,
+				refreshOne,
+				scheduleAfterSwitch,
+				subscribe(fn) {
+					if (typeof fn !== "function") return () => {};
+					listeners.add(fn);
+					return () => {
+						listeners.delete(fn);
+					};
+				},
+				dispose() {
+					disposed = true;
+					clearInterval(poll);
+					for (const t of switchTimers) clearTimeout(t);
+					switchTimers.clear();
+					if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+						document.removeEventListener("visibilitychange", onVisibility);
+					}
+					listeners.clear();
+				},
+			};
+		}
+
+		/** 顶部对话标题栏 `conversation.session.header.actions` 工作区标签组件。 */
+		function WorkspaceTagGlyph({ kind }) {
+			if (kind === "remote") {
+				return jsxRuntime.jsxs("svg", {
+					width: 12,
+					height: 12,
+					viewBox: "0 0 16 16",
+					fill: "none",
+					"aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("rect", {
+							x: 2.25,
+							y: 3.25,
+							width: 11.5,
+							height: 7.75,
+							rx: 1.5,
+							stroke: "currentColor",
+							strokeWidth: 1.35,
+						}),
+						jsxRuntime.jsx("path", {
+							d: "M1.25 12.75H14.75",
+							stroke: "currentColor",
+							strokeWidth: 1.35,
+							strokeLinecap: "round",
+						}),
+					],
+				});
+			}
+			return jsxRuntime.jsx("svg", {
+				width: 12,
+				height: 12,
+				viewBox: "0 0 16 16",
+				fill: "none",
+				"aria-hidden": true,
+				children: jsxRuntime.jsx("path", {
+					d: "M4.6 12.25H11.6C13.06 12.25 14.25 11.09 14.25 9.65C14.25 8.32 13.23 7.22 11.93 7.07C11.53 5.18 9.86 3.75 7.85 3.75C5.67 3.75 3.88 5.42 3.7 7.56C2.58 7.86 1.75 8.87 1.75 10.08C1.75 11.28 2.72 12.25 3.92 12.25H4.6Z",
+					stroke: "currentColor",
+					strokeWidth: 1.3,
+					strokeLinejoin: "round",
+				}),
+			});
+		}
+
+		/**
+		 * 安装侧栏远程工作区胶囊（`data-mbot-ws` + CSS `::after`，零 React 文本节点改动）
+		 * 以及顶部对话标题栏的工作区标签 slot。
+		 */
+		function installWorkspaceTags(ctx, wsStore) {
+			function MbotWorkspaceHeaderTag({ sessionId }) {
+				const sid = String(sessionId || "").trim();
+				const [, setTick] = react.useState(0);
+				useEffectSafe(() => {
+					const unsub = wsStore.subscribe(() => setTick((n) => n + 1));
+					if (sid) {
+						void wsStore.refreshAll({ force: false });
+						void wsStore.refreshOne(sid, { force: false });
+					}
+					return unsub;
+				}, [sid]);
+				if (!sid) return null;
+				const view = deriveWorkspaceTagView(wsStore.get(sid));
+				if (!view) return null;
+				return jsxRuntime.jsxs("span", {
+					className: "mbot-ws-header-tag",
+					"data-kind": view.kind,
+					"data-offline": view.offline ? "true" : undefined,
+					title: view.title,
+					"aria-label": view.title,
+					children: [
+						jsxRuntime.jsx(WorkspaceTagGlyph, { kind: view.kind }),
+						jsxRuntime.jsx("span", {
+							className: "mbot-ws-header-name",
+							children: view.label,
+						}),
+						view.offline &&
+							jsxRuntime.jsx("span", {
+								className: "mbot-ws-header-state",
+								children: "离线",
+							}),
+					],
+				});
+			}
+
+			ctx.effect(
+				() =>
+					ctx.slots.inject("conversation.session.header.actions", () =>
+						ctx.slots.register(
+							{
+								name: "conversation.session.header.actions",
+								id: "mbot-workspace-tag",
+								order: 5,
+							},
+							MbotWorkspaceHeaderTag,
+						),
+					),
+				"lab-mbot: conversation header workspace tag",
+			);
+
+			ctx.effect(() => {
+				if (typeof document === "undefined" || !document.body) return undefined;
+				let disposed = false;
+				let queued = false;
+				let hoveredRowMeta = null;
+
+				const buildTitleIndex = () => {
+					const index = new Map();
+					const ambiguous = new Set();
+					try {
+						const snap = ctx.sessions?.list?.getSnapshot?.();
+						const byId = snap?.byId;
+						if (!byId || typeof byId !== "object") return index;
+						for (const s of Object.values(byId)) {
+							if (!s || typeof s.id !== "string") continue;
+							const t = String(s.displayTitle || s.title || "").trim();
+							if (!t || ambiguous.has(t)) continue;
+							const existingId = index.get(t);
+							if (!existingId) {
+								index.set(t, s.id);
+							} else {
+								const prevWs = wsStore.get(existingId);
+								const nextWs = wsStore.get(s.id);
+								const sameRemote =
+									(prevWs?.mode === "remote" ? prevWs.login : "") ===
+									(nextWs?.mode === "remote" ? nextWs.login : "");
+								if (!sameRemote) {
+									index.delete(t);
+									ambiguous.add(t);
+								}
+							}
+						}
+					} catch {
+						/* ignore */
+					}
+					return index;
+				};
+
+				const syncHoverCards = () => {
+					const titles = document.querySelectorAll('[class*="_hoverTitle"]');
+					for (const el of titles) {
+						const text = String(el.textContent || "").trim();
+						if (
+							hoveredRowMeta &&
+							hoveredRowMeta.login &&
+							text &&
+							text === hoveredRowMeta.title &&
+							!text.endsWith(` @${hoveredRowMeta.login}`)
+						) {
+							if (el.getAttribute("data-mbot-ws") !== hoveredRowMeta.login) {
+								el.setAttribute("data-mbot-ws", hoveredRowMeta.login);
+							}
+						} else if (el.hasAttribute("data-mbot-ws")) {
+							el.removeAttribute("data-mbot-ws");
+						}
+					}
+				};
+
+				const syncRows = () => {
+					if (disposed) return;
+					const rows = document.querySelectorAll('[class*="_sessionRow"]');
+					const titleIndex = rows.length > 0 ? buildTitleIndex() : null;
+					for (const row of rows) {
+						const sid = resolveSidebarRowSessionId(row, titleIndex);
+						const info = sid ? wsStore.get(sid) : null;
+						const titleText = String(row.querySelector?.('[class*="_title"]')?.textContent || "").trim();
+						if (info?.mode === "remote" && info.login && !titleText.endsWith(` @${info.login}`)) {
+							if (row.getAttribute("data-mbot-ws") !== info.login) {
+								row.setAttribute("data-mbot-ws", info.login);
+							}
+							if (info.online === false) {
+								if (row.getAttribute("data-mbot-ws-offline") !== "true") {
+									row.setAttribute("data-mbot-ws-offline", "true");
+								}
+							} else if (row.hasAttribute("data-mbot-ws-offline")) {
+								row.removeAttribute("data-mbot-ws-offline");
+							}
+						} else {
+							if (row.hasAttribute("data-mbot-ws")) row.removeAttribute("data-mbot-ws");
+							if (row.hasAttribute("data-mbot-ws-offline")) row.removeAttribute("data-mbot-ws-offline");
+						}
+					}
+					syncHoverCards();
+				};
+
+				const schedule = () => {
+					if (queued || disposed) return;
+					queued = true;
+					queueMicrotask(() => {
+						queued = false;
+						syncRows();
+					});
+				};
+
+				const onPointerOver = (event) => {
+					const row = event.target?.closest?.('[class*="_sessionRow"]');
+					if (!row) return;
+					const login = String(row.getAttribute("data-mbot-ws") || "").trim();
+					const title = String(row.querySelector?.('[class*="_title"]')?.textContent || "").trim();
+					hoveredRowMeta = login && title ? { login, title } : null;
+					schedule();
+				};
+
+				const onPointerLeaveSidebar = (event) => {
+					const row = event.target?.closest?.('[class*="_sessionRow"]');
+					if (row && !row.contains(event.relatedTarget)) {
+						/* 保留到下一条 hover 或 popover 关闭后再清理，避免移动到 HoverCard 时闪烁 */
+						schedule();
+					}
+				};
+
+				const observer =
+					typeof MutationObserver === "function" ? new MutationObserver(schedule) : null;
+				observer?.observe(document.body, { childList: true, subtree: true });
+				document.addEventListener("pointerover", onPointerOver, true);
+				document.addEventListener("pointerout", onPointerLeaveSidebar, true);
+				const unsubWs = wsStore.subscribe(schedule);
+				let unsubSessions = null;
+				if (typeof ctx.sessions?.list?.subscribe === "function") {
+					let lastSid = "";
+					unsubSessions = ctx.sessions.list.subscribe(() => {
+						schedule();
+						try {
+							const cur = String(ctx.sessions.list.getSnapshot?.()?.current || "").trim();
+							if (cur && cur !== lastSid) {
+								lastSid = cur;
+								void wsStore.refreshAll({ force: false });
+							}
+						} catch {
+							/* ignore */
+						}
+					});
+				}
+				syncRows();
+				return () => {
+					disposed = true;
+					observer?.disconnect();
+					document.removeEventListener("pointerover", onPointerOver, true);
+					document.removeEventListener("pointerout", onPointerLeaveSidebar, true);
+					unsubWs();
+					if (typeof unsubSessions === "function") unsubSessions();
+				};
+			}, "lab-mbot: sidebar session workspace tags");
+		}
+
 		/**
 		 * 将右侧「工作区文件」顶部路径栏显示替换为当前 Thread 真实工作区（如 `macbook:/Users/osc7`、
 		 * `sii:/...` 或 `/home/m_principal_...`）。仅写 `data-mbot-root` 属性配合 CSS `::before`，
 		 * 不改任何 React 托管的 DOM 文本节点。
 		 */
-		function installWorkspaceRootLabel(ctx) {
+		function installWorkspaceRootLabel(ctx, wsStore) {
 			const HEADER_SEL = '[data-files-root] div[data-files-path]:not([data-files-entry])';
 			const sessions = ctx.sessions;
 			const cache = new Map();
@@ -578,6 +1231,7 @@ body[data-ds-dark-theme] {
 					});
 					if (!resp.ok || disposed || seq !== reqSeq) return;
 					const data = await resp.json();
+					wsStore?.merge?.(sid, data);
 					const display = typeof data?.display === "string" ? data.display.trim() : "";
 					cache.set(sid, { at: Date.now(), display });
 					const liveHeader = document.querySelector(HEADER_SEL);
@@ -604,7 +1258,10 @@ body[data-ds-dark-theme] {
 
 			const onReloadClick = (event) => {
 				const btn = event.target?.closest?.("[data-files-reload]");
-				if (btn) void sync({ force: true, allowAutoReload: false });
+				if (btn) {
+					void sync({ force: true, allowAutoReload: false });
+					void wsStore?.refreshAll?.({ force: true });
+				}
 			};
 			document.addEventListener("click", onReloadClick, true);
 
@@ -1597,6 +2254,14 @@ body[data-ds-dark-theme] {
 		function MbotToolCard({ toolName, block, openFile, inspect }) {
 			const [expanded, setExpanded] = react.useState(false);
 			const model = react.useMemo(() => deriveMbotToolModel(toolName, block), [toolName, block]);
+			const prevStateRef = useRefSafe(model.state);
+			useEffectSafe(() => {
+				const prev = prevStateRef.current;
+				prevStateRef.current = model.state;
+				if (model.effectiveName === "switch_workspace" && prev === "running" && model.state !== "running") {
+					notifyWorkspaceSwitched?.();
+				}
+			}, [model.effectiveName, model.state]);
 			const open = expanded && model.expandable;
 			const sections = react.useMemo(() => (open ? buildExpandedSections(model) : []), [open, model]);
 			const wireTitle = model.wrappedViaCallTool
@@ -1845,9 +2510,19 @@ body[data-ds-dark-theme] {
 			installCompactToolCalls(ctx);
 			installChatFileMentions(ctx);
 			installDefaultSessionNavigation(ctx);
+			const wsStore = createWorkspaceTagStore(ctx);
+			notifyWorkspaceSwitched = () => wsStore.scheduleAfterSwitch();
+			ctx.effect(
+				() => () => {
+					notifyWorkspaceSwitched = null;
+					wsStore.dispose();
+				},
+				"lab-mbot: workspace tag store lifecycle",
+			);
+			installWorkspaceTags(ctx, wsStore);
 			ctx.effect(() => {
 				try {
-					return installWorkspaceRootLabel(ctx);
+					return installWorkspaceRootLabel(ctx, wsStore);
 				} catch {
 					return undefined;
 				}
@@ -1856,6 +2531,8 @@ body[data-ds-dark-theme] {
 
 		exports._deriveMbotToolModel = deriveMbotToolModel;
 		exports._buildExpandedSections = buildExpandedSections;
+		exports._deriveWorkspaceTagView = deriveWorkspaceTagView;
+		exports._resolveSidebarRowSessionId = resolveSidebarRowSessionId;
 
 		exports.apply = apply;
 		exports.inject = inject;

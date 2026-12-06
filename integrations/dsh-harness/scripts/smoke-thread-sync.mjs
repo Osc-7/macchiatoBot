@@ -16,7 +16,7 @@ try {
 		buildMirrorTurnEvents,
 		dshPresetToMode,
 		extractRemoteLogin,
-		formatDisplayTitle,
+		extractRemotePath,
 		isPlaceholderTitle,
 		maxTurnNumberInEvents,
 		modeToDshPreset,
@@ -50,15 +50,15 @@ try {
 	assert.equal(isPlaceholderTitle("主对话"), false);
 	assert.equal(isPlaceholderTitle("暑研面试跟进"), false);
 
-	/* 2. Dynamic @<machine> formatting & idempotency */
+	/* 2. Remote workspace metadata extraction (titles stay clean; badges render as UI tags) */
 	assert.equal(extractRemoteLogin(null), "");
 	assert.equal(extractRemoteLogin({ login: "macbook" }), "macbook");
-	assert.equal(formatDisplayTitle("飞书", { login: "macbook" }), "飞书 @macbook");
-	assert.equal(formatDisplayTitle("飞书 @macbook", { login: "macbook" }), "飞书 @macbook");
-	assert.equal(formatDisplayTitle("飞书", null), "飞书");
-	assert.equal(formatDisplayTitle("飞书", {}), "飞书");
+	assert.equal(extractRemotePath(null), "");
+	assert.equal(extractRemotePath({ resolved_path: "/Users/osc7", requested_path: "~" }), "/Users/osc7");
+	assert.equal(extractRemotePath({ requested_path: "/srv/work" }), "/srv/work");
+	assert.equal(extractRemotePath({ path: "/tmp/demo" }), "/tmp/demo");
 
-	/* 3. Badge stripping on manual rename (keeps unrelated @mentions intact) */
+	/* 3. Legacy @<login> stripping on manual rename (keeps unrelated @mentions intact; displayTitle stays clean) */
 	assert.equal(stripDisplayBadge("论文讨论 @macbook", "macbook"), "论文讨论");
 	assert.equal(stripDisplayBadge("联系 @alice", "macbook"), "联系 @alice");
 	assert.equal(stripDisplayBadge("@macbook", "macbook"), "@macbook");
@@ -71,7 +71,7 @@ try {
 	);
 	assert.deepEqual(onRemote, {
 		cleanTitle: "暑研跟进",
-		displayTitle: "暑研跟进 @macbook",
+		displayTitle: "暑研跟进",
 		activeLogin: "macbook",
 	});
 
@@ -82,7 +82,7 @@ try {
 	);
 	assert.deepEqual(onRemoteUserRemovedBadge, {
 		cleanTitle: "暑研跟进",
-		displayTitle: "暑研跟进 @macbook",
+		displayTitle: "暑研跟进",
 		activeLogin: "macbook",
 	});
 
@@ -97,14 +97,14 @@ try {
 		activeLogin: "",
 	});
 
-	/* 4. Avoid flashing ugly dsh-<hex> while small model auto-naming is pending */
+	/* 4. Avoid flashing ugly dsh-<hex> while small model auto-naming is pending, and migrate legacy @<login> */
 	assert.equal(
 		chooseSyncedDisplayTitle({
 			daemonBaseTitle: "dsh-c84fa03942b3",
 			remoteLogin: "macbook",
 			currentDshTitle: "hello",
 		}),
-		"hello @macbook",
+		"hello",
 	);
 	assert.equal(
 		chooseSyncedDisplayTitle({
@@ -119,9 +119,10 @@ try {
 		chooseSyncedDisplayTitle({
 			daemonBaseTitle: "暑研面试跟进",
 			remoteLogin: "macbook",
-			currentDshTitle: "hello",
+			currentDshTitle: "暑研面试跟进 @macbook",
+			knownLogins: ["macbook"],
 		}),
-		"暑研面试跟进 @macbook",
+		"暑研面试跟进",
 	);
 	assert.equal(
 		chooseSyncedDisplayTitle({

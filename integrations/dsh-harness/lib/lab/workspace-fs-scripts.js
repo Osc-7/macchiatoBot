@@ -266,3 +266,75 @@ export function parseJsonResult(stdout) {
 	}
 	throw new Error(`工作区命令未返回有效 JSON：${String(stdout ?? "").slice(0, 160)}`);
 }
+
+/**
+ * 纯函数：合并 `lab-mbot-threads.json`、未过期的 `WORKSPACE_CACHE` 与本地 `/machine` 绑定，
+ * 按 `activePrincipal` 严格隔离，返回 `{ [sessionId]: { mode, login, root, online } }`。
+ */
+export function collectSessionWorkspaces({
+	pinned = {},
+	activePrincipal = "",
+	cache = null,
+	ttlMs = 30_000,
+	bindings = {},
+	resolveBinding = null,
+	nowMs = Date.now(),
+} = {}) {
+	const out = {};
+	const principal = String(activePrincipal || "").trim();
+	if (pinned && typeof pinned === "object") {
+		for (const [sid, entry] of Object.entries(pinned)) {
+			if (!sid || !entry || typeof entry !== "object") continue;
+			const ownerRef = String(entry.ownerRef || "").trim();
+			if (principal && ownerRef && ownerRef !== principal) continue;
+			const login = String(entry.lastRemoteLogin || "").trim();
+			const root = String(entry.lastRemotePath || "").trim();
+			out[sid] = login
+				? { mode: "remote", login, root, online: null }
+				: { mode: "local", login: "", root: "", online: true };
+		}
+	}
+	if (cache && typeof cache.entries === "function") {
+		for (const [sid, hit] of cache.entries()) {
+			if (!hit || nowMs - hit.at >= ttlMs || !hit.value) continue;
+			if (!(sid in out) && principal) continue;
+			const v = hit.value;
+			if (v.mode === "remote" && v.login) {
+				out[sid] = {
+					mode: "remote",
+					login: String(v.login),
+					root: String(v.root || out[sid]?.root || ""),
+					online: v.online !== false,
+				};
+			} else if (v.mode === "local") {
+				out[sid] = {
+					mode: "local",
+					login: "",
+					root: String(v.root || ""),
+					online: true,
+				};
+			}
+		}
+	}
+	if (bindings && typeof bindings === "object" && typeof resolveBinding === "function") {
+		for (const sid of Object.keys(bindings)) {
+			if (!sid) continue;
+			try {
+				const selection = resolveBinding(sid);
+				if (selection?.login) {
+					const login = String(selection.login).trim();
+					if (!login) continue;
+					out[sid] = {
+						mode: "remote",
+						login,
+						root: String(selection.root || "~"),
+						online: out[sid]?.login === login ? out[sid].online : null,
+					};
+				}
+			} catch {
+				/* ignore malformed local binding */
+			}
+		}
+	}
+	return out;
+}

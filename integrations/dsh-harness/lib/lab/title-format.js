@@ -29,6 +29,16 @@ export function extractRemoteLogin(remoteWorkspace) {
 	return login;
 }
 
+/** Extract clean remote root path from daemon `remote_workspace` metadata, or `""`. */
+export function extractRemotePath(remoteWorkspace) {
+	if (!remoteWorkspace || typeof remoteWorkspace !== "object") return "";
+	for (const key of ["resolved_path", "requested_path", "path"]) {
+		const raw = remoteWorkspace[key];
+		if (typeof raw === "string" && raw.trim()) return raw.trim();
+	}
+	return "";
+}
+
 /** Whether a Thread title is empty or an auto-generated placeholder (awaiting small-model naming). */
 export function isPlaceholderTitle(title) {
 	const clean = String(title ?? "").trim();
@@ -57,14 +67,6 @@ export function stripDisplayBadge(rawTitle, knownLogins = [], { stripAny = false
 		if (stripped) return stripped;
 	}
 	return clean;
-}
-
-/** Format the dynamic DSH sidebar title: `"<baseTitle> @<login>"` when remote, else `"<baseTitle>"`. */
-export function formatDisplayTitle(baseTitle, remoteWorkspace) {
-	const login = extractRemoteLogin(remoteWorkspace);
-	const clean = stripDisplayBadge(baseTitle, login ? [login] : []);
-	if (!clean) return "";
-	return login ? `${clean} @${login}` : clean;
 }
 
 /** Map daemon approval mode (`ask` / `auto` / `yolo`) ↔ DSH permission preset key. */

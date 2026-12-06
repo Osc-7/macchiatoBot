@@ -782,6 +782,29 @@ export function apply(ctx) {
 						return;
 					}
 
+					if (req.method === "GET" && sub === "session-workspaces") {
+						const probeRes = {
+							writeHead() {},
+							end() {},
+						};
+						if (!origAuthorizeIndex(req, probeRes)) {
+							sendJson(res, 401, { ok: false, error: "unauthorized" });
+							return;
+						}
+						try {
+							const mod = await import("./workspace-files.js");
+							const sessions = mod.listSessionWorkspaces();
+							sendJson(res, 200, { ok: true, sessions });
+						} catch (error) {
+							sendJson(res, 200, {
+								ok: false,
+								sessions: {},
+								error: String(error?.message || error),
+							});
+						}
+						return;
+					}
+
 					if (req.method === "GET" && sub === "workspace-root") {
 						const probeRes = {
 							writeHead() {},

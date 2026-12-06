@@ -8,13 +8,13 @@
  *      the sidebar sorts purely by `updated_at` descending with zero frontend grouping/prefixes.
  *   2. Incremental message mirroring (`thread_history` with `after_seq`) pulls newly committed
  *      cross-channel messages into existing DSH sessions without duplicating DSH-initiated turns.
- *   3. Dynamic display-only remote workspace badge: renders `"<title> @<login>"` in DSH's native
- *      `session/title` projection ONLY while `thread.remote_workspace.login` is active, and strips
- *      it cleanly back to `"<title>"` the moment the Thread switches back to local. Daemon's
- *      SQLite `threads.title` always stays clean (no `@<machine>` persisted).
+ *   3. Clean Thread titles + live remote workspace metadata: DSH `session/title` always holds the
+ *      clean base title (no trailing `@<login>` baked into text); `lastRemoteLogin` / `lastRemotePath`
+ *      are synced into `lab-mbot-threads.json` so the frontend renders crisp workspace tags in the
+ *      sidebar and conversation header without truncating machine names.
  *   4. Manual rename interception: wraps `ctx.sessionTitle.rename` so renaming in the DSH sidebar
- *      strips any display-only trailing ` @<login>` suffix, calls daemon `thread_rename` (which
- *      sets `meta.title_locked = true`), and re-applies the live badge locally without echo loops.
+ *      strips any legacy trailing ` @<login>` suffix, calls daemon `thread_rename` (which sets
+ *      `meta.title_locked = true`), and keeps the clean title locally without echo loops.
  */
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -35,7 +35,7 @@ import {
 	buildMirrorTurnEvents,
 	dshPresetToMode,
 	extractRemoteLogin,
-	formatDisplayTitle,
+	extractRemotePath,
 	isPlaceholderTitle,
 	maxTurnNumberInEvents,
 	modeToDshPreset,
@@ -91,13 +91,13 @@ export function resolveManualRename(rawTitle, entry, nowMs = Date.now()) {
 	if (activeLogin) known.push(activeLogin);
 	if (recentLogin && recentLogin !== activeLogin) known.push(recentLogin);
 	const cleanTitle = stripDisplayBadge(rawTitle, known) || String(rawTitle ?? "").trim();
-	const displayTitle = formatDisplayTitle(cleanTitle, activeLogin ? { login: activeLogin } : null);
-	return { cleanTitle, displayTitle, activeLogin };
+	return { cleanTitle, displayTitle: cleanTitle, activeLogin };
 }
 
 /**
- * Choose the DSH display title for an existing mirrored session without flashing
+ * Choose the clean DSH display title for an existing mirrored session without flashing
  * ugly `dsh-<hex>` placeholders during the brief window before daemon auto-naming finishes.
+ * Strips any legacy trailing ` @<login>` suffix so remote workspace renders purely as a UI tag.
  */
 export function chooseSyncedDisplayTitle({
 	daemonBaseTitle,
@@ -105,16 +105,12 @@ export function chooseSyncedDisplayTitle({
 	currentDshTitle = "",
 	knownLogins = [],
 }) {
-	const cleanDaemon = String(daemonBaseTitle ?? "").trim();
-	const cleanCurrentBase = stripDisplayBadge(currentDshTitle, [
-		...(Array.isArray(knownLogins) ? knownLogins : []),
-		remoteLogin,
-	]);
-	const effectiveBase =
-		isPlaceholderTitle(cleanDaemon) && cleanCurrentBase && !isPlaceholderTitle(cleanCurrentBase)
-			? cleanCurrentBase
-			: cleanDaemon;
-	return formatDisplayTitle(effectiveBase, remoteLogin ? { login: remoteLogin } : null);
+	const logins = [...(Array.isArray(knownLogins) ? knownLogins : []), remoteLogin];
+	const cleanDaemon = stripDisplayBadge(daemonBaseTitle, logins);
+	const cleanCurrentBase = stripDisplayBadge(currentDshTitle, logins);
+	return isPlaceholderTitle(cleanDaemon) && cleanCurrentBase && !isPlaceholderTitle(cleanCurrentBase)
+		? cleanCurrentBase
+		: cleanDaemon;
 }
 
 /**
@@ -407,7 +403,8 @@ export function apply(ctx) {
 		const headSeq = Math.max(0, Number(thread.head_seq ?? 0) || 0);
 		const baseTitle = String(thread.title ?? "").trim() || tid;
 		const remoteLogin = extractRemoteLogin(thread.remote_workspace);
-		const desiredDisplay = formatDisplayTitle(baseTitle, remoteLogin ? { login: remoteLogin } : null) || baseTitle;
+		const remotePath = extractRemotePath(thread.remote_workspace);
+		const desiredDisplay = stripDisplayBadge(baseTitle, remoteLogin ? [remoteLogin] : []) || baseTitle;
 		const threadUpdatedMs = parseDaemonTimestampMs(thread.updated_at, Date.now());
 		const threadCreatedMs = parseDaemonTimestampMs(thread.created_at, threadUpdatedMs);
 
@@ -482,6 +479,7 @@ export function apply(ctx) {
 			lastBaseTitle: baseTitle,
 			lastDisplayTitle: desiredDisplay,
 			lastRemoteLogin: remoteLogin,
+			lastRemotePath: remotePath,
 			lastEffectiveMode: effectiveMode,
 			...(remoteLogin ? { recentRemoteLogin: remoteLogin, recentRemoteAt: Date.now() } : {}),
 		});
@@ -541,6 +539,7 @@ export function apply(ctx) {
 		const headSeq = Math.max(0, Number(thread.head_seq ?? 0) || 0);
 		const daemonBaseTitle = String(thread.title ?? "").trim() || tid;
 		const remoteLogin = extractRemoteLogin(thread.remote_workspace);
+		const remotePath = extractRemotePath(thread.remote_workspace);
 		const threadUpdatedMs = parseDaemonTimestampMs(thread.updated_at, Date.now());
 		const turnRunning = isDshTurnActive(sessionId) || ctx.agents.get(sessionId)?.status === "running";
 
@@ -650,9 +649,16 @@ export function apply(ctx) {
 		if (entry.lastBaseTitle !== effectiveDaemonBase) {
 			metaPatch.lastBaseTitle = effectiveDaemonBase;
 		}
+		const remoteChanged =
+			(entry.lastRemoteLogin ?? "") !== remoteLogin || (entry.lastRemotePath ?? "") !== remotePath;
 		if ((entry.lastRemoteLogin ?? "") !== remoteLogin) {
 			metaPatch.lastRemoteLogin = remoteLogin;
-			/* 远程/本机工作区切换时立刻清掉 workspace-files 缓存与旧通道。 */
+		}
+		if ((entry.lastRemotePath ?? "") !== remotePath) {
+			metaPatch.lastRemotePath = remotePath;
+		}
+		if (remoteChanged) {
+			/* 远程/本机工作区或根目录切换时立刻清掉 workspace-files 缓存与旧通道。 */
 			void import("./workspace-files.js")
 				.then((m) => m.invalidateRemoteWorkspaceCache?.(sessionId))
 				.catch(() => {});

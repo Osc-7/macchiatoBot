@@ -11,7 +11,7 @@
  * 注意：不能用 `#private` 字段或依赖 `this` —— cordis 服务代理会把 `this` 换成 shadow 对象。
  */
 import { RemoteError } from "@deepseek-ai/dsh-typert-protocol";
-import { labConfig, mbotIdentity } from "./lab/config.js";
+import { labConfig, mbotIdentity, readDshPrincipalState, readPinnedThreadMap } from "./lab/config.js";
 import { releaseChannel, sessionChannel } from "./lab/remote-fs.js";
 import { MbotLink, authenticateDsh } from "./lab/wire.js";
 import {
@@ -21,12 +21,13 @@ import {
 	buildReadBytesScript,
 	buildReadScript,
 	buildStatScript,
+	collectSessionWorkspaces,
 	computeListRelativePath,
 	parseJsonResult,
 	resolveRelatedTargetPath,
 	resolveWorkspaceTargetPath,
 } from "./lab/workspace-fs-scripts.js";
-import { getBinding, resolveSessionWorkspace } from "./lab/workspace-model.js";
+import { getBinding, readBindings, resolveSessionWorkspace } from "./lab/workspace-model.js";
 
 /** sessionId → { at, value: { mode, login, root, online } } TTL cache. */
 const WORKSPACE_CACHE = new Map();
@@ -130,6 +131,18 @@ async function resolveWorkspaceTarget(sessionId) {
 	});
 	WORKSPACE_INFLIGHT.set(sid, promise);
 	return promise;
+}
+
+/** 供 `/mbot-auth/session-workspaces` 返回当前 Principal 各会话的轻量工作区元数据（纯本地映射与缓存读取，零 IPC）。 */
+export function listSessionWorkspaces() {
+	return collectSessionWorkspaces({
+		pinned: readPinnedThreadMap(),
+		activePrincipal: String(readDshPrincipalState()?.principalId || "").trim(),
+		cache: WORKSPACE_CACHE,
+		ttlMs: WORKSPACE_TTL_MS,
+		bindings: readBindings(),
+		resolveBinding: (sid) => resolveSessionWorkspace(sid),
+	});
 }
 
 /** 供 `/mbot-auth/workspace-root` 返回给前端文件面板顶部路径栏展示的真实工作区描述。 */

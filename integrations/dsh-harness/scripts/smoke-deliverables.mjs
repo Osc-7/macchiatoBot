@@ -9,7 +9,8 @@
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
@@ -169,7 +170,7 @@ const { Context } = await import(`${DSH_MODULES}/cordis/lib/index.js`);
 console.log("ok: real dsh-session deliverables/presented append & ordering");
 
 /* ── 3. Load real lib/client.js into strict @deepseek-ai/cordis Context ── */
-function loadClientPlugin(initialStorage = {}) {
+function loadClientPlugin(initialStorage = {}, { fetchImpl = null, rows = [] } = {}) {
 	const src = readFileSync(join(ROOT, "lib/client.js"), "utf8");
 	let captured = null;
 	const noop = () => {};
@@ -181,6 +182,7 @@ function loadClientPlugin(initialStorage = {}) {
 		isConnected: false,
 		setAttribute: noop,
 		removeAttribute: noop,
+		hasAttribute: () => false,
 		getAttribute: () => null,
 		appendChild: noop,
 		remove: noop,
@@ -192,6 +194,8 @@ function loadClientPlugin(initialStorage = {}) {
 		URL,
 		URLSearchParams,
 		queueMicrotask,
+		setTimeout,
+		clearTimeout,
 		requestAnimationFrame: () => 0,
 		setInterval: () => ({ unref: noop }),
 		clearInterval: noop,
@@ -200,7 +204,7 @@ function loadClientPlugin(initialStorage = {}) {
 			disconnect() {}
 		},
 		location: { pathname: "/" },
-		fetch: async () => ({ ok: false }),
+		fetch: fetchImpl || (async () => ({ ok: false })),
 		localStorage: {
 			_m: storageMap,
 			getItem(k) {
@@ -217,7 +221,7 @@ function loadClientPlugin(initialStorage = {}) {
 			documentElement: fakeEl(),
 			getElementById: () => null,
 			querySelector: () => null,
-			querySelectorAll: () => [],
+			querySelectorAll: (sel) => (sel === '[class*="_sessionRow"]' ? rows : []),
 			createElement: fakeEl,
 			addEventListener: noop,
 			removeEventListener: noop,
@@ -235,8 +239,18 @@ function loadClientPlugin(initialStorage = {}) {
 	vm.runInNewContext(src, sandbox, { filename: "lib/client.js" });
 	assert.ok(captured, "client.js did not call __ModuleLoader__.load");
 	const plugin = captured.factory((id) => {
-		if (id === "react") return {};
-		if (id === "react/jsx-runtime") return { jsx: noop, jsxs: noop };
+		if (id === "react") {
+			return {
+				useState: (init) => [typeof init === "function" ? init() : init, noop],
+				useMemo: (fn) => fn(),
+				useRef: (init) => ({ current: init }),
+				useEffect: noop,
+			};
+		}
+		if (id === "react/jsx-runtime") {
+			const make = (type, props) => ({ type, props });
+			return { jsx: make, jsxs: make };
+		}
 		throw new Error(`unexpected require(${id})`);
 	});
 	plugin._storage = storageMap;
@@ -804,6 +818,203 @@ for (const order of ["deliv-first", "lab-first"]) {
 	});
 	assert.equal(delegatedKey, "");
 	console.log("ok: compact purpose-first tool-call model & slot");
+
+	/* ── 7. Workspace tags (header slot + view model + sidebar row resolution + listSessionWorkspaces) ── */
+	const wsSlot = registeredSlots.find(
+		(s) => s.opts?.name === "conversation.session.header.actions" && s.opts?.id === "mbot-workspace-tag",
+	);
+	assert.ok(wsSlot, "expected conversation.session.header.actions id=mbot-workspace-tag registration");
+
+	const deriveWs = plugin._deriveWorkspaceTagView;
+	const resolveRow = plugin._resolveSidebarRowSessionId;
+	assert.equal(typeof deriveWs, "function");
+	assert.equal(typeof resolveRow, "function");
+
+	const remoteOnline = deriveWs({ mode: "remote", login: "macbook", root: "/Users/osc7", online: true });
+	assert.equal(remoteOnline.kind, "remote");
+	assert.equal(remoteOnline.label, "macbook");
+	assert.equal(remoteOnline.offline, false);
+	assert.equal(remoteOnline.title, "远程工作区：macbook:/Users/osc7");
+
+	const remoteOffline = deriveWs({ mode: "remote", login: "sii", root: "/data/sii", online: false });
+	assert.equal(remoteOffline.kind, "remote");
+	assert.equal(remoteOffline.label, "sii");
+	assert.equal(remoteOffline.offline, true);
+	assert.equal(remoteOffline.title, "远程工作区：sii:/data/sii（离线）");
+
+	const localWs = deriveWs({ mode: "local", login: "", root: "/home/m_principal_abc", online: true });
+	assert.equal(localWs.kind, "local");
+	assert.equal(localWs.label, "云端");
+	assert.equal(localWs.title, "云端工作区：/home/m_principal_abc");
+
+	assert.equal(deriveWs({ mode: "none", login: "", root: "" }), null);
+	assert.equal(deriveWs(null), null);
+
+	/* React fiber lookup beats title fallback even for duplicate titles */
+	const fiberRow = {
+		__reactFiber$abc123: {
+			memoizedProps: {},
+			return: {
+				memoizedProps: { node: { id: "session-mac-1" } },
+			},
+		},
+		querySelector: () => ({ textContent: "重名会话" }),
+	};
+	assert.equal(resolveRow(fiberRow, new Map([["重名会话", "session-other"]])), "session-mac-1");
+
+	/* Unique-title fallback when no React fiber exists */
+	const plainRow = { querySelector: () => ({ textContent: "Reflex论文内容解析" }) };
+	assert.equal(resolveRow(plainRow, new Map([["Reflex论文内容解析", "session-sii-2"]])), "session-sii-2");
+	assert.equal(resolveRow(plainRow, new Map()), "");
+
+	/* collectSessionWorkspaces reads pinned thread map, overlays cache/bindings, and isolates principals */
+	const prevDshHome = process.env.DSH_HOME;
+	const wsTmp = mkdtempSync(join(tmpdir(), "dsh-ws-tags-"));
+	process.env.DSH_HOME = wsTmp;
+	try {
+		const {
+			readDshPrincipalState,
+			readPinnedThreadMap,
+			setPinnedThread,
+			writeDshPrincipalState,
+		} = await import("../lib/lab/config.js");
+		const { collectSessionWorkspaces } = await import("../lib/lab/workspace-fs-scripts.js");
+		writeDshPrincipalState({ externalId: "dsh-u1", principalId: "p_owner_1" });
+		setPinnedThread("session-r1", "t_r1", {
+			ownerRef: "p_owner_1",
+			lastRemoteLogin: "macbook",
+			lastRemotePath: "/Users/osc7",
+		});
+		setPinnedThread("session-l1", "t_l1", {
+			ownerRef: "p_owner_1",
+			lastRemoteLogin: "",
+			lastRemotePath: "",
+		});
+		setPinnedThread("session-other-p", "t_x", {
+			ownerRef: "p_owner_2",
+			lastRemoteLogin: "secret-box",
+			lastRemotePath: "/root",
+		});
+		const now = 1_700_000_000_000;
+		const cache = new Map([
+			["session-r1", { at: now - 1_000, value: { mode: "remote", login: "macbook", root: "/Users/osc7", online: false } }],
+			["session-other-p", { at: now - 1_000, value: { mode: "remote", login: "secret-box", root: "/root", online: true } }],
+		]);
+		const listed = collectSessionWorkspaces({
+			pinned: readPinnedThreadMap(),
+			activePrincipal: readDshPrincipalState()?.principalId,
+			cache,
+			ttlMs: 30_000,
+			bindings: { "session-b1": { machine: "sii" } },
+			resolveBinding: (sid) => (sid === "session-b1" ? { login: "sii", root: "/data/sii" } : null),
+			nowMs: now,
+		});
+		assert.deepEqual(listed["session-r1"], {
+			mode: "remote",
+			login: "macbook",
+			root: "/Users/osc7",
+			online: false,
+		});
+		assert.deepEqual(listed["session-l1"], {
+			mode: "local",
+			login: "",
+			root: "",
+			online: true,
+		});
+		assert.deepEqual(listed["session-b1"], {
+			mode: "remote",
+			login: "sii",
+			root: "/data/sii",
+			online: null,
+		});
+		assert.equal(listed["session-other-p"], undefined, "must isolate other principal sessions");
+	} finally {
+		if (prevDshHome === undefined) delete process.env.DSH_HOME;
+		else process.env.DSH_HOME = prevDshHome;
+		rmSync(wsTmp, { recursive: true, force: true });
+	}
+	assert.equal(wsSlot.comp({ sessionId: "" }), null);
+	assert.equal(wsSlot.comp({ sessionId: "session-unmapped" }), null);
+
+	/* Live mock-fetch integration: header tag JSX + sidebar data-mbot-ws annotation (incl. offline & legacy dedupe) */
+	const makeMockRow = (sid, titleText) => {
+		const attrs = new Map();
+		return {
+			attrs,
+			__reactFiber$mock: { memoizedProps: { node: { id: sid } } },
+			querySelector: (sel) => (sel === '[class*="_title"]' ? { textContent: titleText } : null),
+			getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+			hasAttribute: (k) => attrs.has(k),
+			setAttribute: (k, v) => attrs.set(k, String(v)),
+			removeAttribute: (k) => attrs.delete(k),
+		};
+	};
+	const rowMac = makeMockRow("session-mac", "多任务时间规划与协调");
+	const rowSiiOff = makeMockRow("session-sii", "Reflex论文内容解析");
+	const rowLegacy = makeMockRow("session-leg", "飞书 @macbook");
+	const rowLocal = makeMockRow("session-loc", "会议开场建议");
+	const livePlugin = loadClientPlugin(
+		{},
+		{
+			rows: [rowMac, rowSiiOff, rowLegacy, rowLocal],
+			fetchImpl: async (url) => {
+				if (String(url).includes("/mbot-auth/session-workspaces")) {
+					return {
+						ok: true,
+						json: async () => ({
+							ok: true,
+							sessions: {
+								"session-mac": { mode: "remote", login: "macbook", root: "/Users/osc7", online: true },
+								"session-sii": { mode: "remote", login: "sii", root: "/data/sii", online: false },
+								"session-leg": { mode: "remote", login: "macbook", root: "/Users/osc7", online: true },
+								"session-loc": { mode: "local", login: "", root: "/home/m_principal_1", online: true },
+							},
+						}),
+					};
+				}
+				return { ok: false };
+			},
+		},
+	);
+	const liveSlots = [];
+	const liveRoot = new Context();
+	liveRoot.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			liveSlots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	liveRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "session-mac", byId: {} }), subscribe: () => () => {} } });
+	const liveFork = liveRoot.plugin({ name: "@lab/dsh-agent-mbot", ...livePlugin });
+	await new Promise((r) => setTimeout(r, 30));
+
+	assert.equal(rowMac.getAttribute("data-mbot-ws"), "macbook");
+	assert.equal(rowMac.hasAttribute("data-mbot-ws-offline"), false);
+	assert.equal(rowSiiOff.getAttribute("data-mbot-ws"), "sii");
+	assert.equal(rowSiiOff.getAttribute("data-mbot-ws-offline"), "true");
+	assert.equal(rowLegacy.hasAttribute("data-mbot-ws"), false, "must not duplicate tag when title still has legacy @login");
+	assert.equal(rowLocal.hasAttribute("data-mbot-ws"), false, "local sessions stay unadorned in sidebar");
+
+	const liveHeaderSlot = liveSlots.find((s) => s.opts?.id === "mbot-workspace-tag");
+	const macTag = liveHeaderSlot.comp({ sessionId: "session-mac" });
+	assert.equal(macTag.props.className, "mbot-ws-header-tag");
+	assert.equal(macTag.props["data-kind"], "remote");
+	assert.equal(macTag.props["data-offline"], undefined);
+	assert.equal(macTag.props.title, "远程工作区：macbook:/Users/osc7");
+	assert.equal(macTag.props.children[1].props.children, "macbook");
+
+	const siiTag = liveHeaderSlot.comp({ sessionId: "session-sii" });
+	assert.equal(siiTag.props["data-offline"], "true");
+	assert.equal(siiTag.props.children[2].props.children, "离线");
+
+	const locTag = liveHeaderSlot.comp({ sessionId: "session-loc" });
+	assert.equal(locTag.props["data-kind"], "local");
+	assert.equal(locTag.props.children[1].props.children, "云端");
+	assert.equal(locTag.props.title, "云端工作区：/home/m_principal_1");
+
+	liveFork.dispose();
+	console.log("ok: workspace tag slot, view model, row resolution, and principal isolation");
 }
 
 process.exit(0);

@@ -202,15 +202,23 @@ body[data-ds-dark-theme] {
 [class*="heroWorkspaceRow"] { display: none !important; }
 [class*="previewBadge"] { display: none !important; }
 [class*="callRow"]:empty { display: none !important; }
-/* 底部统计条：去掉中圆点「·」，改用极细低对比度竖线分隔并降低视觉抢镜度 */
+/* 底部统计条：去掉中圆点「·」，改用极细低对比度竖线分隔并垂直居中，降低视觉抢镜度 */
+[class*="_pill"] > [class*="_label"]:has(> [class*="_sep"]) {
+	display: inline-flex;
+	align-items: center;
+}
 [class*="_pill"] > [class*="_label"] > [class*="_sep"] {
 	font-size: 0 !important;
 	line-height: 0;
+	overflow: hidden;
+	text-indent: 200%;
+	white-space: nowrap;
+	flex: none;
 	display: inline-block;
 	width: 1px;
 	height: 10px;
 	margin: 0 7px;
-	vertical-align: -1px;
+	vertical-align: middle;
 	background: currentColor;
 	opacity: 0.24;
 }

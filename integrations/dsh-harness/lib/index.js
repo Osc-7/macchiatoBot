@@ -752,6 +752,8 @@ var ReactLoopAgent = class {
 	systemPrompt;
 	/** Identities fully frozen by this loop; weak references do not retain replaced history. */
 	frozenMessages = /* @__PURE__ */ new WeakSet();
+	/** Idle wakeup fast-path batch avoiding transient QueueDock flash. */
+	directIdleMessages;
 	constructor(loopCtx, id, options, session) {
 		this.loopCtx = loopCtx;
 		this.id = id;
@@ -784,6 +786,11 @@ var ReactLoopAgent = class {
 	send(message, target, wakeup) {
 		const wakingAfterAbort = wakeup && this.phase.kind !== "idle" && this.phase.abort.signal.aborted;
 		const resolvedTarget = wakingAfterAbort ? "next-turn" : target;
+		if (wakeup && this.phase.kind === "idle" && !this.inbox.hasPending) {
+			this.directIdleMessages = [message];
+			this.wakeDriver(false);
+			return;
+		}
 		this.inbox.splice(resolvedTarget, Infinity, 0, [message]);
 		if (wakeup) this.wakeDriver(wakingAfterAbort);
 	}
@@ -797,6 +804,12 @@ var ReactLoopAgent = class {
 		this.send(input, "next-step", false);
 	}
 	cancel(cause, options = {}) {
+		if (this.directIdleMessages !== void 0) {
+			const direct = this.directIdleMessages;
+			this.directIdleMessages = void 0;
+			if (options.keepInbox) this.inbox.splice("next-turn", 0, 0, direct);
+			else for (const message of direct) this.dispatch.emit("agent/inbox/discarded", { message });
+		}
 		if (!options.keepInbox) {
 			this.inbox.clear();
 			if (this.phase.kind !== "idle") this.phase.wakeRequested = false;
@@ -872,6 +885,7 @@ var ReactLoopAgent = class {
 		try {
 			while (await this.turn());
 		} catch (_error) {} finally {
+			this.directIdleMessages = void 0;
 			/* v8 ignore next -- kick owns a running phase until this driver boundary */
 			if (this.phase.kind === "running") {
 				const { turn, wakeRequested } = this.phase;
@@ -887,7 +901,16 @@ var ReactLoopAgent = class {
 		/* v8 ignore next -- private callers establish the running phase before proposing a step */
 		if (this.phase.kind !== "running") throw new Error(`agent "${this.id}": pre-step outside running phase`);
 		const signal = this.phase.abort.signal;
-		const claimed = this.inbox.claim(target, position.turn);
+		let claimed;
+		if (this.directIdleMessages !== void 0) {
+			const direct = this.directIdleMessages;
+			this.directIdleMessages = void 0;
+			for (const message of direct) this.dispatch.emit("agent/inbox/claimed", {
+				message,
+				turn: position.turn
+			});
+			claimed = [...direct, ...this.inbox.claim("next-step", position.turn)];
+		} else claimed = this.inbox.claim(target, position.turn);
 		const assembly = await this.loopCtx.systemPrompt.assemble(assembleContextFor(this, signal));
 		signal.throwIfAborted();
 		const sections = renderContextSections(assembly);

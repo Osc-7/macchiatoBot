@@ -40,6 +40,97 @@ const STEP_REPLACEMENT = [
 	"\t}",
 ].join("\n");
 
+/**
+ * 空闲态直达首步补丁：
+ * 上游 `send()` 在 agent 处于 idle 且 inbox 为空时也会先 `inbox.splice("next-turn", [msg])`，
+ * 立即触发 `sessionProjections.onChanged("inbox")` → WS `{type:"queue", items:[{placement:"queued"}]}`，
+ * 紧接着下一行 `wakeDriver()` → `preStep()` 又立刻 `inbox.claim()` 广播 `items: []`。
+ * 在公网/多帧渲染下会导致前端 `QueueDock`（暂存区）短暂闪现并提前淘汰乐观气泡。
+ * 空闲直达跳过冗余的 inbox splice/claim 往返；running / maintenance / aborted / inject / 非空 inbox 行为完全不变。
+ */
+const DIRECT_IDLE_PATCHES = [
+	{
+		label: "directIdleMessages field",
+		target: "\tfrozenMessages = /* @__PURE__ */ new WeakSet();\n",
+		replacement:
+			"\tfrozenMessages = /* @__PURE__ */ new WeakSet();\n" +
+			"\t/** Idle wakeup fast-path batch avoiding transient QueueDock flash. */\n" +
+			"\tdirectIdleMessages;\n",
+	},
+	{
+		label: "send() idle fast-path",
+		target:
+			"\tsend(message, target, wakeup) {\n" +
+			'\t\tconst wakingAfterAbort = wakeup && this.phase.kind !== "idle" && this.phase.abort.signal.aborted;\n' +
+			'\t\tconst resolvedTarget = wakingAfterAbort ? "next-turn" : target;\n' +
+			"\t\tthis.inbox.splice(resolvedTarget, Infinity, 0, [message]);\n" +
+			"\t\tif (wakeup) this.wakeDriver(wakingAfterAbort);\n" +
+			"\t}\n",
+		replacement:
+			"\tsend(message, target, wakeup) {\n" +
+			'\t\tconst wakingAfterAbort = wakeup && this.phase.kind !== "idle" && this.phase.abort.signal.aborted;\n' +
+			'\t\tconst resolvedTarget = wakingAfterAbort ? "next-turn" : target;\n' +
+			'\t\tif (wakeup && this.phase.kind === "idle" && !this.inbox.hasPending) {\n' +
+			"\t\t\tthis.directIdleMessages = [message];\n" +
+			"\t\t\tthis.wakeDriver(false);\n" +
+			"\t\t\treturn;\n" +
+			"\t\t}\n" +
+			"\t\tthis.inbox.splice(resolvedTarget, Infinity, 0, [message]);\n" +
+			"\t\tif (wakeup) this.wakeDriver(wakingAfterAbort);\n" +
+			"\t}\n",
+	},
+	{
+		label: "cancel() directIdleMessages handling",
+		target:
+			"\tcancel(cause, options = {}) {\n" +
+			"\t\tif (!options.keepInbox) {\n" +
+			"\t\t\tthis.inbox.clear();\n" +
+			'\t\t\tif (this.phase.kind !== "idle") this.phase.wakeRequested = false;\n' +
+			"\t\t}\n",
+		replacement:
+			"\tcancel(cause, options = {}) {\n" +
+			"\t\tif (this.directIdleMessages !== void 0) {\n" +
+			"\t\t\tconst direct = this.directIdleMessages;\n" +
+			"\t\t\tthis.directIdleMessages = void 0;\n" +
+			'\t\t\tif (options.keepInbox) this.inbox.splice("next-turn", 0, 0, direct);\n' +
+			'\t\t\telse for (const message of direct) this.dispatch.emit("agent/inbox/discarded", { message });\n' +
+			"\t\t}\n" +
+			"\t\tif (!options.keepInbox) {\n" +
+			"\t\t\tthis.inbox.clear();\n" +
+			'\t\t\tif (this.phase.kind !== "idle") this.phase.wakeRequested = false;\n' +
+			"\t\t}\n",
+	},
+	{
+		label: "kick() finally clear directIdleMessages",
+		target:
+			"\tasync kick() {\n" +
+			"\t\ttry {\n" +
+			"\t\t\twhile (await this.turn());\n" +
+			"\t\t} catch (_error) {} finally {\n",
+		replacement:
+			"\tasync kick() {\n" +
+			"\t\ttry {\n" +
+			"\t\t\twhile (await this.turn());\n" +
+			"\t\t} catch (_error) {} finally {\n" +
+			"\t\t\tthis.directIdleMessages = void 0;\n",
+	},
+	{
+		label: "preStep() claim directIdleMessages",
+		target: "\t\tconst claimed = this.inbox.claim(target, position.turn);\n",
+		replacement:
+			"\t\tlet claimed;\n" +
+			"\t\tif (this.directIdleMessages !== void 0) {\n" +
+			"\t\t\tconst direct = this.directIdleMessages;\n" +
+			"\t\t\tthis.directIdleMessages = void 0;\n" +
+			'\t\t\tfor (const message of direct) this.dispatch.emit("agent/inbox/claimed", {\n' +
+			"\t\t\t\tmessage,\n" +
+			"\t\t\t\tturn: position.turn\n" +
+			"\t\t\t});\n" +
+			'\t\t\tclaimed = [...direct, ...this.inbox.claim("next-step", position.turn)];\n' +
+			"\t\t} else claimed = this.inbox.claim(target, position.turn);\n",
+	},
+];
+
 const IMPORT_LINE = 'import { labStep } from "./lab/step.js";';
 const STEP_START = "\tasync step(decision) {";
 const STEP_NEXT_METHOD = "\n\tasync prepareRequest(";
@@ -57,6 +148,9 @@ function findPackageDir() {
 		process.env.DSH_AGENT_LOOP_DIR,
 		/* 本地（桌面/CLI 安装）：共享的 profiles node_modules */
 		join(homedir(), ".dsh/profiles/node_modules", PKG),
+		/* 服务器（npm-global 安装）：嵌套在 dsh-base 里 */
+		join(homedir(), ".npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-base/node_modules", PKG),
+		join(homedir(), ".npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules", PKG),
 		/* 服务器（全局 npm 安装）：嵌套在 dsh 包里 */
 		"/opt/node-v24.22.2-linux-x64/lib/node_modules/@deepseek-ai/dsh/node_modules",
 		join(homedir(), ".workbuddy/binaries/node/workspace/node_modules", PKG),
@@ -93,6 +187,19 @@ function insertImport(source) {
 	return `${source.slice(0, at)}\n${IMPORT_LINE}${source.slice(at)}`;
 }
 
+function applyDirectIdlePatches(source) {
+	let out = source;
+	for (const patch of DIRECT_IDLE_PATCHES) {
+		const idx = out.indexOf(patch.target);
+		if (idx < 0) fail(`上游源码里找不到补丁锚点 ${patch.label}（版本变了？）`);
+		if (out.indexOf(patch.target, idx + patch.target.length) >= 0) {
+			fail(`上游源码里补丁锚点 ${patch.label} 出现多次（不安全）`);
+		}
+		out = `${out.slice(0, idx)}${patch.replacement}${out.slice(idx + patch.target.length)}`;
+	}
+	return out;
+}
+
 function patchSource(source) {
 	const { before, after, step } = splitStep(source);
 	if (!step.includes("this.loopCtx.llm.stream(request)")) {
@@ -101,7 +208,7 @@ function patchSource(source) {
 	if (!step.includes("live.settle(") || !step.includes("AssistantStreamAttempt")) {
 		fail("step() 的结构和预期不符（找不到 AssistantStreamAttempt / live.settle）");
 	}
-	return `${insertImport(before)}${STEP_REPLACEMENT}${after}`;
+	return applyDirectIdlePatches(`${insertImport(before)}${STEP_REPLACEMENT}${after}`);
 }
 
 function readInstalled() {
@@ -151,7 +258,11 @@ writeFileSync(
 			sourceDir: dir,
 			upstreamSha256: sha256(source),
 			patchedSha256: sha256(patched),
-			patches: ["import labStep", "step() -> labStep(this, decision, {AssistantStreamAttempt})"],
+			patches: [
+				"import labStep",
+				"step() -> labStep(this, decision, {AssistantStreamAttempt})",
+				"send()/preStep() direct idle wakeup (avoid transient QueueDock flash)",
+			],
 			generatedAt: new Date().toISOString(),
 		},
 		null,

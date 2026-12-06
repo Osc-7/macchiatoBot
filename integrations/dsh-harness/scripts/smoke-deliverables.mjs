@@ -1017,4 +1017,135 @@ for (const order of ["deliv-first", "lab-first"]) {
 	console.log("ok: workspace tag slot, view model, row resolution, and principal isolation");
 }
 
+/* ── 8. ReactLoopAgent idle direct wakeup (no transient QueueDock flash; running queue intact) ── */
+{
+	const loopSrc = readFileSync(join(ROOT, "lib/index.js"), "utf8");
+	const start = loopSrc.indexOf("var ReactLoopAgent = class {");
+	const end = loopSrc.indexOf("\n//#endregion", start);
+	assert.ok(start >= 0 && end > start, "expected ReactLoopAgent class in lib/index.js");
+	const classSrc = loopSrc.slice(start, end);
+
+	const makeAgent = (stepImpl, { onStatus } = {}) => {
+		const emitted = [];
+		const nextTurn = [];
+		const nextStep = [];
+		const spliceCalls = [];
+		const sandbox = {
+			Promise, WeakSet, AbortController, Error, Set, Map, console,
+			LlmError: class LlmError extends Error {},
+			errorChain: (e) => String(e?.message || e),
+			createScope: (loopCtx) => ({ ctx: { sessionProjections: loopCtx.sessionProjections } }),
+			agentEvents: (_ctx, agent) => ({
+				emit(name, payload) {
+					emitted.push({ name, payload });
+					if (name === "agent/status") onStatus?.(payload.status, agent);
+				},
+				waterfall: async (_name, _input, fallback) => fallback(),
+				serial: async () => {},
+			}),
+			ReactLoopInbox: class {
+				get nextTurn() { return nextTurn; }
+				get nextStep() { return nextStep; }
+				get hasPending() { return nextTurn.length > 0 || nextStep.length > 0; }
+				clear() { nextStep.length = 0; nextTurn.length = 0; }
+				splice(target, pos, del, ins) {
+					spliceCalls.push({ target, pos, del, ins: Array.from(ins, (m) => m.id) });
+					const arr = target === "next-turn" ? nextTurn : nextStep;
+					const idx = pos === Infinity ? arr.length : pos;
+					return arr.splice(idx, del, ...ins);
+				}
+				claim(target, turn) {
+					const out = nextStep.splice(0, nextStep.length);
+					if (target === "next-turn" && nextTurn.length > 0) out.push(...nextTurn.splice(0, 1));
+					for (const message of out) emitted.push({ name: "agent/inbox/claimed", payload: { message, turn } });
+					return out;
+				}
+			},
+			RuntimeContextProjection: class { project() { return undefined; } },
+			SystemPromptProjection: class {},
+			assembleContextFor: () => ({}),
+			renderContextSections: () => [],
+			joinContextSections: () => "",
+			AssistantStreamAttempt: class {},
+			labStep: (agent, decision) => stepImpl(agent, decision),
+		};
+		vm.runInNewContext(`${classSrc}\nthis.ReactLoopAgent = ReactLoopAgent;`, sandbox, { filename: "lib/index.js" });
+		const loopCtx = {
+			sessionProjections: { stateOf: () => ({ lastTurn: 0 }) },
+			agents: { withInitiator: (_a, fn) => fn() },
+			systemPrompt: { assemble: async () => ({}) },
+		};
+		const session = {
+			id: "session-test",
+			surface: { replaceGeneration: 0 },
+			append: (type, data) => ({ type, data }),
+		};
+		const agent = new sandbox.ReactLoopAgent(loopCtx, "session-test", {}, session);
+		return { agent, emitted, spliceCalls, nextTurn, nextStep };
+	};
+
+	/* 8a. Idle wakeup skips inbox.splice; mid-turn followup keeps inbox.splice ("next-turn") */
+	const seen1 = [];
+	let releaseFirst;
+	const firstGate = new Promise((r) => { releaseFirst = r; });
+	const c1 = makeAgent(async (_agent, decision) => {
+		const ids = Array.from(decision.messages, (m) => m.id);
+		seen1.push(ids);
+		if (ids[0] === "m1") await firstGate;
+		return { kind: "completed" };
+	});
+	c1.agent.followup({ id: "m1", content: [{ type: "text", text: "hi" }], source: { kind: "user", rpcId: "r1" } });
+	await new Promise((r) => setTimeout(r, 15));
+	assert.deepEqual(c1.spliceCalls, [], "idle wakeup must not emit transient inbox splice");
+	assert.deepEqual(seen1, [["m1"]]);
+	assert.equal(c1.emitted.filter((e) => e.name === "agent/inbox/claimed").length, 1);
+
+	c1.agent.followup({ id: "m2", content: [{ type: "text", text: "later" }], source: { kind: "user", rpcId: "r2" } });
+	assert.equal(c1.spliceCalls.length, 1);
+	assert.equal(c1.spliceCalls[0].target, "next-turn");
+	assert.deepEqual(c1.spliceCalls[0].ins, ["m2"]);
+	releaseFirst();
+	await c1.agent.whenIdle();
+	assert.deepEqual(seen1, [["m1"], ["m2"]]);
+	assert.equal(c1.nextTurn.length, 0);
+	assert.equal(c1.agent.directIdleMessages, undefined);
+
+	/* 8b. Idle inject (wakeup=false) buffers without waking; subsequent followup preserves FIFO */
+	const seen2 = [];
+	const c2 = makeAgent(async (_agent, decision) => {
+		seen2.push(Array.from(decision.messages, (m) => m.id));
+		return { kind: "completed" };
+	});
+	c2.agent.inject({ id: "m3", content: [], source: { kind: "system" } });
+	assert.equal(c2.agent.status, "idle");
+	c2.agent.followup({ id: "m4", content: [], source: { kind: "user" } });
+	await c2.agent.whenIdle();
+	assert.deepEqual(seen2, [["m3", "m4"]]);
+	assert.equal(c2.spliceCalls.length, 2);
+
+	/* 8c. Reentrant cancel(keepInbox:false) inside agent/status discards directIdleMessages */
+	let steps3 = 0;
+	const c3 = makeAgent(
+		async () => { steps3 += 1; return { kind: "completed" }; },
+		{ onStatus: (st, a) => { if (st === "running") a.cancel({ kind: "user" }, { keepInbox: false }); } },
+	);
+	c3.agent.followup({ id: "m5", content: [], source: { kind: "user" } });
+	await c3.agent.whenIdle();
+	assert.equal(steps3, 0);
+	assert.equal(c3.nextTurn.length, 0);
+	assert.deepEqual(c3.emitted.filter((e) => e.name === "agent/inbox/discarded").map((e) => e.payload.message.id), ["m5"]);
+
+	/* 8d. Reentrant cancel(keepInbox:true) inside agent/status preserves directIdleMessages in next-turn */
+	let steps4 = 0;
+	const c4 = makeAgent(
+		async () => { steps4 += 1; return { kind: "completed" }; },
+		{ onStatus: (st, a) => { if (st === "running") a.cancel({ kind: "user" }, { keepInbox: true }); } },
+	);
+	c4.agent.followup({ id: "m6", content: [], source: { kind: "user" } });
+	await c4.agent.whenIdle();
+	assert.equal(steps4, 0);
+	assert.deepEqual(Array.from(c4.nextTurn, (m) => m.id), ["m6"]);
+	console.log("ok: ReactLoopAgent direct idle wakeup (zero transient QueueDock flash)");
+}
+
 process.exit(0);

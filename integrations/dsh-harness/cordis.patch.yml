@@ -59,6 +59,11 @@
 - id: ui-settings-plugin-inventory
   disabled: true
 
+# 替换为适配 mbot `purpose` 格式的精简工具调用卡片（由 client.js 接管 `conversation.chat.node` key="tool-call"，
+# 并保留 `tool.call.toolview` 子槽以兼容 ui-deliverables / ui-skill）。
+- id: ui-tool
+  disabled: true
+
 # 扁平多 Thread 模式：收敛历史遗留的工作区文件夹，并禁用侧栏/首屏的前置目录选择器；
 # 工作区在 Thread 内按需用 /workspace、/machine 或对话切换。
 - insert:

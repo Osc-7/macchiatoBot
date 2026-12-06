@@ -235,6 +235,154 @@ body[data-ds-dark-theme] {
 	font-size: 16.5px; font-weight: 600; letter-spacing: -0.025em; line-height: 1;
 	text-transform: lowercase;
 }
+/* ── 精简工具调用行（默认仅显示 Purpose + 轻量工具名，点击展开完整详情） ── */
+@keyframes mbot-tool-spin {
+	to { transform: rotate(360deg); }
+}
+.mbot-tool-tree { border-radius: 6px; min-width: 0; }
+.mbot-tool-subcalls {
+	border-left: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.25));
+	display: flex; flex-direction: column; gap: 3px;
+	margin: 3px 0 2px 18px; padding-left: 8px;
+}
+.mbot-tool { display: flex; flex-direction: column; min-width: 0; }
+.mbot-tool-row {
+	appearance: none; border: 0; background: transparent;
+	display: flex; align-items: center; gap: 8px;
+	width: 100%; min-width: 0; min-height: 28px;
+	padding: 4px 8px 4px 4px; border-radius: 7px;
+	text-align: left; font: inherit; font-size: 13px; line-height: 19px;
+	color: var(--dsw-alias-label-secondary, inherit);
+	cursor: pointer; transition: background-color 0.12s ease, color 0.12s ease;
+}
+.mbot-tool-row:hover {
+	background: var(--dsw-alias-interactive-bg-hover-solid, rgba(128,128,128,0.08));
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-tool-row:focus-visible {
+	outline: none;
+	box-shadow: inset 0 0 0 1.5px var(--mbot-logo-crema, #b46d34);
+}
+.mbot-tool-row[data-expandable="false"] { cursor: default; }
+.mbot-tool-row[data-expandable="false"]:hover { background: transparent; }
+.mbot-tool-icon {
+	flex: none; width: 16px; height: 16px;
+	display: grid; place-items: center;
+	color: var(--dsw-alias-label-tertiary, currentColor);
+}
+.mbot-tool[data-state="running"] .mbot-tool-icon { color: var(--mbot-logo-crema, #b46d34); }
+.mbot-tool[data-state="error"] .mbot-tool-icon { color: var(--dsw-alias-state-error-primary, #dc2626); }
+.mbot-tool-spinner { animation: 0.9s linear infinite mbot-tool-spin; }
+.mbot-tool-purpose {
+	flex: 0 1 auto; min-width: 0;
+	overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-weight: 400;
+}
+.mbot-tool[data-state="running"] .mbot-tool-purpose { color: var(--dsw-alias-label-primary, inherit); }
+.mbot-tool[data-state="error"] .mbot-tool-purpose { color: var(--dsw-alias-state-error-primary, #dc2626); }
+.mbot-tool-name {
+	flex: none; max-width: 180px;
+	overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 11px; line-height: 16px; letter-spacing: -0.01em;
+	padding: 1px 6px; border-radius: 5px;
+	color: var(--dsw-alias-label-tertiary, #6b7280);
+	background: var(--dsw-alias-markdown-code-block, rgba(128,128,128,0.08));
+	border: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.16));
+}
+.mbot-tool-status {
+	flex: none; font-size: 11px; line-height: 16px; font-weight: 500;
+	padding: 1px 5px; border-radius: 4px;
+}
+.mbot-tool-status[data-kind="error"] {
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+	background: rgba(220, 38, 38, 0.1);
+}
+.mbot-tool-status[data-kind="stopped"] {
+	color: var(--dsw-alias-label-tertiary, #6b7280);
+	background: rgba(128, 128, 128, 0.12);
+}
+.mbot-tool-chevron {
+	flex: none; margin-left: auto;
+	width: 14px; height: 14px; display: grid; place-items: center;
+	color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary, currentColor));
+	opacity: 0.55; transition: transform 0.14s ease, opacity 0.12s ease;
+}
+.mbot-tool-row:hover .mbot-tool-chevron,
+.mbot-tool[data-open="true"] .mbot-tool-chevron { opacity: 0.95; }
+.mbot-tool[data-open="true"] .mbot-tool-chevron { transform: rotate(90deg); }
+.mbot-tool-panel {
+	margin: 2px 0 6px 22px;
+	border-radius: 9px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+	background: var(--dsw-alias-markdown-code-block, rgba(128,128,128,0.06));
+	overflow: hidden; font-size: 12px;
+}
+.mbot-tool-panel-head {
+	display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+	padding: 7px 11px;
+	border-bottom: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.16));
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-tool-wire {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 11.5px; font-weight: 500;
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-tool-meta {
+	font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+.mbot-tool-actions {
+	margin-left: auto; display: inline-flex; align-items: center; gap: 6px;
+}
+.mbot-tool-action {
+	appearance: none; border: 0.5px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.28));
+	background: transparent; color: var(--dsw-alias-label-secondary, inherit);
+	font: inherit; font-size: 11px; line-height: 16px;
+	padding: 2px 8px; border-radius: 6px; cursor: pointer;
+	transition: background-color 0.12s ease, color 0.12s ease;
+}
+.mbot-tool-action:hover {
+	background: var(--dsw-alias-interactive-bg-hover-solid, rgba(128,128,128,0.12));
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-tool-section {
+	padding: 8px 11px;
+}
+.mbot-tool-section + .mbot-tool-section {
+	border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+}
+.mbot-tool-section-label {
+	font-size: 10.5px; font-weight: 600; letter-spacing: 0.03em;
+	color: var(--dsw-alias-label-tertiary, #6b7280);
+	margin-bottom: 4px; display: flex; align-items: center; justify-content: space-between;
+}
+.mbot-tool-section-label[data-error="true"] {
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.mbot-tool-full-purpose {
+	margin: 0; font-size: 12.5px; line-height: 1.5;
+	color: var(--dsw-alias-label-primary, inherit);
+	white-space: pre-wrap; word-break: break-word;
+}
+.mbot-tool-pre {
+	margin: 0; max-height: 280px; overflow: auto;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 11.5px; line-height: 1.5;
+	color: var(--dsw-alias-label-primary, inherit);
+	white-space: pre-wrap; word-break: break-word;
+	tab-size: 2;
+}
+.mbot-tool-pre[data-error="true"] {
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.mbot-tool-more {
+	appearance: none; border: 0; background: transparent; padding: 4px 0 0;
+	font: inherit; font-size: 11px; cursor: pointer;
+	color: var(--mbot-logo-crema, #b46d34);
+}
+.mbot-tool-more:hover { text-decoration: underline; }
 `;
 
 		function ensureBrandStyles() {
@@ -1021,6 +1169,663 @@ body[data-ds-dark-theme] {
 			);
 		}
 
+		/* ================================================================
+		 * 精简工具调用卡片（接管 `conversation.chat.node` key="tool-call"）：
+		 *   - 折叠态：单行显示 `purpose`（支持流式半截 JSON 提取；缺省时回退到最精简参数摘要）
+		 *     + 右侧轻量等宽工具名徽章（`call_tool` 自动解包内层工具名，`mcp__srv__fn` 缩略为 `srv/fn`）；
+		 *   - 展开态：点击整行展开完整 `purpose`、可读参数（`bash` 展示原始命令、`write_file`/`modify_file`
+		 *     展开正文）与格式化输出（大文本自动截断并支持展开全部），文件工具附带「在侧边栏打开」按钮；
+		 *   - 保留 `tool.call.toolview` 子槽以兼容 `ui-deliverables` (`present`) / `ui-skill` (`skill`)。
+		 * ================================================================ */
+
+		const TOOL_TEXT_PREVIEW_LIMIT = 8000;
+
+		function safeParseJsonObject(raw) {
+			if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+			if (typeof raw !== "string" || !raw.trim()) return null;
+			try {
+				const parsed = JSON.parse(raw);
+				return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+			} catch {
+				return null;
+			}
+		}
+
+		function extractStreamingJsonString(raw, key) {
+			if (typeof raw !== "string" || !raw) return "";
+			const re = new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)`);
+			const match = raw.match(re);
+			if (!match) return "";
+			const body = match[1];
+			try {
+				return JSON.parse(`"${body}"`);
+			} catch {
+				return body.replace(/\\n/g, " ").replace(/\\t/g, " ").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+			}
+		}
+
+		function collapseOneLine(text) {
+			return String(text ?? "").replace(/\s+/g, " ").trim();
+		}
+
+		function shortenToolLabel(rawName) {
+			const name = String(rawName ?? "").trim();
+			if (!name) return "";
+			if (name.startsWith("mcp__")) {
+				const rest = name.slice(5);
+				const sep = rest.indexOf("__");
+				if (sep > 0 && sep < rest.length - 2) {
+					return `${rest.slice(0, sep)}/${rest.slice(sep + 2)}`;
+				}
+				return rest;
+			}
+			return name;
+		}
+
+		function flattenToolResultContent(block) {
+			if (!block || typeof block !== "object") return "";
+			const parts = [];
+			const visit = (list) => {
+				if (!Array.isArray(list)) return;
+				for (const item of list) {
+					if (!item || typeof item !== "object") continue;
+					if (item.type === "text" && typeof item.text === "string") {
+						parts.push(item.text);
+					} else if (item.type === "tool-result" && Array.isArray(item.content)) {
+						visit(item.content);
+					} else if (typeof item.text === "string") {
+						parts.push(item.text);
+					} else {
+						try {
+							parts.push(JSON.stringify(item, null, 2));
+						} catch {
+							parts.push(String(item));
+						}
+					}
+				}
+			};
+			visit(block.content);
+			if (parts.length === 0 && block.error && typeof block.error === "object") {
+				const errLine = [block.error.name, block.error.code, block.error.message].filter(Boolean).join(": ");
+				if (errLine) parts.push(errLine);
+			}
+			return parts.join("\n").trim();
+		}
+
+		function pickFallbackSummary(toolName, args, rawArgs) {
+			if (args) {
+				const directKeys = [
+					"description",
+					"summary",
+					"query",
+					"path",
+					"file_path",
+					"image_path",
+					"url",
+					"image_url",
+					"file_url",
+					"command",
+					"target",
+					"skill_name",
+					"name",
+					"title",
+					"task",
+					"content",
+				];
+				for (const key of directKeys) {
+					const val = args[key];
+					if (typeof val === "string" && val.trim()) {
+						return collapseOneLine(val);
+					}
+				}
+				if (Array.isArray(args.paths) && args.paths.length > 0) {
+					const first = String(args.paths[0] ?? "").trim();
+					if (first) return args.paths.length > 1 ? `${first} (+${args.paths.length - 1})` : first;
+				}
+			}
+			for (const key of ["description", "query", "path", "command", "target", "url"]) {
+				const partial = collapseOneLine(extractStreamingJsonString(rawArgs, key));
+				if (partial) return partial;
+			}
+			return toolName || "工具调用";
+		}
+
+		function classifyToolIconKind(toolName) {
+			const n = String(toolName || "").toLowerCase();
+			if (n === "bash" || n === "pwsh" || n === "run_code" || n.endsWith("_exec")) return "terminal";
+			if (n === "read_file" || n === "read" || n === "read_image" || n === "load_skill") return "read";
+			if (n === "write_file" || n === "modify_file" || n === "edit_file" || n === "write" || n === "edit" || n === "memory_store" || n === "memory_update") return "edit";
+			if (n === "web_search" || n === "extract_web_content" || n === "web_fetch") return "web";
+			if (n.includes("search") || n === "grep" || n === "glob") return "search";
+			if (n === "switch_workspace") return "switch";
+			if (n.startsWith("attach_")) return "attach";
+			return "generic";
+		}
+
+		function deriveMbotToolModel(wireToolName, block) {
+			const done = Boolean(block && typeof block === "object" && "kind" in block);
+			const rawName = String(wireToolName || (done ? block.call?.name : block?.name) || "").trim();
+			const argsRaw = String((done ? block.call?.argsRaw : block?.argsRaw) ?? "");
+			const state = !done
+				? "running"
+				: block.error?.code === "interrupted"
+					? "stopped"
+					: block.isError === true
+						? "error"
+						: "ok";
+
+			const parsed = safeParseJsonObject(argsRaw);
+			let effectiveName = rawName;
+			let effectiveArgs = parsed;
+			let wrappedViaCallTool = false;
+
+			if (rawName === "call_tool" && parsed && typeof parsed.name === "string" && parsed.name.trim()) {
+				effectiveName = parsed.name.trim();
+				wrappedViaCallTool = true;
+				const inner = safeParseJsonObject(parsed.arguments);
+				if (inner) effectiveArgs = inner;
+			} else if (rawName === "call_tool" && !parsed) {
+				const streamedInner = extractStreamingJsonString(argsRaw, "name").trim();
+				if (streamedInner) {
+					effectiveName = streamedInner;
+					wrappedViaCallTool = true;
+				}
+			}
+
+			let purpose = "";
+			if (parsed && typeof parsed.purpose === "string" && parsed.purpose.trim()) {
+				purpose = parsed.purpose.trim();
+			} else if (effectiveArgs && typeof effectiveArgs.purpose === "string" && effectiveArgs.purpose.trim()) {
+				purpose = effectiveArgs.purpose.trim();
+			} else if (!parsed && argsRaw) {
+				purpose = extractStreamingJsonString(argsRaw, "purpose").trim();
+			}
+
+			const displayTool = shortenToolLabel(effectiveName);
+			const outputRaw = done ? flattenToolResultContent(block) : "";
+			const headline =
+				collapseOneLine(purpose) ||
+				(state === "error" && outputRaw ? collapseOneLine(outputRaw.split("\n")[0]) : "") ||
+				pickFallbackSummary(displayTool || rawName, effectiveArgs, argsRaw);
+
+			/* 可直接在右侧栏打开的工作区文件路径 */
+			let openablePath = "";
+			const fileArgSource = effectiveArgs || parsed;
+			if (fileArgSource) {
+				const pathTools = new Set([
+					"read_file", "read", "read_image", "write_file", "write",
+					"modify_file", "edit_file", "edit",
+					"attach_file_to_reply", "attach_image_to_reply", "attach_media",
+				]);
+				if (pathTools.has(effectiveName)) {
+					const cand =
+						fileArgSource.path ??
+						fileArgSource.file_path ??
+						fileArgSource.image_path ??
+						(Array.isArray(fileArgSource.paths) && fileArgSource.paths.length === 1 ? fileArgSource.paths[0] : "");
+					if (typeof cand === "string" && cand.trim() && !/^https?:\/\//i.test(cand.trim())) {
+						openablePath = cand.trim();
+					}
+				}
+			}
+
+			const metaParts = [];
+			if (effectiveName === "bash" && effectiveArgs?.timeout !== undefined) {
+				metaParts.push(`timeout ${effectiveArgs.timeout}s`);
+			}
+			if (effectiveName === "modify_file" && typeof effectiveArgs?.mode === "string" && effectiveArgs.mode) {
+				metaParts.push(`mode ${effectiveArgs.mode}`);
+			}
+			if (effectiveName === "switch_workspace" && typeof effectiveArgs?.target === "string" && effectiveArgs.target) {
+				metaParts.push(effectiveArgs.target);
+			}
+
+			const showBadge = Boolean(displayTool) && headline !== displayTool && headline !== rawName;
+			const expandable = Boolean(argsRaw.trim() || outputRaw || (purpose && purpose.length > 48));
+
+			return {
+				done,
+				state,
+				rawName,
+				effectiveName,
+				displayTool,
+				wrappedViaCallTool,
+				purpose,
+				headline,
+				showBadge,
+				iconKind: classifyToolIconKind(effectiveName),
+				argsRaw,
+				parsedArgs: effectiveArgs,
+				openablePath,
+				meta: metaParts.join(" / "),
+				outputRaw,
+				expandable,
+			};
+		}
+
+		function buildExpandedSections(model) {
+			const sections = [];
+			if (model.purpose) {
+				sections.push({ kind: "purpose", label: "目的", text: model.purpose });
+			}
+			const args = model.parsedArgs;
+			if (args && typeof args === "object") {
+				if (model.effectiveName === "bash" && typeof args.command === "string" && args.command.trim()) {
+					sections.push({ kind: "code", label: "命令", text: args.command });
+					const extra = {};
+					for (const [k, v] of Object.entries(args)) {
+						if (k === "purpose" || k === "command" || k === "timeout" || v === undefined) continue;
+						extra[k] = v;
+					}
+					if (Object.keys(extra).length > 0) {
+						sections.push({ kind: "code", label: "其他参数", text: JSON.stringify(extra, null, 2) });
+					}
+				} else if (
+					(model.effectiveName === "write_file" || model.effectiveName === "modify_file") &&
+					(typeof args.content === "string" || typeof args.old_text === "string" || typeof args.new_text === "string")
+				) {
+					const headerObj = {};
+					for (const [k, v] of Object.entries(args)) {
+						if (k === "purpose" || k === "content" || k === "old_text" || k === "new_text" || v === undefined) continue;
+						headerObj[k] = v;
+					}
+					if (Object.keys(headerObj).length > 0) {
+						sections.push({ kind: "code", label: "参数", text: JSON.stringify(headerObj, null, 2) });
+					}
+					if (typeof args.old_text === "string") {
+						sections.push({ kind: "code", label: "替换前", text: args.old_text });
+					}
+					if (typeof args.new_text === "string") {
+						sections.push({ kind: "code", label: "替换后", text: args.new_text });
+					}
+					if (typeof args.content === "string") {
+						sections.push({ kind: "code", label: "写入内容", text: args.content });
+					}
+				} else {
+					const rest = {};
+					for (const [k, v] of Object.entries(args)) {
+						if (k === "purpose" || v === undefined) continue;
+						rest[k] = v;
+					}
+					if (Object.keys(rest).length > 0) {
+						sections.push({ kind: "code", label: "参数", text: JSON.stringify(rest, null, 2) });
+					}
+				}
+			} else if (model.argsRaw.trim()) {
+				sections.push({ kind: "code", label: "参数", text: model.argsRaw });
+			}
+
+			if (model.done && model.outputRaw) {
+				const isErr = model.state === "error";
+				const parsedOut = safeParseJsonObject(model.outputRaw);
+				if (parsedOut && model.effectiveName === "read_file" && typeof parsedOut.content === "string") {
+					sections.push({ kind: "code", label: isErr ? "错误" : "文件内容", text: parsedOut.content, isError: isErr });
+				} else if (parsedOut && (typeof parsedOut.stdout === "string" || typeof parsedOut.stderr === "string")) {
+					const chunks = [];
+					if (parsedOut.stdout) chunks.push(parsedOut.stdout);
+					if (parsedOut.stderr) chunks.push(`[stderr]\n${parsedOut.stderr}`);
+					const code = parsedOut.exit_code ?? parsedOut.returncode;
+					const lbl = isErr ? "错误" : code && Number(code) !== 0 ? `输出 (exit ${code})` : "输出";
+					sections.push({ kind: "code", label: lbl, text: chunks.join("\n\n") || "(无输出)", isError: isErr });
+				} else if (parsedOut) {
+					sections.push({
+						kind: "code",
+						label: isErr ? "错误" : "输出",
+						text: JSON.stringify(parsedOut, null, 2),
+						isError: isErr,
+					});
+				} else {
+					sections.push({ kind: "code", label: isErr ? "错误" : "输出", text: model.outputRaw, isError: isErr });
+				}
+			}
+			return sections;
+		}
+
+		function ToolLeadingGlyph({ state, iconKind }) {
+			if (state === "running") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none",
+					className: "mbot-tool-spinner", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("circle", { cx: 8, cy: 8, r: 5.8, stroke: "currentColor", strokeWidth: 1.6, opacity: 0.22 }),
+						jsxRuntime.jsx("path", { d: "M13.8 8a5.8 5.8 0 0 0-5.8-5.8", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }),
+					],
+				});
+			}
+			if (state === "error") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("circle", { cx: 8, cy: 8, r: 6, stroke: "currentColor", strokeWidth: 1.4 }),
+						jsxRuntime.jsx("path", { d: "M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round" }),
+					],
+				});
+			}
+			if (state === "stopped") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("circle", { cx: 8, cy: 8, r: 6, stroke: "currentColor", strokeWidth: 1.4 }),
+						jsxRuntime.jsx("rect", { x: 5.7, y: 5.7, width: 4.6, height: 4.6, rx: 0.8, fill: "currentColor" }),
+					],
+				});
+			}
+			switch (iconKind) {
+				case "terminal":
+					return jsxRuntime.jsx("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: jsxRuntime.jsx("path", { d: "M2.8 4.2l3.6 3.3-3.6 3.3M8 11.4h5.2", stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round" }),
+					});
+				case "read":
+					return jsxRuntime.jsxs("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: [
+							jsxRuntime.jsx("path", { d: "M4 2.4h5.4l2.8 2.8v8.4H4z", stroke: "currentColor", strokeWidth: 1.3, strokeLinejoin: "round" }),
+							jsxRuntime.jsx("path", { d: "M6 8h4M6 10.6h2.8", stroke: "currentColor", strokeWidth: 1.2, strokeLinecap: "round" }),
+						],
+					});
+				case "edit":
+					return jsxRuntime.jsx("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: jsxRuntime.jsx("path", { d: "M10.8 2.8l2.4 2.4-7.2 7.2-3 .6.6-3 7.2-7.2z", stroke: "currentColor", strokeWidth: 1.3, strokeLinejoin: "round" }),
+					});
+				case "search":
+					return jsxRuntime.jsxs("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: [
+							jsxRuntime.jsx("circle", { cx: 7.2, cy: 7.2, r: 4.3, stroke: "currentColor", strokeWidth: 1.35 }),
+							jsxRuntime.jsx("path", { d: "M10.5 10.5l2.8 2.8", stroke: "currentColor", strokeWidth: 1.35, strokeLinecap: "round" }),
+						],
+					});
+				case "web":
+					return jsxRuntime.jsxs("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: [
+							jsxRuntime.jsx("circle", { cx: 8, cy: 8, r: 5.5, stroke: "currentColor", strokeWidth: 1.25 }),
+							jsxRuntime.jsx("path", { d: "M2.7 8h10.6M8 2.5c1.7 1.6 1.7 9.4 0 11M8 2.5c-1.7 1.6-1.7 9.4 0 11", stroke: "currentColor", strokeWidth: 1.15 }),
+						],
+					});
+				case "switch":
+					return jsxRuntime.jsx("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: jsxRuntime.jsx("path", { d: "M3 5.5h9.5m0 0L9.8 3m2.7 2.5L9.8 8M13 10.5H3.5m0 0L6.2 8m-2.7 2.5L6.2 13", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" }),
+					});
+				case "attach":
+					return jsxRuntime.jsx("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: jsxRuntime.jsx("path", { d: "M11.6 7.4l-4.5 4.5a2.6 2.6 0 0 1-3.7-3.7l5-5a1.75 1.75 0 0 1 2.5 2.5l-4.8 4.8a.9.9 0 0 1-1.3-1.3l4-4", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round" }),
+					});
+				default:
+					return jsxRuntime.jsx("svg", {
+						width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+						children: jsxRuntime.jsx("rect", { x: 3.2, y: 3.2, width: 9.6, height: 9.6, rx: 2.2, stroke: "currentColor", strokeWidth: 1.3 }),
+					});
+			}
+		}
+
+		function TruncatedPre({ text, isError }) {
+			const [showAll, setShowAll] = react.useState(false);
+			const str = String(text ?? "");
+			const needsCut = str.length > TOOL_TEXT_PREVIEW_LIMIT && !showAll;
+			const shown = needsCut ? `${str.slice(0, TOOL_TEXT_PREVIEW_LIMIT)}\n…` : str;
+			return jsxRuntime.jsxs(jsxRuntime.Fragment || react.Fragment, {
+				children: [
+					jsxRuntime.jsx("pre", {
+						className: "mbot-tool-pre",
+						"data-error": isError || undefined,
+						children: shown,
+					}),
+					needsCut &&
+						jsxRuntime.jsx("button", {
+							type: "button",
+							className: "mbot-tool-more",
+							onClick: () => setShowAll(true),
+							children: `显示全部（${str.length.toLocaleString("en-US")} 字符）`,
+						}),
+				],
+			});
+		}
+
+		function MbotToolCard({ toolName, block, openFile, inspect }) {
+			const [expanded, setExpanded] = react.useState(false);
+			const model = react.useMemo(() => deriveMbotToolModel(toolName, block), [toolName, block]);
+			const open = expanded && model.expandable;
+			const sections = react.useMemo(() => (open ? buildExpandedSections(model) : []), [open, model]);
+			const wireTitle = model.wrappedViaCallTool
+				? `call_tool → ${model.effectiveName}`
+				: model.effectiveName || model.rawName || "tool";
+
+			return jsxRuntime.jsxs("div", {
+				className: "mbot-tool",
+				"data-tool": model.effectiveName || model.rawName,
+				"data-state": model.state,
+				"data-open": open || undefined,
+				children: [
+					jsxRuntime.jsxs("button", {
+						type: "button",
+						className: "mbot-tool-row",
+						"data-expandable": String(model.expandable),
+						"aria-expanded": model.expandable ? open : undefined,
+						title: model.purpose ? `${model.purpose} (${wireTitle})` : wireTitle,
+						onClick: () => {
+							if (model.expandable) setExpanded((v) => !v);
+						},
+						children: [
+							jsxRuntime.jsx("span", {
+								className: "mbot-tool-icon",
+								children: jsxRuntime.jsx(ToolLeadingGlyph, { state: model.state, iconKind: model.iconKind }),
+							}),
+							jsxRuntime.jsx("span", {
+								className: "mbot-tool-purpose",
+								children: model.headline,
+							}),
+							model.showBadge &&
+								jsxRuntime.jsx("span", {
+									className: "mbot-tool-name",
+									title: wireTitle,
+									children: model.displayTool,
+								}),
+							model.state === "error" &&
+								jsxRuntime.jsx("span", {
+									className: "mbot-tool-status",
+									"data-kind": "error",
+									children: "失败",
+								}),
+							model.state === "stopped" &&
+								jsxRuntime.jsx("span", {
+									className: "mbot-tool-status",
+									"data-kind": "stopped",
+									children: "已中断",
+								}),
+							model.expandable &&
+								jsxRuntime.jsx("span", {
+									className: "mbot-tool-chevron",
+									"aria-hidden": true,
+									children: jsxRuntime.jsx("svg", {
+										width: 11, height: 11, viewBox: "0 0 12 12", fill: "none",
+										children: jsxRuntime.jsx("path", {
+											d: "M4.5 2.5L8 6L4.5 9.5",
+											stroke: "currentColor",
+											strokeWidth: 1.4,
+											strokeLinecap: "round",
+											strokeLinejoin: "round",
+										}),
+									}),
+								}),
+						],
+					}),
+					open &&
+						jsxRuntime.jsxs("div", {
+							className: "mbot-tool-panel",
+							children: [
+								jsxRuntime.jsxs("div", {
+									className: "mbot-tool-panel-head",
+									children: [
+										jsxRuntime.jsx("span", { className: "mbot-tool-wire", children: wireTitle }),
+										model.meta && jsxRuntime.jsx("span", { className: "mbot-tool-meta", children: model.meta }),
+										jsxRuntime.jsxs("span", {
+											className: "mbot-tool-actions",
+											children: [
+												model.openablePath &&
+													typeof openFile === "function" &&
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-tool-action",
+														onClick: () => openFile(model.openablePath),
+														children: "在侧边栏打开",
+													}),
+												typeof inspect === "function" &&
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-tool-action",
+														onClick: () => inspect(),
+														children: "查看轨迹",
+													}),
+											],
+										}),
+									],
+								}),
+								sections.map((sec, idx) =>
+									jsxRuntime.jsxs(
+										"div",
+										{
+											className: "mbot-tool-section",
+											children: [
+												jsxRuntime.jsx("div", {
+													className: "mbot-tool-section-label",
+													"data-error": sec.isError || undefined,
+													children: sec.label,
+												}),
+												sec.kind === "purpose"
+													? jsxRuntime.jsx("p", { className: "mbot-tool-full-purpose", children: sec.text })
+													: jsxRuntime.jsx(TruncatedPre, { text: sec.text, isError: sec.isError }),
+											],
+										},
+										`${sec.label}-${idx}`,
+									),
+								),
+							],
+						}),
+				],
+			});
+		}
+
+		function mbotCallName(block) {
+			if (!block || typeof block !== "object") return "";
+			return "kind" in block ? block.call?.name ?? "" : block.name ?? "";
+		}
+
+		const MbotToolCallItem = react.memo
+			? react.memo(function MbotToolCallItem({ renderSlot, callId, toolName, block, openFile, cwd, home, inspectCall, loadImage, children }) {
+					const owner = react.useMemo(
+						() => ({
+							callId,
+							toolName,
+							block,
+							openFile,
+							cwd,
+							home,
+							loadImage,
+							inspect: typeof inspectCall === "function" ? () => inspectCall(callId) : undefined,
+						}),
+						[callId, toolName, block, openFile, cwd, home, loadImage, inspectCall],
+					);
+					const fallback = jsxRuntime.jsx(MbotToolCard, {
+						toolName,
+						block,
+						openFile,
+						inspect: owner.inspect,
+					});
+					return jsxRuntime.jsxs("div", {
+						className: "mbot-tool-tree",
+						"data-chat-anchor-key": `call:${callId}`,
+						"data-chat-call-id": callId,
+						children: [
+							typeof renderSlot === "function"
+								? renderSlot("tool.call.toolview", owner, { entryKey: toolName, fallback })
+								: fallback,
+							children,
+						],
+					});
+				})
+			: function MbotToolCallItem(props) {
+					return jsxRuntime.jsx(MbotToolCard, props);
+				};
+
+		function MbotToolCallBranch({ renderSlot, block, cwd, home, openFile, inspectCall, loadImage }) {
+			const subCalls = Array.isArray(block?.subCalls) ? block.subCalls : [];
+			return jsxRuntime.jsx(MbotToolCallItem, {
+				renderSlot,
+				callId: block.callId,
+				toolName: mbotCallName(block),
+				block,
+				openFile,
+				cwd,
+				home,
+				inspectCall,
+				loadImage,
+				children:
+					subCalls.length > 0
+						? jsxRuntime.jsx("div", {
+								className: "mbot-tool-subcalls",
+								"data-subcalls": true,
+								children: subCalls.map((child) =>
+									jsxRuntime.jsx(
+										MbotToolCallBranch,
+										{
+											renderSlot,
+											block: child,
+											cwd,
+											home,
+											openFile,
+											inspectCall,
+											loadImage,
+										},
+										child.callId,
+									),
+								),
+							})
+						: null,
+			});
+		}
+
+		function installCompactToolCalls(ctx) {
+			function MbotToolCallTree({ renderSlot, node, cwd, openFile, inspectCall, loadImage }) {
+				const block = node?.data?.root;
+				if (!block) return null;
+				const home = ctx.get?.("remote")?.$host?.home;
+				return jsxRuntime.jsx(MbotToolCallBranch, {
+					renderSlot,
+					block,
+					cwd,
+					home,
+					openFile,
+					inspectCall,
+					loadImage,
+				});
+			}
+			ctx.effect(
+				() =>
+					ctx.slots.inject("conversation.chat.node", () =>
+						ctx.slots.register(
+							{
+								name: "conversation.chat.node",
+								key: "tool-call",
+								locale: "conversation",
+								children: {
+									"tool.call.toolview": {
+										kind: "keyed",
+										scope: "session",
+									},
+								},
+							},
+							MbotToolCallTree,
+						),
+					),
+				"lab-mbot: compact purpose-first tool-call tree",
+			);
+		}
+
 		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
@@ -1029,6 +1834,7 @@ body[data-ds-dark-theme] {
 			setupMobileDrawer();
 			installLocaleOverrides(ctx);
 			installCommandViewCleanup(ctx);
+			installCompactToolCalls(ctx);
 			installChatFileMentions(ctx);
 			installDefaultSessionNavigation(ctx);
 			ctx.effect(() => {
@@ -1039,6 +1845,9 @@ body[data-ds-dark-theme] {
 				}
 			}, "lab-mbot: workspace root header label");
 		}
+
+		exports._deriveMbotToolModel = deriveMbotToolModel;
+		exports._buildExpandedSections = buildExpandedSections;
 
 		exports.apply = apply;
 		exports.inject = inject;

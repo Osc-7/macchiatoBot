@@ -636,4 +636,174 @@ for (const order of ["deliv-first", "lab-first"]) {
 	console.log("ok: brand Logo A, locale overrides, permission slot cleanup, and login HTML");
 }
 
+/* ── 6. Compact purpose-first tool-call card & slot registration ── */
+{
+	const plugin = loadClientPlugin();
+	const registeredSlots = [];
+	const toolRoot = new Context();
+	toolRoot.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			registeredSlots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	toolRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "s1" }), subscribe: () => () => {} } });
+	toolRoot.plugin({ name: "@lab/dsh-agent-mbot", ...plugin });
+	await new Promise((r) => setTimeout(r, 25));
+
+	const toolSlot = registeredSlots.find(
+		(s) => s.opts?.name === "conversation.chat.node" && s.opts?.key === "tool-call",
+	);
+	assert.ok(toolSlot, "expected conversation.chat.node key=tool-call registration");
+	assert.equal(toolSlot.opts?.children?.["tool.call.toolview"]?.kind, "keyed");
+
+	const derive = plugin._deriveMbotToolModel;
+	const expand = plugin._buildExpandedSections;
+	assert.equal(typeof derive, "function");
+	assert.equal(typeof expand, "function");
+
+	/* Settled bash with purpose + raw multiline command */
+	const bashModel = derive("bash", {
+		kind: "tool-result",
+		callId: "c-bash",
+		call: {
+			name: "bash",
+			argsRaw: JSON.stringify({ command: "echo hi\nls -la", purpose: "检查当前目录文件", timeout: 90 }),
+		},
+		content: [{ type: "text", text: "hi\ntotal 4" }],
+		isError: false,
+		subCalls: [],
+	});
+	assert.equal(bashModel.state, "ok");
+	assert.equal(bashModel.headline, "检查当前目录文件");
+	assert.equal(bashModel.displayTool, "bash");
+	assert.equal(bashModel.showBadge, true);
+	assert.equal(bashModel.meta, "timeout 90s");
+	const bashSecs = expand(bashModel);
+	assert.deepEqual(
+		Array.from(bashSecs, (s) => s.label),
+		["目的", "命令", "输出"],
+	);
+	assert.equal(bashSecs[1].text, "echo hi\nls -la");
+
+	/* Mid-stream incomplete JSON extracts partial purpose cleanly */
+	const streaming = derive("bash", {
+		callId: "c-stream",
+		name: "bash",
+		argsRaw: '{"command":"python3 a.py","purpose":"对比两次 unknown 的记录',
+		subCalls: [],
+	});
+	assert.equal(streaming.state, "running");
+	assert.equal(streaming.headline, "对比两次 unknown 的记录");
+	assert.equal(streaming.displayTool, "bash");
+
+	/* call_tool unwraps inner tool name & omits duplicate purpose in args */
+	const wrapped = derive("call_tool", {
+		kind: "tool-result",
+		callId: "c-wrap",
+		call: {
+			name: "call_tool",
+			argsRaw: JSON.stringify({
+				name: "chat_search",
+				arguments: { query: "中国移动 JD", top_k: 5 },
+				purpose: "找回 12-05 讨论的 JD 原文",
+			}),
+		},
+		content: [{ type: "text", text: '{"hits": 2}' }],
+		isError: false,
+		subCalls: [],
+	});
+	assert.equal(wrapped.wrappedViaCallTool, true);
+	assert.equal(wrapped.displayTool, "chat_search");
+	assert.equal(wrapped.headline, "找回 12-05 讨论的 JD 原文");
+	const wrappedSecs = expand(wrapped);
+	assert.equal(wrappedSecs[0].label, "目的");
+	assert.equal(wrappedSecs[1].label, "参数");
+	assert.ok(!wrappedSecs[1].text.includes('"purpose"'));
+	assert.ok(wrappedSecs[1].text.includes("中国移动 JD"));
+
+	/* MCP tool name shortening */
+	const mcp = derive("mcp__google-workspace__search_gmail_messages", {
+		callId: "c-mcp",
+		name: "mcp__google-workspace__search_gmail_messages",
+		argsRaw: JSON.stringify({ query: "invoice", purpose: "检索最新账单邮件" }),
+		subCalls: [],
+	});
+	assert.equal(mcp.displayTool, "google-workspace/search_gmail_messages");
+	assert.equal(mcp.headline, "检索最新账单邮件");
+
+	/* read_file decodes content & provides openablePath */
+	const readM = derive("read_file", {
+		kind: "tool-result",
+		callId: "c-read",
+		call: {
+			name: "read_file",
+			argsRaw: JSON.stringify({ path: "/home/m_principal_bf3212b1/notes/a.md", purpose: "核对实验记录" }),
+		},
+		content: [{ type: "text", text: JSON.stringify({ path: "/home/m_principal_bf3212b1/notes/a.md", content: "# H1\nline2" }) }],
+		isError: false,
+		subCalls: [],
+	});
+	assert.equal(readM.openablePath, "/home/m_principal_bf3212b1/notes/a.md");
+	const readSecs = expand(readM);
+	assert.equal(readSecs.find((s) => s.label === "文件内容")?.text, "# H1\nline2");
+
+	/* modify_file renders before/after cleanly */
+	const modM = derive("modify_file", {
+		kind: "tool-result",
+		callId: "c-mod",
+		call: {
+			name: "modify_file",
+			argsRaw: JSON.stringify({ path: "src/a.py", mode: "search_replace", old_text: "a=1", new_text: "a=2", purpose: "更新默认值" }),
+		},
+		content: [{ type: "text", text: '{"ok":true}' }],
+		isError: false,
+		subCalls: [],
+	});
+	assert.deepEqual(
+		Array.from(expand(modM), (s) => s.label),
+		["目的", "参数", "替换前", "替换后", "输出"],
+	);
+
+	/* Legacy call without purpose falls back cleanly to query/path; error/stopped states tracked */
+	const legacy = derive("web_search", {
+		kind: "tool-result",
+		callId: "c-leg",
+		call: { name: "web_search", argsRaw: JSON.stringify({ query: "Wan DiT KV cache" }) },
+		content: [{ type: "text", text: "network timeout" }],
+		isError: true,
+		subCalls: [],
+	});
+	assert.equal(legacy.state, "error");
+	assert.equal(legacy.headline, "network timeout");
+	assert.ok(!legacy.headline.includes("·"));
+
+	const stopped = derive("bash", {
+		kind: "tool-result",
+		callId: "c-stop",
+		call: { name: "bash", argsRaw: JSON.stringify({ command: "sleep 99", purpose: "等待任务完成" }) },
+		content: [],
+		error: { code: "interrupted", name: "AbortError" },
+		isError: false,
+		subCalls: [],
+	});
+	assert.equal(stopped.state, "stopped");
+
+	/* Invoking MbotToolCallTree passes through child slot delegation cleanly */
+	let delegatedKey = "";
+	toolSlot.comp({
+		node: { data: { root: { callId: "c-1", name: "read_file", argsRaw: '{"path":"a.md","purpose":"读文档"}', subCalls: [] } } },
+		renderSlot: (name, _owner, opts) => {
+			if (name === "tool.call.toolview") delegatedKey = opts.entryKey;
+			return opts.fallback;
+		},
+		cwd: "/home/ubuntu",
+		openFile: () => {},
+		inspectCall: () => {},
+	});
+	assert.equal(delegatedKey, "");
+	console.log("ok: compact purpose-first tool-call model & slot");
+}
+
 process.exit(0);

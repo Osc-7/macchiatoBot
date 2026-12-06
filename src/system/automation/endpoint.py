@@ -29,6 +29,8 @@ TurnRunner = Callable[
     Awaitable[CommitPayload],
 ]
 
+DEFAULT_MAIN_THREAD_TITLE = "主对话"
+
 _CHANNEL_HOME_TITLE = {
     "cli": "CLI",
     "feishu": "飞书",
@@ -505,6 +507,55 @@ class AgentEndpoint:
         self.note_online(auth, thread_id)
         return thread_id
 
+    def main_thread(self, auth: AuthContext) -> str | None:
+        """Return the owner's unique open ``is_main=True`` chat Thread id, if set."""
+        store = self._store_for(auth.owner_ref)
+        main = store.get_main_thread()
+        return main.thread_id if main is not None else None
+
+    def switch_to_main(self, auth: AuthContext) -> str:
+        """Clear this entry's topic override and return the owner's main Thread id."""
+        store = self._store_for(auth.owner_ref)
+        main = store.get_main_thread()
+        if main is not None:
+            self._clear_override(auth)
+            self.note_online(auth, main.thread_id)
+            return main.thread_id
+        self._clear_override(auth)
+        tid = self._resolve_thread(auth, None, store)
+        self.note_online(auth, tid)
+        return tid
+
+    def promote_main_thread(
+        self,
+        auth: AuthContext,
+        thread_id: str,
+        *,
+        title: str | None = DEFAULT_MAIN_THREAD_TITLE,
+        reset_channels: tuple[str, ...] = ("cli", "feishu"),
+    ) -> dict[str, Any]:
+        """Promote an owned open chat Thread to the Principal's unified main Thread."""
+        store = self._store_for(auth.owner_ref)
+        tid = (thread_id or "").strip() or self.active_thread(auth) or ""
+        if not tid:
+            raise ValueError("thread_id 不能为空")
+        self._require_owned_thread(store, tid)
+        updated = store.set_main_thread(tid, title=title, lock_title=True)
+        cleared = 0
+        wanted = {str(ch).strip().lower() for ch in (reset_channels or ()) if str(ch).strip()}
+        if wanted:
+            for ch, ep, ov_tid in self._auth.list_endpoint_overrides(auth.owner_ref):
+                if ch.strip().lower() in wanted and ov_tid != updated.thread_id:
+                    self._auth.clear_endpoint_override(auth.owner_ref, ch, ep)
+                    cleared += 1
+        self._auth.set_active_thread(auth.owner_ref, updated.thread_id)
+        return {
+            "thread_id": updated.thread_id,
+            "title": updated.title,
+            "is_main": bool((updated.meta or {}).get("is_main")),
+            "cleared_overrides": cleared,
+        }
+
     def follow_default(self, auth: AuthContext) -> str | None:
         """Explicitly share the Principal's last-used Thread on this entry.
 
@@ -580,6 +631,7 @@ class AgentEndpoint:
                     "thread_id": item.thread_id,
                     "title": item.title,
                     "title_locked": bool((item.meta or {}).get("title_locked")),
+                    "is_main": bool((item.meta or {}).get("is_main")),
                     "kind": item.kind,
                     "head_seq": item.head_seq,
                     "created_at": getattr(item, "created_at", item.updated_at),
@@ -660,6 +712,7 @@ class AgentEndpoint:
         info["active_thread_id"] = (
             self.active_thread(auth) or self.existing_chat_thread(auth) or ""
         )
+        info["main_thread_id"] = self.main_thread(auth) or ""
         if auth.owner_ref == auth.principal_id:
             try:
                 bindings = self._auth.list_bindings(auth.principal_id)
@@ -708,6 +761,7 @@ class AgentEndpoint:
                     {
                         "seq": ev.seq,
                         "role": "user",
+                        "channel_id": str(ev.channel_id or "").strip(),
                         "content": text,
                         "timestamp": ev.created_at,
                     }
@@ -743,9 +797,41 @@ class AgentEndpoint:
                         "seq": ev.seq,
                         "role": "assistant",
                         "kind": "cron_result",
+                        "category": "cron",
                         "job_name": str(ev.payload.get("job_name") or "定时任务").strip() or "定时任务",
                         "status": str(ev.payload.get("status") or "finished").strip() or "finished",
                         "content": text,
+                        "timestamp": ev.created_at,
+                    }
+                )
+            elif ev.kind == "digest_card":
+                payload = ev.payload if isinstance(ev.payload, dict) else {}
+                summary = str(payload.get("summary") or ev.text or "").strip()
+                title = str(payload.get("title") or "摘要").strip() or "摘要"
+                raw_bullets = payload.get("bullets")
+                bullets = (
+                    [str(b).strip() for b in raw_bullets if str(b).strip()]
+                    if isinstance(raw_bullets, list)
+                    else []
+                )
+                body_text = str(ev.text or summary).strip()
+                if not body_text and not bullets:
+                    continue
+                rows.append(
+                    {
+                        "seq": ev.seq,
+                        "role": "assistant",
+                        "kind": "digest_card",
+                        "category": str(payload.get("category") or "topic").strip() or "topic",
+                        "title": title,
+                        "summary": summary or title,
+                        "bullets": bullets,
+                        "status": str(payload.get("status") or "finished").strip() or "finished",
+                        "source_thread_id": str(payload.get("source_thread_id") or "").strip(),
+                        "source_ref": str(payload.get("source_ref") or "").strip(),
+                        "digest_key": str(payload.get("digest_key") or "").strip(),
+                        "seq_range": payload.get("seq_range") if isinstance(payload.get("seq_range"), list) else [],
+                        "content": body_text,
                         "timestamp": ev.created_at,
                     }
                 )
@@ -768,6 +854,9 @@ class AgentEndpoint:
         if current:
             return current
         store = self._store_for(auth.owner_ref)
+        main = store.get_main_thread()
+        if main is not None:
+            return main.thread_id
         active = self._auth.get_active_thread(auth.owner_ref)
         if active:
             meta = store.get_thread(active)
@@ -800,15 +889,19 @@ class AgentEndpoint:
             if override == thread_id:
                 self._clear_override(auth)
             if self._auth.get_active_thread(auth.owner_ref) == thread_id:
-                remaining = store.list_threads(limit=1, kinds=["chat"])
-                if remaining:
-                    self._auth.set_active_thread(auth.owner_ref, remaining[0].thread_id)
+                main = store.get_main_thread()
+                if main is not None:
+                    self._auth.set_active_thread(auth.owner_ref, main.thread_id)
                 else:
-                    with self._auth._write() as cur:
-                        cur.execute(
-                            "DELETE FROM active_threads WHERE owner_ref=?",
-                            (auth.owner_ref,),
-                        )
+                    remaining = store.list_threads(limit=1, kinds=["chat"])
+                    if remaining:
+                        self._auth.set_active_thread(auth.owner_ref, remaining[0].thread_id)
+                    else:
+                        with self._auth._write() as cur:
+                            cur.execute(
+                                "DELETE FROM active_threads WHERE owner_ref=?",
+                                (auth.owner_ref,),
+                            )
         return ok
 
     def _resolve_thread(
@@ -831,6 +924,10 @@ class AgentEndpoint:
         return self._ensure_home_thread(auth, store)
 
     def _adopt_open_chat(self, auth: AuthContext, store: ThreadStore) -> str | None:
+        # 优先落到 Principal 的唯一主对话，实现飞书 / CLI / Web 无感共用同一主线。
+        main = store.get_main_thread()
+        if main is not None:
+            return main.thread_id
         active = self._auth.get_active_thread(auth.owner_ref)
         if active:
             meta = store.get_thread(active)
@@ -844,6 +941,14 @@ class AgentEndpoint:
         return None
 
     def _ensure_home_thread(self, auth: AuthContext, store: ThreadStore) -> str:
+        is_personal = auth.owner_ref == auth.principal_id
+        if is_personal:
+            created = store.create_thread(
+                title=DEFAULT_MAIN_THREAD_TITLE,
+                kind="chat",
+                meta={"is_main": True, "title_locked": True},
+            )
+            return created.thread_id
         title = _CHANNEL_HOME_TITLE.get(auth.channel_id, auth.channel_id or "chat")
         created = store.create_thread(title=title, kind="chat")
         self._set_override(auth, created.thread_id)

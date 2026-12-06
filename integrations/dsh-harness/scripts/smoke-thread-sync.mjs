@@ -13,6 +13,7 @@ process.env.DSH_HOME = tempHome;
 
 try {
 	const {
+		buildMirroredUserMessageId,
 		buildMirrorTurnEvents,
 		dshPresetToMode,
 		extractRemoteLogin,
@@ -200,7 +201,7 @@ try {
 	assert.equal(dshPresetToMode("danger-full-access"), "yolo");
 	assert.equal(dshPresetToMode("custom"), "");
 
-	/* 9. cron_result notice events synthesize a compact user trigger so DSH bumps lastPromptAt */
+	/* 9. cron_result & digest_card emit native command/run + command/done (`mbot-digest`) without fake bubbles */
 	const cronEvents = buildMirrorTurnEvents(
 		[
 			{
@@ -221,16 +222,71 @@ try {
 				content: "同步失败：超时",
 				timestamp: "2026-12-04T23:05:00+00:00",
 			},
+			{
+				seq: 52,
+				role: "assistant",
+				kind: "digest_card",
+				category: "topic",
+				title: "部署 Nginx 代理",
+				summary: "已完成 18767 端口 TLS 反代",
+				bullets: ["新增 websocket upgrade header", "reload 后 200 正常"],
+				source_thread_id: "t_topic_nginx",
+				status: "archived",
+				digest_key: "topic:t_topic_nginx:1-12",
+				seq_range: [1, 12],
+				content: "已完成 18767 端口 TLS 反代\n- 新增 websocket upgrade header",
+				timestamp: "2026-12-04T23:10:00+00:00",
+			},
+			{
+				seq: 53,
+				role: "user",
+				channel_id: "feishu",
+				content: "手机上发一条",
+				timestamp: "2026-12-04T23:11:00+00:00",
+			},
+			{
+				seq: 54,
+				role: "assistant",
+				content: "收到",
+				timestamp: "2026-12-04T23:11:02+00:00",
+			},
 		],
 		{ startSeq: 0, startTurn: 1 },
 	);
+	const cmdRuns = cronEvents.filter((e) => e.type === "command/run");
+	const cmdDones = cronEvents.filter((e) => e.type === "command/done");
+	assert.equal(cmdRuns.length, 3);
+	assert.equal(cmdDones.length, 3);
+	for (let i = 0; i < 3; i += 1) {
+		assert.equal(cmdRuns[i].data.name, "mbot-digest");
+		assert.deepEqual(cmdRuns[i].data.source, { kind: "user" });
+		assert.equal(cmdDones[i].data.commandId, cmdRuns[i].data.commandId);
+	}
+	const cronOkMeta = JSON.parse(cmdRuns[0].data.args);
+	assert.equal(cronOkMeta.category, "cron");
+	assert.equal(cronOkMeta.title, "morning_update");
+	assert.equal(cmdDones[0].data.kind, "success");
+	assert.equal(cmdDones[0].data.text, "今日日程：10:00 组会");
+	assert.equal(cmdDones[1].data.kind, "error");
+	const topicMeta = JSON.parse(cmdRuns[2].data.args);
+	assert.equal(topicMeta.category, "topic");
+	assert.equal(topicMeta.title, "部署 Nginx 代理");
+	assert.equal(topicMeta.status, "archived");
+	assert.equal(topicMeta.sourceThreadId, "t_topic_nginx");
+	assert.deepEqual(topicMeta.bullets, ["新增 websocket upgrade header", "reload 后 200 正常"]);
+	assert.deepEqual(topicMeta.seqRange, [1, 12]);
+	assert.equal(cmdDones[2].data.kind, "success");
+
+	/* Only real user/assistant turn increments turn count; non-web channel encoded in message id */
 	const cronUsers = cronEvents.filter((e) => e.type === "user/message");
-	const cronAssistants = cronEvents.filter((e) => e.type === "assistant/message");
-	assert.equal(cronUsers.length, 2);
-	assert.equal(cronUsers[0].data.source.kind, "user");
-	assert.equal(cronUsers[0].data.content[0].text, "[定时任务] morning_update");
-	assert.equal(cronUsers[1].data.content[0].text, "[定时任务] daily_memory_sync（失败）");
-	assert.equal(cronAssistants[0].data.message.content[0].text, "今日日程：10:00 组会");
+	assert.equal(cronUsers.length, 1);
+	assert.equal(maxTurnNumberInEvents(cronEvents), 1);
+	assert.ok(cronUsers[0].data.id.startsWith("mbot-src-feishu-"));
+	assert.equal(buildMirroredUserMessageId("feishu", "u-1"), "mbot-src-feishu-u-1");
+	assert.equal(buildMirroredUserMessageId("cli", "u-2"), "mbot-src-cli-u-2");
+	assert.equal(buildMirroredUserMessageId("dsh", "u-3"), "u-3");
+	assert.equal(buildMirroredUserMessageId("web", "u-4"), "u-4");
+	assert.equal(buildMirroredUserMessageId("", "u-5"), "u-5");
 
 	/* 10. selectStaleBlankSessions: pre-boot orphan, post-boot duplicate, idle detached, and safety guards */
 	const { selectStaleBlankSessions } = await import("../lib/thread-sync.js");

@@ -480,6 +480,7 @@ export function apply(ctx) {
 			lastDisplayTitle: desiredDisplay,
 			lastRemoteLogin: remoteLogin,
 			lastRemotePath: remotePath,
+			isMain: Boolean(thread.is_main),
 			lastEffectiveMode: effectiveMode,
 			...(remoteLogin ? { recentRemoteLogin: remoteLogin, recentRemoteAt: Date.now() } : {}),
 		});
@@ -648,6 +649,10 @@ export function apply(ctx) {
 
 		if (entry.lastBaseTitle !== effectiveDaemonBase) {
 			metaPatch.lastBaseTitle = effectiveDaemonBase;
+		}
+		const threadIsMain = Boolean(thread.is_main);
+		if (Boolean(entry.isMain) !== threadIsMain) {
+			metaPatch.isMain = threadIsMain;
 		}
 		const remoteChanged =
 			(entry.lastRemoteLogin ?? "") !== remoteLogin || (entry.lastRemotePath ?? "") !== remotePath;

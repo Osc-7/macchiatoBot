@@ -363,6 +363,19 @@ class AuthStore:
         ).fetchone()
         return _principal(row) if row else None
 
+    def list_principals(self, *, status: str | None = None) -> list[Principal]:
+        """List principals, optionally filtered by ``status`` (e.g. ``'active'``)."""
+        if status is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM principals WHERE status=? ORDER BY created_at ASC",
+                (str(status),),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM principals ORDER BY created_at ASC"
+            ).fetchall()
+        return [_principal(row) for row in rows]
+
     def get_principal_by_legacy(self, legacy_key: str) -> Principal | None:
         row = self._conn.execute(
             "SELECT * FROM principals WHERE legacy_key=?",

@@ -385,6 +385,7 @@ class ThreadStore:
         patch: dict[str, Any],
         *,
         replace: bool = False,
+        touch_updated_at: bool = True,
     ) -> ThreadMeta:
         """Atomically merge (or replace) ``meta_json`` on an owned Thread."""
         now = _now()
@@ -395,9 +396,10 @@ class ThreadStore:
             else:
                 merged = dict(row.meta)
                 merged.update(patch or {})
+            next_updated = now if touch_updated_at else row.updated_at
             cur.execute(
                 "UPDATE threads SET meta_json=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
-                (_json(merged), now, thread_id, self.owner_ref),
+                (_json(merged), next_updated, thread_id, self.owner_ref),
             )
             updated = cur.execute(
                 "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
@@ -454,6 +456,89 @@ class ThreadStore:
             ).fetchone()
             return self._thread(updated)
 
+    def get_main_thread(self) -> ThreadMeta | None:
+        """Return the owner's single open ``is_main=True`` chat Thread, if any."""
+        with self._read() as cur:
+            row = cur.execute(
+                """
+                SELECT * FROM threads
+                WHERE owner_ref=? AND status='open' AND kind='chat'
+                  AND json_extract(meta_json, '$.is_main') = 1
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (self.owner_ref,),
+            ).fetchone()
+            return self._thread(row) if row is not None else None
+
+    def set_main_thread(
+        self,
+        thread_id: str,
+        *,
+        title: str | None = None,
+        lock_title: bool = True,
+    ) -> ThreadMeta:
+        """Atomically promote an owned open ``chat`` Thread as the owner's unique main Thread.
+
+        Clears ``is_main`` from any other Thread owned by this store without touching
+        ``updated_at`` so historical chronological ordering stays intact.
+        """
+        clean_tid = str(thread_id or "").strip()
+        if not clean_tid:
+            raise ValueError("thread_id 不能为空")
+        clean_title = str(title).strip() if title is not None else None
+        with self._write() as cur:
+            target = self._thread_for_cursor(cur, clean_tid)
+            if target.status != "open":
+                raise ValueError(f"只能将 open 状态的对话设为主对话: {clean_tid}")
+            if target.kind != "chat":
+                raise ValueError(f"只能将 chat 类型的对话设为主对话: {target.kind}")
+            others = cur.execute(
+                """
+                SELECT thread_id, meta_json FROM threads
+                WHERE owner_ref=? AND thread_id<>?
+                  AND json_extract(meta_json, '$.is_main') = 1
+                """,
+                (self.owner_ref, clean_tid),
+            ).fetchall()
+            for other in others:
+                raw_meta = other["meta_json"] if hasattr(other, "keys") else other[1]
+                other_id = other["thread_id"] if hasattr(other, "keys") else other[0]
+                try:
+                    parsed = json.loads(raw_meta) if raw_meta else {}
+                except Exception:
+                    parsed = {}
+                if not isinstance(parsed, dict):
+                    parsed = {}
+                parsed.pop("is_main", None)
+                cur.execute(
+                    "UPDATE threads SET meta_json=? WHERE thread_id=? AND owner_ref=?",
+                    (_json(parsed), other_id, self.owner_ref),
+                )
+            merged = dict(target.meta or {})
+            merged["is_main"] = True
+            if lock_title:
+                merged["title_locked"] = True
+            next_title = clean_title if clean_title else target.title
+            cur.execute(
+                "UPDATE threads SET title=?, meta_json=? WHERE thread_id=? AND owner_ref=?",
+                (next_title, _json(merged), clean_tid, self.owner_ref),
+            )
+            updated = cur.execute(
+                "SELECT * FROM threads WHERE thread_id=? AND owner_ref=?",
+                (clean_tid, self.owner_ref),
+            ).fetchone()
+            return self._thread(updated)
+
+    def has_running_turn(self, thread_id: str) -> bool:
+        """Return True if ``thread_id`` currently has a turn in ``running`` state."""
+        with self._read() as cur:
+            row = cur.execute(
+                "SELECT 1 FROM turns WHERE thread_id=? AND status='running' LIMIT 1",
+                (str(thread_id or "").strip(),),
+            ).fetchone()
+            return row is not None
+
     def append_notice_event(
         self,
         thread_id: str,
@@ -463,14 +548,18 @@ class ThreadStore:
         payload: dict[str, Any] | None = None,
         channel_id: str | None = "cron",
         dedupe_key: str | None = None,
+        touch_updated_at: bool = True,
+        skip_if_running: bool = False,
     ) -> int | None:
         """Atomically append a non-turn display notice event (``role=None``) to an owned Thread.
 
         Because ``role`` is ``None``, ``ContextBuilder`` ignores it (avoiding duplicate
         prompt injection when the same item also sits in ``thread_inbox``), while
-        ``threads.head_seq`` and ``threads.updated_at`` advance so frontends (DSH, CLI,
-        Dashboard) sync it chronologically and bubble the Thread to the top.
-        Returns the assigned ``seq``, or ``None`` when deduplicated by ``dedupe_key``.
+        ``threads.head_seq`` (and optionally ``threads.updated_at``) advances so frontends
+        (DSH, CLI, Dashboard) sync it chronologically.
+        When ``skip_if_running=True`` and a turn is currently running on ``thread_id``,
+        returns ``None`` without touching ``head_seq`` to avoid CAS ``ThreadConflict``.
+        Returns the assigned ``seq``, or ``None`` when deduplicated or skipped.
         """
         clean_kind = str(kind or "").strip()
         if not clean_kind:
@@ -483,6 +572,13 @@ class ThreadStore:
         now = _now()
         with self._write() as cur:
             row = self._thread_for_cursor(cur, thread_id)
+            if skip_if_running:
+                running = cur.execute(
+                    "SELECT 1 FROM turns WHERE thread_id=? AND status='running' LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                if running is not None:
+                    return None
             if clean_dedupe:
                 dup = cur.execute(
                     "SELECT seq FROM events WHERE thread_id=? AND kind=? "
@@ -526,9 +622,10 @@ class ThreadStore:
                         clean_kind,
                     ),
                 )
+            next_updated = now if touch_updated_at else row.updated_at
             cur.execute(
                 "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=? AND owner_ref=?",
-                (next_seq, now, thread_id, self.owner_ref),
+                (next_seq, next_updated, thread_id, self.owner_ref),
             )
             return next_seq
 
@@ -644,11 +741,13 @@ class ThreadStore:
             rows = cur.fetchall()
         return [self._summary(row) for row in rows]
 
-    def archive_thread(self, thread_id: str) -> bool:
-        """Mark a thread as archived without deleting history."""
+    def archive_thread(self, thread_id: str, *, allow_main: bool = False) -> bool:
+        """Mark a thread as archived without deleting history (protects ``is_main`` unless forced)."""
         now = _now()
         with self._write() as cur:
-            self._thread_for_cursor(cur, thread_id)
+            row = self._thread_for_cursor(cur, thread_id)
+            if not allow_main and bool((row.meta or {}).get("is_main")):
+                raise ValueError("主对话不可归档")
             cur.execute(
                 "UPDATE threads SET status='archived', updated_at=? WHERE thread_id=?",
                 (now, thread_id),

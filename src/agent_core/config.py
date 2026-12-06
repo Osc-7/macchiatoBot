@@ -1084,6 +1084,27 @@ class MemoryConfig(BaseModel):
         le=100,
         description="每个 Principal/Space 最多保留的 LIVE_STATE 条目数",
     )
+    # 话题 Thread ↔ 主对话自动双端同步（开窗主线摘要 + 空闲/归档静默回写结论卡）
+    topic_digest_enabled: bool = Field(
+        default=True,
+        description="是否启用非主线话题 Thread 空闲/归档后静默回写折叠结论卡到主对话",
+    )
+    topic_digest_idle_seconds: float = Field(
+        default=7200.0,
+        ge=60.0,
+        description="话题 Thread 静置多少秒后自动生成折叠结论卡回写主对话（默认 7200s = 2 小时）",
+    )
+    topic_digest_scan_interval_seconds: float = Field(
+        default=300.0,
+        ge=15.0,
+        description="后台扫描重启前遗留未回写空闲话题的周期秒数（默认 300s = 5 分钟）",
+    )
+    topic_main_seed_max_chars: int = Field(
+        default=1200,
+        ge=0,
+        le=4000,
+        description="新开话题 Thread 首轮自动注入主对话近期摘要的最大字符数（0 表示关闭）",
+    )
     live_state_max_chars: int = Field(
         default=1800,
         ge=200,

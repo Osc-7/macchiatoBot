@@ -1282,6 +1282,35 @@ class AgentCore:
                     exc_info=True,
                 )
 
+        # 新开非主线话题 Thread 首轮自动注入「主对话近期前情」（零额外 LLM 延迟，仅注入一次）
+        main_seed_preface = ""
+        if (
+            self._thread_store is not None
+            and self._thread_id
+            and any(s in scopes for s in ("long_term", "chat"))
+        ):
+            seed_max = int(
+                getattr(self._config.memory, "topic_main_seed_max_chars", 1200) or 0
+            )
+            if seed_max > 0:
+                try:
+                    from agent_core.memory.live_state import (
+                        build_main_thread_seed_preface,
+                    )
+
+                    main_seed_preface = build_main_thread_seed_preface(
+                        self._thread_store,
+                        self._thread_id,
+                        tz_name=str(self._timezone),
+                        max_chars=seed_max,
+                    )
+                except Exception:
+                    logger.debug(
+                        "AgentCore: build main_thread_seed preface failed thread=%s",
+                        self._thread_id,
+                        exc_info=True,
+                    )
+
         # 主模型无 vision 且配置了 vision_provider 时，把本轮 image/video 折叠成文字占位；
         # 原始条目登记到 _last_unseen_media，供 recognize_image 工具按 name 回查。
         effective_text = text
@@ -1374,10 +1403,12 @@ class AgentCore:
                     exc_info=True,
                 )
 
-        # 将缓存友好的动态记忆块（<shared-state*> 与去重后的 <memory-recall>）仅拼入本轮内存上下文，
+        # 将缓存友好的动态记忆块（<shared-state*>、<main-thread-context> 与 <memory-recall>）仅拼入本轮内存上下文，
         # 不写入 events.user_input 原始持久化记录，也不改动静态 system_prompt。
         transient_blocks = [
-            b for b in (live_state_preface, recall_preface) if b and b.strip()
+            b
+            for b in (live_state_preface, main_seed_preface, recall_preface)
+            if b and b.strip()
         ]
         if transient_blocks:
             prefix_blob = "\n\n".join(transient_blocks)

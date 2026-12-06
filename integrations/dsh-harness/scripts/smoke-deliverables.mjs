@@ -170,7 +170,10 @@ const { Context } = await import(`${DSH_MODULES}/cordis/lib/index.js`);
 console.log("ok: real dsh-session deliverables/presented append & ordering");
 
 /* ── 3. Load real lib/client.js into strict @deepseek-ai/cordis Context ── */
-function loadClientPlugin(initialStorage = {}, { fetchImpl = null, rows = [] } = {}) {
+function loadClientPlugin(
+	initialStorage = {},
+	{ fetchImpl = null, rows = [], userFlows = [], useStateImpl = null } = {},
+) {
 	const src = readFileSync(join(ROOT, "lib/client.js"), "utf8");
 	let captured = null;
 	const noop = () => {};
@@ -188,6 +191,8 @@ function loadClientPlugin(initialStorage = {}, { fetchImpl = null, rows = [] } =
 		remove: noop,
 		closest: () => null,
 		querySelector: () => null,
+		addEventListener: noop,
+		removeEventListener: noop,
 	});
 	const sandbox = {
 		console,
@@ -221,7 +226,11 @@ function loadClientPlugin(initialStorage = {}, { fetchImpl = null, rows = [] } =
 			documentElement: fakeEl(),
 			getElementById: () => null,
 			querySelector: () => null,
-			querySelectorAll: (sel) => (sel === '[class*="_sessionRow"]' ? rows : []),
+			querySelectorAll: (sel) => {
+				if (sel === '[class*="_sessionRow"]') return rows;
+				if (sel === '[data-chat-flow-kind="user"]') return userFlows;
+				return [];
+			},
 			createElement: fakeEl,
 			addEventListener: noop,
 			removeEventListener: noop,
@@ -241,7 +250,8 @@ function loadClientPlugin(initialStorage = {}, { fetchImpl = null, rows = [] } =
 	const plugin = captured.factory((id) => {
 		if (id === "react") {
 			return {
-				useState: (init) => [typeof init === "function" ? init() : init, noop],
+				Fragment: Symbol.for("react.fragment"),
+				useState: useStateImpl || ((init) => [typeof init === "function" ? init() : init, noop]),
 				useMemo: (fn) => fn(),
 				useRef: (init) => ({ current: init }),
 				useEffect: noop,
@@ -882,6 +892,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 		writeDshPrincipalState({ externalId: "dsh-u1", principalId: "p_owner_1" });
 		setPinnedThread("session-r1", "t_r1", {
 			ownerRef: "p_owner_1",
+			isMain: true,
 			lastRemoteLogin: "macbook",
 			lastRemotePath: "/Users/osc7",
 		});
@@ -914,18 +925,24 @@ for (const order of ["deliv-first", "lab-first"]) {
 			login: "macbook",
 			root: "/Users/osc7",
 			online: false,
+			isMain: true,
+			threadId: "t_r1",
 		});
 		assert.deepEqual(listed["session-l1"], {
 			mode: "local",
 			login: "",
 			root: "",
 			online: true,
+			isMain: false,
+			threadId: "t_l1",
 		});
 		assert.deepEqual(listed["session-b1"], {
 			mode: "remote",
 			login: "sii",
 			root: "/data/sii",
 			online: null,
+			isMain: false,
+			threadId: "",
 		});
 		assert.equal(listed["session-other-p"], undefined, "must isolate other principal sessions");
 	} finally {
@@ -1146,6 +1163,211 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.equal(steps4, 0);
 	assert.deepEqual(Array.from(c4.nextTurn, (m) => m.id), ["m6"]);
 	console.log("ok: ReactLoopAgent direct idle wakeup (zero transient QueueDock flash)");
+}
+
+/* ── 9. Personal-bot main thread default nav, digest card view, source badges & trajectory toggle ── */
+{
+	/* 9a. Real @deepseek-ai/dsh-session schema check for command/run + command/done (`mbot-digest`) */
+	const { SessionStore, adoptSessionEvent } = await import(`${DSH_MODULES}/dsh-session/lib/index.js`);
+	const { buildMirrorTurnEvents } = await import("../lib/lab/title-format.js");
+	const mirrored = buildMirrorTurnEvents(
+		[
+			{
+				seq: 10,
+				role: "assistant",
+				kind: "digest_card",
+				category: "topic",
+				title: "接口鉴权方案",
+				summary: "改用 short-lived token + cookie",
+				bullets: ["过期时间 15 分钟", "refresh 走 HttpOnly"],
+				source_thread_id: "t_auth_topic",
+				status: "finished",
+				content: "改用 short-lived token + cookie",
+				timestamp: "2026-12-06T10:00:00+00:00",
+			},
+		],
+		{ startSeq: 0, startTurn: 1 },
+	);
+	assert.equal(mirrored.length, 2);
+	const digCtx = new Context();
+	const digStore = new SessionStore(digCtx);
+	const digSession = digStore.create("session-digest-test", { meta: { cwd: "/home/ubuntu" } });
+	const appendedRun = digSession.append(mirrored[0].type, mirrored[0].data);
+	const appendedDone = digSession.append(mirrored[1].type, mirrored[1].data);
+	assert.equal(appendedRun.type, "command/run");
+	assert.equal(appendedDone.type, "command/done");
+	if (typeof adoptSessionEvent === "function") {
+		assert.equal(adoptSessionEvent(JSON.parse(JSON.stringify(appendedRun))).data.name, "mbot-digest");
+		assert.equal(adoptSessionEvent(JSON.parse(JSON.stringify(appendedDone))).data.kind, "success");
+	}
+
+	/* 9b. Pure client helpers + slot rendering (collapsed & expanded with 打开原话题) + source micro-badges */
+	let forceDigestOpen = false;
+	let stateCallIdx = 0;
+	const makeMockUserFlow = (msgId) => {
+		const attrs = new Map();
+		const timeEl = {
+			attrs,
+			getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+			hasAttribute: (k) => attrs.has(k),
+			setAttribute: (k, v) => attrs.set(k, String(v)),
+			removeAttribute: (k) => attrs.delete(k),
+		};
+		return {
+			timeEl,
+			__reactFiber$u: { memoizedProps: { node: { data: { id: msgId } } } },
+			querySelector: (sel) => (sel === '[class*="_timeStart"]' ? timeEl : null),
+		};
+	};
+	const flowFeishu = makeMockUserFlow("mbot-src-feishu-abc");
+	const flowCli = makeMockUserFlow("mbot-src-cli-def");
+	const flowWeb = makeMockUserFlow("plain-web-uuid-123");
+	const p = loadClientPlugin(
+		{},
+		{
+			userFlows: [flowFeishu, flowCli, flowWeb],
+			useStateImpl: (init) => {
+				const idx = stateCallIdx++;
+				if (idx === 0 && typeof init === "boolean") return [forceDigestOpen, () => {}];
+				return [typeof init === "function" ? init() : init, () => {}];
+			},
+			fetchImpl: async (url) => {
+				if (String(url).includes("/mbot-auth/session-workspaces")) {
+					return {
+						ok: true,
+						json: async () => ({
+							ok: true,
+							sessions: {
+								"session-main": { mode: "remote", login: "macbook", root: "/Users/osc7", online: true, isMain: true, threadId: "t_main" },
+								"session-topic-1": { mode: "local", login: "", root: "/home/u", online: true, isMain: false, threadId: "t_auth_topic" },
+							},
+						}),
+					};
+				}
+				return { ok: false };
+			},
+		},
+	);
+
+	/* Channel badges */
+	assert.equal(p._extractChannelBadgeFromId("mbot-src-feishu-111"), "飞书");
+	assert.equal(p._extractChannelBadgeFromId("mbot-src-cli-222"), "CLI");
+	assert.equal(p._extractChannelBadgeFromId("mbot-src-shuiyuan-333"), "水源");
+	assert.equal(p._extractChannelBadgeFromId("mbot-src-mcp-444"), "MCP");
+	assert.equal(p._extractChannelBadgeFromId("mbot-src-dsh-555"), "");
+	assert.equal(p._extractChannelBadgeFromId("mbot-src-web-666"), "");
+	assert.equal(p._extractChannelBadgeFromId("550e8400-e29b-41d4-a716-446655440000"), "");
+
+	/* Default session picker always prefers mainSessionId over newer topic; falls back to 主对话 title */
+	const snap = {
+		ids: ["session-main", "session-topic-1"],
+		byId: {
+			"session-main": { id: "session-main", blank: false, title: "主对话", updatedAt: 1000 },
+			"session-topic-1": { id: "session-topic-1", blank: false, title: "新话题", updatedAt: 9000 },
+		},
+	};
+	assert.equal(p._pickDefaultSessionId(snap, { archivedSessionIds: [] }, "session-main"), "session-main");
+	assert.equal(p._pickDefaultSessionId(snap, { archivedSessionIds: [] }, ""), "session-main");
+	snap.byId["session-main"].title = "日常";
+	assert.equal(p._pickDefaultSessionId(snap, { archivedSessionIds: [] }, "session-main"), "session-main");
+	assert.equal(p._pickDefaultSessionId(snap, { archivedSessionIds: [] }, ""), "session-topic-1");
+
+	/* parseDigestCommandNode covers topic/archived/cron/failed */
+	const parsedTopic = p._parseDigestCommandNode({
+		args: mirrored[0].data.args,
+		outcome: { kind: "success", text: mirrored[1].data.text },
+	});
+	assert.equal(parsedTopic.category, "topic");
+	assert.equal(parsedTopic.badge, "话题结论");
+	assert.equal(parsedTopic.title, "接口鉴权方案");
+	assert.deepEqual(Array.from(parsedTopic.bullets), ["过期时间 15 分钟", "refresh 走 HttpOnly"]);
+	assert.equal(parsedTopic.sourceThreadId, "t_auth_topic");
+	assert.equal(parsedTopic.isError, false);
+
+	const parsedArchived = p._parseDigestCommandNode({
+		args: JSON.stringify({ category: "topic", title: "旧话题", summary: "已收尾", status: "archived" }),
+		outcome: { kind: "success", text: "已收尾" },
+	});
+	assert.equal(parsedArchived.statusLabel, "已归档");
+	const parsedCronErr = p._parseDigestCommandNode({
+		args: JSON.stringify({ category: "cron", title: "backup", status: "failed" }),
+		outcome: { kind: "error", text: "磁盘空间不足" },
+	});
+	assert.equal(parsedCronErr.badge, "定时任务");
+	assert.equal(parsedCronErr.isError, true);
+	assert.equal(parsedCronErr.statusLabel, "失败");
+
+	/* Slots + source badges inside Cordis runtime */
+	const slots = [];
+	const openedSessions = [];
+	const root = new Context();
+	root.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			slots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	root.provide("sessions", {
+		list: { getSnapshot: () => ({ current: "session-main", byId: snap.byId }), subscribe: () => () => {} },
+		open: (sid) => openedSessions.push(sid),
+	});
+	const fork = root.plugin({ name: "@lab/dsh-agent-mbot", ...p });
+	await new Promise((r) => setTimeout(r, 30));
+
+	/* Source badges set in 主对话 only for non-web channels */
+	assert.equal(flowFeishu.timeEl.getAttribute("data-mbot-src"), "飞书");
+	assert.equal(flowCli.timeEl.getAttribute("data-mbot-src"), "CLI");
+	assert.equal(flowWeb.timeEl.hasAttribute("data-mbot-src"), false);
+
+	/* Trajectory toggle registered in header utilities */
+	const trajSlot = slots.find(
+		(s) => s.opts?.name === "conversation.session.header.utilities" && s.opts?.id === "mbot-trajectory-toggle",
+	);
+	assert.ok(trajSlot, "expected mbot-trajectory-toggle slot");
+
+	/* Digest commandview renders collapsed by default, then expanded with 打开原话题 CTA */
+	const digestSlot = slots.find(
+		(s) => s.opts?.name === "conversation.chat.commandview" && s.opts?.key === "mbot-digest",
+	);
+	assert.ok(digestSlot, "expected mbot-digest commandview slot");
+	const sampleNode = { args: mirrored[0].data.args, outcome: { kind: "success", text: mirrored[1].data.text }, time: Date.now() };
+	forceDigestOpen = false;
+	stateCallIdx = 0;
+	const collapsedEl = digestSlot.comp({ node: sampleNode });
+	assert.equal(collapsedEl.props.className, "mbot-digest");
+	assert.equal(collapsedEl.props["data-open"], undefined);
+	assert.equal(collapsedEl.props.children[1], false);
+
+	forceDigestOpen = true;
+	stateCallIdx = 0;
+	const expandedEl = digestSlot.comp({ node: sampleNode });
+	assert.equal(expandedEl.props["data-open"], "true");
+	const bodyEl = expandedEl.props.children[1];
+	const footEl = bodyEl.props.children[1];
+	const openTopicBtn = footEl.props.children.find((c) => c && c.props?.children === "打开原话题");
+	assert.ok(openTopicBtn, "expected 打开原话题 button when sourceThreadId maps to a session");
+	openTopicBtn.props.onClick();
+	assert.deepEqual(openedSessions, ["session-topic-1"]);
+
+	/* Locale overrides rename section header to 话题 and new session to 新话题 */
+	const wsZh = { "section.sessions": "会话" };
+	const sbZh = { "session.new": "新会话" };
+	const locRoot = new Context();
+	const locDicts = new Map([
+		["workspace", new Map([["zh", wsZh]])],
+		["sidebar", new Map([["zh", sbZh]])],
+	]);
+	locRoot.provide("slots", { inject: (_n, fn) => fn(), register: () => () => {} });
+	locRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "" }), subscribe: () => () => {} } });
+	locRoot.provide("locale", { dicts: locDicts, snapshot: { active: "zh" }, publish() {}, register: () => () => {} });
+	const locFork = locRoot.plugin({ name: "@lab/dsh-agent-mbot", ...loadClientPlugin() });
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(wsZh["section.sessions"], "话题");
+	assert.equal(sbZh["session.new"], "新话题");
+	await locFork.dispose();
+	await fork.dispose();
+	console.log("ok: main thread default nav, digest commandview, source badges, trajectory toggle & locale");
 }
 
 process.exit(0);

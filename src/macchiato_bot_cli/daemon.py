@@ -1025,6 +1025,15 @@ async def _main() -> None:
 
     thread_titler = ThreadTitler(config=cfg)
     set_thread_titler(thread_titler)
+    from system.automation.auth.store import default_auth_db_path
+    from system.automation.topic_digest_worker import (
+        TopicDigestWorker,
+        set_topic_digest_worker,
+    )
+
+    topic_digest_worker = TopicDigestWorker(config=cfg)
+    set_topic_digest_worker(topic_digest_worker)
+    topic_digest_worker.start_sweeper(default_auth_db_path())
     core_pool = CorePool(
         config=cfg,
         kernel=kernel,
@@ -1189,6 +1198,8 @@ async def _main() -> None:
         await ipc.stop_accepting()
         await scheduler.stop()
         await scheduler_runtime.stop()
+        await topic_digest_worker.close()
+        set_topic_digest_worker(None)
         await thread_titler.close()
         set_thread_titler(None)
         await live_state_worker.close()

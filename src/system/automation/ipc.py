@@ -1317,6 +1317,8 @@ class AutomationIPCServer:
             "thread_rename",
             "thread_auto_title",
             "thread_cancel",
+            "thread_main",
+            "thread_promote_main",
         }:
             if str(getattr(auth, "author_ref", "") or "").startswith("ext:"):
                 raise AuthError("未绑定的外部身份不能修改群 Thread 状态")
@@ -1409,6 +1411,25 @@ class AutomationIPCServer:
             return forked
         if method == "thread_follow":
             return {"thread_id": endpoint.follow_default(auth)}
+        if method == "thread_main":
+            tid = endpoint.switch_to_main(auth)
+            self._client_active_session[client_id] = f"thread:{auth.owner_ref}:{tid}"
+            return {"thread_id": tid}
+        if method == "thread_promote_main":
+            tid = str(params.get("thread_id") or "").strip()
+            raw_title = params.get("title")
+            title = "主对话" if raw_title is None else str(raw_title)
+            raw_channels = params.get("reset_channels")
+            if isinstance(raw_channels, list):
+                reset_channels = tuple(str(c).strip() for c in raw_channels if str(c).strip())
+            else:
+                reset_channels = ("cli", "feishu")
+            return endpoint.promote_main_thread(
+                auth,
+                tid,
+                title=title,
+                reset_channels=reset_channels,
+            )
         if method in {"thread_delete", "thread_archive"}:
             thread_id = str(params.get("thread_id") or "").strip()
             if not thread_id:
@@ -1426,6 +1447,17 @@ class AutomationIPCServer:
                     )
                 except Exception:
                     logger.debug("thread_archive core evict skipped", exc_info=True)
+                try:
+                    from system.automation.topic_digest_worker import (
+                        get_topic_digest_worker,
+                    )
+
+                    digest_worker = get_topic_digest_worker()
+                    if digest_worker is not None:
+                        store = endpoint._store_for(auth.owner_ref)
+                        digest_worker.notify_thread_archived(store, thread_id)
+                except Exception:
+                    logger.debug("thread_archive digest trigger skipped", exc_info=True)
             return {"deleted": archived, "archived": archived}
         if method == "thread_bind_feishu":
             if (
@@ -1518,6 +1550,8 @@ class AutomationIPCServer:
             "thread_auto_title",
             "thread_cancel",
             "thread_follow",
+            "thread_main",
+            "thread_promote_main",
             "thread_delete",
             "thread_bind_feishu",
             "thread_bind_issue",

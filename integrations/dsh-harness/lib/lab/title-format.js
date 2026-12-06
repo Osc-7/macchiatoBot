@@ -115,9 +115,31 @@ export function maxTurnNumberInEvents(events) {
 	return maxTurn;
 }
 
+const SOURCE_CHANNEL_SLUG_RE = /^[a-z0-9_-]{1,24}$/;
+const WEB_CHANNELS = new Set(["", "dsh", "web"]);
+
+/** Encode non-web origin channel into mirrored `user/message` id (`mbot-src-<ch>-<uuid>`). */
+export function buildMirroredUserMessageId(channelId, rawId) {
+	const base = String(rawId || "");
+	const ch = String(channelId ?? "").trim().toLowerCase();
+	if (!ch || WEB_CHANNELS.has(ch) || !SOURCE_CHANNEL_SLUG_RE.test(ch)) return base;
+	return `mbot-src-${ch}-${base}`;
+}
+
+function summarizeFirstLine(text, maxChars = 90) {
+	const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+	if (!flat) return "";
+	const cut = flat.split(/[。！？\n]/, 1)[0]?.trim() || flat;
+	return cut.length > maxChars ? `${cut.slice(0, maxChars - 1).trim()}…` : cut;
+}
+
 /**
- * Convert daemon visible chat messages (`{ seq, role, content, timestamp }`) into
- * contiguous, schema-valid DSH v3 session events preserving historical timestamps.
+ * Convert daemon visible chat messages (`{ seq, role, content, timestamp, channel_id, kind, ... }`)
+ * into contiguous, schema-valid DSH v3 session events preserving historical timestamps.
+ *
+ * `digest_card` and `cron_result` notices are emitted as native `command/run` + `command/done`
+ * pairs (`name: "mbot-digest"`) so `client.js` renders them as sleek single-line collapsible
+ * cards via `conversation.chat.commandview` without inflating turn counts or adding fake bubbles.
  */
 export function buildMirrorTurnEvents(
 	messages,
@@ -128,36 +150,36 @@ export function buildMirrorTurnEvents(
 			seq: Number(item?.seq ?? 0),
 			role: item?.role === "assistant" ? "assistant" : item?.role === "user" ? "user" : "",
 			kind: typeof item?.kind === "string" ? item.kind : "",
+			category: typeof item?.category === "string" ? item.category.trim().toLowerCase() : "",
+			channelId: typeof item?.channel_id === "string" ? item.channel_id.trim().toLowerCase() : "",
+			title: typeof item?.title === "string" ? item.title.trim() : "",
+			summary: typeof item?.summary === "string" ? item.summary.trim() : "",
+			bullets: Array.isArray(item?.bullets)
+				? item.bullets.map((b) => String(b ?? "").trim()).filter(Boolean)
+				: [],
+			sourceThreadId: typeof item?.source_thread_id === "string" ? item.source_thread_id.trim() : "",
+			sourceRef: typeof item?.source_ref === "string" ? item.source_ref.trim() : "",
+			digestKey: typeof item?.digest_key === "string" ? item.digest_key.trim() : "",
+			seqRange: Array.isArray(item?.seq_range) ? item.seq_range : [],
 			jobName: typeof item?.job_name === "string" ? item.job_name.trim() : "",
 			status: typeof item?.status === "string" ? item.status.trim().toLowerCase() : "",
 			text: String(item?.content ?? ""),
 			time: parseDaemonTimestampMs(item?.timestamp, defaultTimeMs),
 		}))
-		.filter((item) => item.role && item.text.trim().length > 0);
+		.filter((item) => item.role && (item.text.trim().length > 0 || item.bullets.length > 0));
 
-	/* Pair adjacent user + assistant messages into single DSH turns for crisp rendering.
-	 * For `cron_result` notices, synthesize a compact trigger header (`user/message`) so
-	 * DSH natively updates `lastPromptAt` & `api-session/activity`, bubbling the Thread
-	 * straight to the top of the chronological sidebar. */
+	const isDigestKind = (item) => item.kind === "digest_card" || item.kind === "cron_result";
+
 	const groups = [];
 	for (let i = 0; i < filtered.length; i += 1) {
 		const cur = filtered[i];
-		if (cur.kind === "cron_result") {
-			const jobLabel = cur.jobName || "定时任务";
-			const failed = cur.status && !["finished", "ok", "success", "completed"].includes(cur.status);
-			groups.push({
-				user: {
-					...cur,
-					role: "user",
-					text: `[定时任务] ${jobLabel}${failed ? "（失败）" : ""}`,
-				},
-				assistant: cur,
-			});
+		if (isDigestKind(cur)) {
+			groups.push({ digest: cur });
 			continue;
 		}
 		if (cur.role === "user") {
 			const next = filtered[i + 1];
-			if (next && next.role === "assistant" && next.kind !== "cron_result") {
+			if (next && next.role === "assistant" && !isDigestKind(next)) {
 				groups.push({ user: cur, assistant: next });
 				i += 1;
 			} else {
@@ -179,6 +201,51 @@ export function buildMirrorTurnEvents(
 	};
 
 	for (const group of groups) {
+		if (group.digest) {
+			const d = group.digest;
+			const isCron = d.kind === "cron_result";
+			const category = d.category || (isCron ? "cron" : "topic");
+			const title = d.title || (isCron ? d.jobName || "定时任务" : "话题结论");
+			const status = d.status || "finished";
+			const failed = Boolean(status && !["finished", "ok", "success", "completed", "archived", "updated"].includes(status));
+			const summary = d.summary || summarizeFirstLine(d.text, 96) || title;
+			const cmdId = `mbot-digest-${String(idFactory())}`;
+			const runTs = mono(d.time);
+			const meta = {
+				category,
+				title,
+				summary,
+				status,
+				...(d.bullets.length > 0 ? { bullets: d.bullets } : {}),
+				...(d.sourceThreadId ? { sourceThreadId: d.sourceThreadId } : {}),
+				...(d.sourceRef ? { sourceRef: d.sourceRef } : {}),
+				...(d.digestKey ? { digestKey: d.digestKey } : {}),
+				...(d.seqRange.length === 2 ? { seqRange: d.seqRange } : {}),
+				time: runTs,
+			};
+			events.push({
+				type: "command/run",
+				seq: seq++,
+				time: runTs,
+				data: {
+					commandId: cmdId,
+					name: "mbot-digest",
+					args: JSON.stringify(meta),
+					source: { kind: "user" },
+				},
+			});
+			events.push({
+				type: "command/done",
+				seq: seq++,
+				time: runTs,
+				data: {
+					commandId: cmdId,
+					kind: failed ? "error" : "success",
+					text: d.text.trim() || summary,
+				},
+			});
+			continue;
+		}
 		const startTs = mono(group.user?.time ?? group.assistant?.time ?? defaultTimeMs);
 		events.push({
 			type: "turn/start",
@@ -200,7 +267,7 @@ export function buildMirrorTurnEvents(
 				time: userTs,
 				data: {
 					role: "user",
-					id: String(idFactory()),
+					id: buildMirroredUserMessageId(group.user.channelId, idFactory()),
 					content: [{ type: "text", text: group.user.text }],
 					source: { kind: "user" },
 				},

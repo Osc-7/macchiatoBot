@@ -358,6 +358,327 @@ body[data-ds-dark-theme] {
 	.mbot-ws-header-tag { max-width: 112px; padding: 0 6px 0 5px; gap: 4px; }
 	.mbot-ws-header-tag[data-kind="local"] { display: none; }
 }
+/* ── 个人助手形态：置顶唯一「主对话」+ 紧凑「＋」新话题 + 隐藏「对话|轨迹」标签栏 ── */
+[class*="_newSession"] { display: none !important; }
+[class*="_collapsed"] [class*="_newSession"] { display: flex !important; }
+[class*="_sessionRow"][data-mbot-main-dup="true"] { display: none !important; }
+[class*="_sessionRow"][data-mbot-main="true"] > [class*="_rowActions"] { display: none !important; }
+[class*="_sessionRow"][data-mbot-main="true"]:hover > [class*="_time"] { display: inline !important; }
+.mbot-main-dock {
+	flex: none;
+	display: flex;
+	flex-direction: column;
+	padding-bottom: 10px;
+	margin: 2px 0 6px;
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+}
+.mbot-main-btn {
+	appearance: none;
+	box-sizing: border-box;
+	width: 100%;
+	height: 38px;
+	padding: 0 10px;
+	border-radius: 10px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	background: var(--dsw-alias-button-elevated-fill, rgba(128, 128, 128, 0.06));
+	color: var(--dsw-alias-label-primary, inherit);
+	font: inherit;
+	font-size: 14px;
+	font-weight: 500;
+	line-height: 20px;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	cursor: pointer;
+	text-align: left;
+	user-select: none;
+	transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.mbot-main-btn:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+}
+.mbot-main-btn[aria-current="page"] {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+	border-color: var(--mbot-ws-border);
+}
+.mbot-main-glyph {
+	flex: none;
+	width: 16px;
+	height: 16px;
+	display: grid;
+	place-items: center;
+	color: var(--mbot-logo-crema);
+}
+.mbot-main-dot {
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--dsw-alias-state-business-primary, #3b82f6);
+	box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+}
+.mbot-main-title {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.mbot-main-ws {
+	flex: none;
+	box-sizing: border-box;
+	display: inline-block;
+	height: 17px;
+	max-width: 66px;
+	padding: 0 5px;
+	border-radius: 4px;
+	border: 0.5px solid var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 10px;
+	font-weight: 500;
+	line-height: 16px;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.mbot-main-ws[data-offline="true"] {
+	border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+}
+.mbot-main-time {
+	flex: none;
+	font-size: 11.5px;
+	font-weight: 400;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	white-space: nowrap;
+}
+[class*="_collapsed"] .mbot-main-dock {
+	border-bottom: none;
+	padding-bottom: 0;
+	margin: 0 0 8px;
+}
+[class*="_collapsed"] .mbot-main-btn {
+	width: 36px;
+	height: 36px;
+	padding: 0;
+	justify-content: center;
+	border-color: transparent;
+	background: transparent;
+}
+[class*="_collapsed"] .mbot-main-btn[aria-current="page"],
+[class*="_collapsed"] .mbot-main-btn:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+}
+[class*="_collapsed"] .mbot-main-title,
+[class*="_collapsed"] .mbot-main-ws,
+[class*="_collapsed"] .mbot-main-time { display: none !important; }
+.mbot-new-topic-btn {
+	appearance: none;
+	border: none;
+	background: transparent;
+	color: var(--dsw-alias-label-secondary, inherit);
+	width: 28px;
+	height: 28px;
+	border-radius: 50%;
+	padding: 0;
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+	transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+.mbot-new-topic-btn:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+	color: var(--dsw-alias-label-primary, inherit);
+}
+[class*="_sectionHeader"]:has([class*="_searchExpanded"]) .mbot-new-topic-btn,
+[class*="_rail"] .mbot-new-topic-btn {
+	display: none !important;
+}
+/* 隐藏顶部「对话 | 轨迹」标签栏，收紧 header 高度；轨迹改由右上角轻量按钮切换 */
+header[class*="_header"] > [role="tablist"] { display: none !important; }
+header[class*="_header"]:has(> [role="tablist"]) {
+	min-height: 50px;
+	padding-top: 10px;
+	padding-bottom: 10px;
+}
+.mbot-traj-toggle {
+	appearance: none;
+	box-sizing: border-box;
+	height: 26px;
+	padding: 0 8px;
+	border-radius: 7px;
+	border: 0.5px solid transparent;
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font: inherit;
+	font-size: 12px;
+	line-height: 1;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.mbot-traj-toggle:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-traj-toggle[aria-pressed="true"] {
+	border-color: var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+}
+/* ── 主对话跨端来源极淡小标（仅非 Web 渠道显示，不污染复制文本） ── */
+[data-chat-flow-kind="user"] [class*="_timeStart"][data-mbot-src]::before {
+	content: attr(data-mbot-src);
+	display: inline-block;
+	margin-right: 6px;
+	padding: 0 5px;
+	height: 16px;
+	line-height: 15px;
+	font-size: 10px;
+	font-weight: 500;
+	border-radius: 4px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	opacity: 0.82;
+	vertical-align: 1px;
+}
+/* ── 统一单行可展开摘要卡（话题结论 / 定时任务 / 后台任务 / 邮件 / 群聊） ── */
+.mbot-digest {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+	margin: 2px 0;
+}
+.mbot-digest-row {
+	appearance: none;
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 30px;
+	padding: 5px 10px;
+	border-radius: 8px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.045));
+	color: var(--dsw-alias-label-secondary, inherit);
+	font: inherit;
+	font-size: 12.5px;
+	line-height: 18px;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	text-align: left;
+	cursor: pointer;
+	transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.mbot-digest-row:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+}
+.mbot-digest-icon {
+	flex: none;
+	width: 14px;
+	height: 14px;
+	display: grid;
+	place-items: center;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+}
+.mbot-digest[data-category="topic"] .mbot-digest-icon { color: var(--mbot-logo-crema); }
+.mbot-digest-badge {
+	flex: none;
+	font-size: 10.5px;
+	font-weight: 500;
+	line-height: 16px;
+	padding: 0 5px;
+	border-radius: 4px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	white-space: nowrap;
+}
+.mbot-digest[data-category="topic"] .mbot-digest-badge {
+	border-color: var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+}
+.mbot-digest-title {
+	flex: 0 1 auto;
+	max-width: 34%;
+	font-weight: 500;
+	color: var(--dsw-alias-label-primary, inherit);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.mbot-digest-summary {
+	flex: 1 1 auto;
+	min-width: 0;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.mbot-digest-status {
+	flex: none;
+	font-size: 10px;
+	line-height: 15px;
+	padding: 0 5px;
+	border-radius: 4px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	background: rgba(128, 128, 128, 0.12);
+}
+.mbot-digest-status[data-kind="error"] {
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+	background: rgba(220, 38, 38, 0.1);
+}
+.mbot-digest-time {
+	flex: none;
+	font-size: 11px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font-variant-numeric: tabular-nums;
+}
+.mbot-digest-chevron {
+	flex: none;
+	width: 12px;
+	height: 12px;
+	display: grid;
+	place-items: center;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	opacity: 0.65;
+	transition: transform 0.14s ease, opacity 0.12s ease;
+}
+.mbot-digest[data-open="true"] .mbot-digest-chevron { transform: rotate(90deg); opacity: 1; }
+.mbot-digest-body {
+	margin: 4px 0 4px 10px;
+	padding: 9px 12px;
+	border-radius: 8px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.045));
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-digest-lead { margin: 0 0 6px; font-weight: 500; }
+.mbot-digest-bullets { margin: 4px 0 0; padding-left: 18px; color: var(--dsw-alias-label-secondary, inherit); }
+.mbot-digest-bullets li + li { margin-top: 3px; }
+.mbot-digest-raw {
+	margin: 0;
+	white-space: pre-wrap;
+	word-break: break-word;
+	font-family: inherit;
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-digest-foot {
+	margin-top: 8px;
+	display: flex;
+	align-items: center;
+	gap: 8px;
+}
 .macchiato-mark { display: block; flex: none; }
 .macchiato-brand { display: inline-flex; align-items: center; color: inherit; }
 .macchiato-word {
@@ -705,23 +1026,51 @@ body[data-ds-dark-theme] {
 			const mode = String(raw.mode || "").trim();
 			const login = String(raw.login || "").trim();
 			const root = String(raw.root || "").trim();
+			const isMain = typeof raw.isMain === "boolean" ? raw.isMain : undefined;
+			const threadId = typeof raw.threadId === "string" ? raw.threadId.trim() : undefined;
 			if (mode === "remote" && login) {
 				const online = typeof raw.online === "boolean" ? raw.online : null;
-				return { mode: "remote", login, root, online };
+				return { mode: "remote", login, root, online, isMain, threadId };
 			}
 			if (mode === "local") {
-				return { mode: "local", login: "", root, online: true };
+				return { mode: "local", login: "", root, online: true, isMain, threadId };
 			}
 			return null;
+		}
+
+		function combineWorkspaceEntry(prev, next) {
+			const isMain = next.isMain !== undefined ? next.isMain : Boolean(prev?.isMain);
+			const threadId = next.threadId !== undefined ? next.threadId : String(prev?.threadId || "");
+			if (next.mode === "remote" && prev?.mode === "remote" && prev.login === next.login) {
+				return {
+					mode: "remote",
+					login: next.login,
+					root: next.root || prev.root,
+					online: next.online !== null ? next.online : prev.online,
+					isMain,
+					threadId,
+				};
+			}
+			if (next.mode === "local" && prev?.mode === "local") {
+				return { mode: "local", login: "", root: next.root || prev.root, online: true, isMain, threadId };
+			}
+			return { ...next, isMain, threadId };
 		}
 
 		function workspaceEntryEqual(a, b) {
 			if (a === b) return true;
 			if (!a || !b) return false;
-			return a.mode === b.mode && a.login === b.login && a.root === b.root && a.online === b.online;
+			return (
+				a.mode === b.mode &&
+				a.login === b.login &&
+				a.root === b.root &&
+				a.online === b.online &&
+				Boolean(a.isMain) === Boolean(b.isMain) &&
+				String(a.threadId || "") === String(b.threadId || "")
+			);
 		}
 
-		/** 共享轻量工作区元数据 store（供侧栏远程胶囊、HoverCard 与顶部对话标题栏标签共用）。 */
+		/** 共享轻量工作区与主对话元数据 store（供侧栏置顶主对话、远程胶囊、HoverCard 与顶部标签共用）。 */
 		function createWorkspaceTagStore(ctx) {
 			const bySession = new Map();
 			const probedAt = new Map();
@@ -729,6 +1078,15 @@ body[data-ds-dark-theme] {
 			let inflightAll = null;
 			let lastAllAt = 0;
 			let disposed = false;
+			let resolveReady;
+			let readySettled = false;
+			const ready = new Promise((resolve) => {
+				resolveReady = () => {
+					if (readySettled) return;
+					readySettled = true;
+					resolve();
+				};
+			});
 			const switchTimers = new Set();
 
 			const emit = () => {
@@ -754,19 +1112,7 @@ body[data-ds-dark-theme] {
 					}
 					return false;
 				}
-				const merged =
-					next.mode === "remote" &&
-					prev?.mode === "remote" &&
-					prev.login === next.login
-						? {
-								mode: "remote",
-								login: next.login,
-								root: next.root || prev.root,
-								online: next.online !== null ? next.online : prev.online,
-							}
-						: next.mode === "local" && prev?.mode === "local"
-							? { mode: "local", login: "", root: next.root || prev.root, online: true }
-							: next;
+				const merged = combineWorkspaceEntry(prev, next);
 				if (workspaceEntryEqual(prev, merged)) return false;
 				bySession.set(id, merged);
 				emit();
@@ -774,7 +1120,10 @@ body[data-ds-dark-theme] {
 			};
 
 			const refreshAll = async ({ force = false } = {}) => {
-				if (disposed || typeof fetch !== "function") return;
+				if (disposed || typeof fetch !== "function") {
+					resolveReady();
+					return;
+				}
 				if (!force && Date.now() - lastAllAt < 2_500) return;
 				if (inflightAll) return inflightAll;
 				inflightAll = (async () => {
@@ -803,17 +1152,7 @@ body[data-ds-dark-theme] {
 								}
 								continue;
 							}
-							const merged =
-								next.mode === "remote" && prev?.mode === "remote" && prev.login === next.login
-									? {
-											mode: "remote",
-											login: next.login,
-											root: next.root || prev.root,
-											online: next.online !== null ? next.online : prev.online,
-										}
-									: next.mode === "local" && prev?.mode === "local"
-										? { mode: "local", login: "", root: next.root || prev.root, online: true }
-										: next;
+							const merged = combineWorkspaceEntry(prev, next);
 							if (!workspaceEntryEqual(prev, merged)) {
 								bySession.set(id, merged);
 								changed = true;
@@ -830,6 +1169,7 @@ body[data-ds-dark-theme] {
 						/* ignore transient network hiccup */
 					} finally {
 						inflightAll = null;
+						resolveReady();
 					}
 				})();
 				return inflightAll;
@@ -896,8 +1236,23 @@ body[data-ds-dark-theme] {
 			void refreshAll({ force: true });
 
 			return {
+				ready,
 				get(sid) {
 					return bySession.get(String(sid || "").trim()) ?? null;
+				},
+				getMainSessionId() {
+					for (const [sid, entry] of bySession.entries()) {
+						if (entry?.isMain) return sid;
+					}
+					return "";
+				},
+				findSessionByThreadId(threadId) {
+					const tid = String(threadId || "").trim();
+					if (!tid) return "";
+					for (const [sid, entry] of bySession.entries()) {
+						if (entry?.threadId === tid) return sid;
+					}
+					return "";
 				},
 				merge,
 				refreshAll,
@@ -912,6 +1267,7 @@ body[data-ds-dark-theme] {
 				},
 				dispose() {
 					disposed = true;
+					resolveReady();
 					clearInterval(poll);
 					for (const t of switchTimers) clearTimeout(t);
 					switchTimers.clear();
@@ -921,6 +1277,383 @@ body[data-ds-dark-theme] {
 					listeners.clear();
 				},
 			};
+		}
+
+		const CHANNEL_BADGE_LABELS = {
+			feishu: "飞书",
+			cli: "CLI",
+			shuiyuan: "水源",
+			mcp: "MCP",
+			telegram: "Telegram",
+			qq: "QQ",
+			email: "邮件",
+		};
+
+		/** 从镜像 `user/message` id (`mbot-src-<channel>-<uuid>`) 提取跨端来源短标签（Web 自身返回空）。 */
+		function extractChannelBadgeFromId(messageId) {
+			const text = String(messageId || "").trim();
+			if (!text.startsWith("mbot-src-")) return "";
+			const rest = text.slice("mbot-src-".length);
+			const cut = rest.indexOf("-");
+			if (cut <= 0) return "";
+			const ch = rest.slice(0, cut).toLowerCase();
+			if (ch === "dsh" || ch === "web") return "";
+			return CHANNEL_BADGE_LABELS[ch] || ch.toUpperCase();
+		}
+
+		function formatCompactRelativeTime(tsMs, nowMs = Date.now()) {
+			const n = Number(tsMs);
+			if (!Number.isFinite(n) || n <= 0) return "";
+			const diffSec = Math.max(0, Math.floor((nowMs - n) / 1000));
+			if (diffSec < 60) return "刚刚";
+			const diffMin = Math.floor(diffSec / 60);
+			if (diffMin < 60) return `${diffMin}分钟`;
+			const diffHr = Math.floor(diffMin / 60);
+			if (diffHr < 24) return `${diffHr}小时`;
+			const diffDay = Math.floor(diffHr / 24);
+			if (diffDay < 30) return `${diffDay}天`;
+			const diffMon = Math.floor(diffDay / 30);
+			return `${diffMon}月`;
+		}
+
+		function formatClockHHMM(tsMs) {
+			const n = Number(tsMs);
+			if (!Number.isFinite(n) || n <= 0) return "";
+			try {
+				const d = new Date(n);
+				const now = new Date();
+				const hh = String(d.getHours()).padStart(2, "0");
+				const mm = String(d.getMinutes()).padStart(2, "0");
+				if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+					return `${hh}:${mm}`;
+				}
+				return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+			} catch {
+				return "";
+			}
+		}
+
+		function resolveUserFlowMessageId(el) {
+			if (!el || typeof el !== "object") return "";
+			try {
+				const keys = Object.keys(el);
+				const fiberKey = keys.find(
+					(k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
+				);
+				if (!fiberKey) return "";
+				let cur = el[fiberKey];
+				for (let hops = 0; hops < 10 && cur; hops += 1) {
+					const data = cur.memoizedProps?.node?.data ?? cur.memoizedProps?.data;
+					if (typeof data?.id === "string" && data.id) return data.id;
+					cur = cur.return;
+				}
+			} catch {
+				/* ignore */
+			}
+			return "";
+		}
+
+		const DIGEST_CATEGORY_META = {
+			topic: { label: "话题结论" },
+			cron: { label: "定时任务" },
+			job: { label: "后台任务" },
+			email: { label: "邮件" },
+			space: { label: "群聊" },
+		};
+
+		/** 解析 `command/run`+`command/done` (`name="mbot-digest"`) 为单行可展开摘要卡模型。 */
+		function parseDigestCommandNode(node) {
+			if (!node || typeof node !== "object") return null;
+			let meta = {};
+			if (typeof node.args === "string" && node.args.trim().startsWith("{")) {
+				try {
+					const parsed = JSON.parse(node.args);
+					if (parsed && typeof parsed === "object") meta = parsed;
+				} catch {
+					meta = {};
+				}
+			}
+			const category = String(meta.category || "topic").trim().toLowerCase() || "topic";
+			const catMeta = DIGEST_CATEGORY_META[category] || { label: "摘要" };
+			const title = String(meta.title || catMeta.label).trim() || catMeta.label;
+			const rawBody = String(node.outcome?.text || "").trim();
+			const summary = String(meta.summary || "").trim() || rawBody.split(/\r?\n/, 1)[0]?.trim() || title;
+			const bullets = Array.isArray(meta.bullets)
+				? meta.bullets.map((b) => String(b ?? "").trim()).filter(Boolean)
+				: [];
+			const status = String(meta.status || (node.outcome?.kind === "error" ? "failed" : "finished"))
+				.trim()
+				.toLowerCase();
+			const isError = node.outcome?.kind === "error" || (Boolean(status) && !["finished", "ok", "success", "completed", "archived", "updated"].includes(status));
+			const statusLabel = isError ? "失败" : status === "archived" ? "已归档" : status === "updated" ? "已更新" : "";
+			const sourceThreadId = String(meta.sourceThreadId || "").trim();
+			const sourceRef = String(meta.sourceRef || "").trim();
+			const time = Number(meta.time ?? node.time ?? 0) || 0;
+			const summaryDuplicatesTitle = summary === title;
+			return {
+				category,
+				badge: catMeta.label,
+				title,
+				summary: summaryDuplicatesTitle ? "" : summary,
+				fullSummary: summary,
+				bullets,
+				rawBody,
+				status,
+				statusLabel,
+				isError,
+				sourceThreadId,
+				sourceRef,
+				time,
+			};
+		}
+
+		function DigestCategoryGlyph({ category }) {
+			if (category === "cron") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("circle", { cx: 8, cy: 8, r: 5.75, stroke: "currentColor", strokeWidth: 1.3 }),
+						jsxRuntime.jsx("path", { d: "M8 4.8V8.2L10.3 9.6", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" }),
+					],
+				});
+			}
+			if (category === "email") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("rect", { x: 2, y: 3.5, width: 12, height: 9, rx: 1.5, stroke: "currentColor", strokeWidth: 1.3 }),
+						jsxRuntime.jsx("path", { d: "M2.6 4.4L8 8.6L13.4 4.4", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" }),
+					],
+				});
+			}
+			if (category === "space") {
+				return jsxRuntime.jsx("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: jsxRuntime.jsx("path", { d: "M3 4.2C3 3.4 3.6 2.8 4.4 2.8H11.6C12.4 2.8 13 3.4 13 4.2V9.6C13 10.4 12.4 11 11.6 11H6.6L3.6 13.3V11H4.4C3.6 11 3 10.4 3 9.6V4.2Z", stroke: "currentColor", strokeWidth: 1.3, strokeLinejoin: "round" }),
+				});
+			}
+			return jsxRuntime.jsxs("svg", {
+				width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+				children: [
+					jsxRuntime.jsx("path", { d: "M4 3.5H12M4 7.5H10.5M4 11.5H8.5", stroke: "currentColor", strokeWidth: 1.35, strokeLinecap: "round" }),
+					jsxRuntime.jsx("circle", { cx: 12, cy: 11.5, r: 1.4, fill: "currentColor" }),
+				],
+			});
+		}
+
+		/** 顶部右上角 `conversation.session.header.utilities` 轨迹切换按钮（替代常驻「对话 | 轨迹」标签栏）。 */
+		function installTrajectoryToggle(ctx) {
+			function MbotTrajectoryToggle() {
+				const btnRef = useRefSafe(null);
+				const [state, setState] = react.useState({ visible: false, isTrajectory: false });
+				useEffectSafe(() => {
+					if (typeof document === "undefined") return undefined;
+					const sync = () => {
+						const header = btnRef.current?.closest?.("header");
+						if (!header) return;
+						const tabs = header.querySelectorAll('[role="tablist"] [role="tab"]');
+						if (tabs.length < 2) {
+							setState((prev) => (prev.visible ? { visible: false, isTrajectory: false } : prev));
+							return;
+						}
+						const isTraj = tabs[1].getAttribute("aria-selected") === "true";
+						setState((prev) =>
+							prev.visible === true && prev.isTrajectory === isTraj ? prev : { visible: true, isTrajectory: isTraj },
+						);
+					};
+					sync();
+					const header = btnRef.current?.closest?.("header");
+					const obs = header && typeof MutationObserver === "function" ? new MutationObserver(sync) : null;
+					obs?.observe(header, { subtree: true, attributes: true, attributeFilter: ["aria-selected"], childList: true });
+					return () => obs?.disconnect();
+				}, []);
+
+				const onToggle = () => {
+					const header = btnRef.current?.closest?.("header");
+					const tabs = header?.querySelectorAll?.('[role="tablist"] [role="tab"]');
+					if (!tabs || tabs.length < 2) return;
+					const nextIdx = tabs[1].getAttribute("aria-selected") === "true" ? 0 : 1;
+					tabs[nextIdx]?.click?.();
+				};
+
+				return jsxRuntime.jsxs("button", {
+					ref: btnRef,
+					type: "button",
+					className: "mbot-traj-toggle",
+					style: state.visible ? undefined : { display: "none" },
+					"aria-pressed": state.isTrajectory,
+					title: state.isTrajectory ? "返回对话视图" : "查看执行轨迹",
+					onClick: onToggle,
+					children: [
+						jsxRuntime.jsx("svg", {
+							width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+							children: jsxRuntime.jsx("path", {
+								d: "M2.5 4.5H6.5M2.5 8H10.5M2.5 11.5H13.5",
+								stroke: "currentColor",
+								strokeWidth: 1.35,
+								strokeLinecap: "round",
+							}),
+						}),
+						jsxRuntime.jsx("span", { children: state.isTrajectory ? "返回对话" : "轨迹" }),
+					],
+				});
+			}
+
+			ctx.effect(
+				() =>
+					ctx.slots.inject("conversation.session.header.utilities", () =>
+						ctx.slots.register(
+							{
+								name: "conversation.session.header.utilities",
+								id: "mbot-trajectory-toggle",
+								order: 10,
+							},
+							MbotTrajectoryToggle,
+						),
+					),
+				"lab-mbot: compact trajectory view toggle",
+			);
+		}
+
+		/** 注册 `mbot-digest` 命令视图，把话题结论 / 定时任务 / 邮件 / 群聊摘要渲染为单行可展开折叠卡。 */
+		function installDigestCardView(ctx, wsStore) {
+			function MbotDigestCard({ node }) {
+				const [open, setOpen] = react.useState(false);
+				const [showAll, setShowAll] = react.useState(false);
+				const [, setWsTick] = react.useState(0);
+				const model = react.useMemo(() => parseDigestCommandNode(node), [node]);
+				const sourceThreadId = model?.sourceThreadId || "";
+				useEffectSafe(() => {
+					if (!sourceThreadId) return undefined;
+					return wsStore.subscribe(() => setWsTick((n) => n + 1));
+				}, [sourceThreadId]);
+				if (!model) return null;
+				const timeStr = formatClockHHMM(model.time);
+				const targetSid = model.sourceThreadId ? wsStore.findSessionByThreadId(model.sourceThreadId) : "";
+				const showBullets = model.bullets.length > 0;
+				const rawText = model.rawBody || model.fullSummary;
+				const needsCut = !showBullets && !showAll && rawText.length > 6000;
+				const shownRaw = needsCut ? `${rawText.slice(0, 6000)}…` : rawText;
+
+				return jsxRuntime.jsxs("div", {
+					className: "mbot-digest",
+					"data-category": model.category,
+					"data-open": open ? "true" : undefined,
+					children: [
+						jsxRuntime.jsxs("button", {
+							type: "button",
+							className: "mbot-digest-row",
+							"aria-expanded": open,
+							title: model.fullSummary ? `${model.title}：${model.fullSummary}` : model.title,
+							onClick: () => setOpen((v) => !v),
+							children: [
+								jsxRuntime.jsx("span", {
+									className: "mbot-digest-icon",
+									children: jsxRuntime.jsx(DigestCategoryGlyph, { category: model.category }),
+								}),
+								jsxRuntime.jsx("span", {
+									className: "mbot-digest-badge",
+									children: model.badge,
+								}),
+								jsxRuntime.jsx("span", {
+									className: "mbot-digest-title",
+									children: model.title,
+								}),
+								model.summary &&
+									jsxRuntime.jsx("span", {
+										className: "mbot-digest-summary",
+										children: model.summary,
+									}),
+								model.statusLabel &&
+									jsxRuntime.jsx("span", {
+										className: "mbot-digest-status",
+										"data-kind": model.isError ? "error" : "info",
+										children: model.statusLabel,
+									}),
+								timeStr &&
+									jsxRuntime.jsx("span", {
+										className: "mbot-digest-time",
+										children: timeStr,
+									}),
+								jsxRuntime.jsx("span", {
+									className: "mbot-digest-chevron",
+									"aria-hidden": true,
+									children: jsxRuntime.jsx("svg", {
+										width: 11, height: 11, viewBox: "0 0 12 12", fill: "none",
+										children: jsxRuntime.jsx("path", {
+											d: "M4.5 2.5L8 6L4.5 9.5",
+											stroke: "currentColor",
+											strokeWidth: 1.4,
+											strokeLinecap: "round",
+											strokeLinejoin: "round",
+										}),
+									}),
+								}),
+							],
+						}),
+						open &&
+							jsxRuntime.jsxs("div", {
+								className: "mbot-digest-body",
+								children: [
+									showBullets
+										? jsxRuntime.jsxs(react.Fragment || "div", {
+												children: [
+													model.fullSummary &&
+														jsxRuntime.jsx("p", {
+															className: "mbot-digest-lead",
+															children: model.fullSummary,
+														}),
+													jsxRuntime.jsx("ul", {
+														className: "mbot-digest-bullets",
+														children: model.bullets.map((b, idx) =>
+															jsxRuntime.jsx("li", { children: b }, idx),
+														),
+													}),
+												],
+											})
+										: jsxRuntime.jsx("pre", {
+												className: "mbot-digest-raw",
+												children: shownRaw,
+											}),
+									(needsCut || targetSid) &&
+										jsxRuntime.jsxs("div", {
+											className: "mbot-digest-foot",
+											children: [
+												needsCut &&
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-tool-action",
+														onClick: () => setShowAll(true),
+														children: `显示全部（${rawText.length.toLocaleString("en-US")} 字符）`,
+													}),
+												targetSid &&
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-tool-action",
+														onClick: () => {
+															try {
+																void ctx.sessions?.open?.(targetSid);
+															} catch {
+																/* ignore */
+															}
+														},
+														children: "打开原话题",
+													}),
+											],
+										}),
+								],
+							}),
+					],
+				});
+			}
+
+			ctx.effect(
+				() =>
+					ctx.slots.inject("conversation.chat.commandview", () =>
+						ctx.slots.register({ name: "conversation.chat.commandview", key: "mbot-digest" }, MbotDigestCard),
+					),
+				"lab-mbot: collapsible digest card view",
+			);
 		}
 
 		/** 顶部对话标题栏 `conversation.session.header.actions` 工作区标签组件。 */
@@ -1079,13 +1812,158 @@ body[data-ds-dark-theme] {
 					}
 				};
 
+				const ensureMainDock = () => {
+					const mainSid = wsStore.getMainSessionId();
+					const existingDock = document.querySelector(".mbot-main-dock");
+					if (!mainSid) {
+						if (existingDock) existingDock.remove();
+						return false;
+					}
+					const snap = ctx.sessions?.list?.getSnapshot?.();
+					const summary = snap?.byId?.[mainSid];
+					const regionArea = document.querySelector('[class*="_regionArea"]');
+					if (!regionArea || !regionArea.parentNode) return false;
+					let dock = existingDock;
+					if (!dock || dock.nextElementSibling !== regionArea) {
+						dock?.remove?.();
+						dock = document.createElement("div");
+						dock.className = "mbot-main-dock";
+						dock.setAttribute("data-mbot-main-dock", "true");
+						const btn = document.createElement("button");
+						btn.type = "button";
+						btn.className = "mbot-main-btn";
+						btn.addEventListener("click", () => {
+							const id = wsStore.getMainSessionId();
+							if (!id) return;
+							try {
+								void ctx.sessions?.open?.(id);
+							} catch {
+								/* ignore */
+							}
+						});
+						const glyph = document.createElement("span");
+						glyph.className = "mbot-main-glyph";
+						glyph.setAttribute("aria-hidden", "true");
+						const titleEl = document.createElement("span");
+						titleEl.className = "mbot-main-title";
+						const wsEl = document.createElement("span");
+						wsEl.className = "mbot-main-ws";
+						const timeEl = document.createElement("span");
+						timeEl.className = "mbot-main-time";
+						btn.appendChild(glyph);
+						btn.appendChild(titleEl);
+						btn.appendChild(wsEl);
+						btn.appendChild(timeEl);
+						dock.appendChild(btn);
+						regionArea.parentNode.insertBefore(dock, regionArea);
+					}
+					const btn = dock.querySelector(".mbot-main-btn");
+					const glyph = dock.querySelector(".mbot-main-glyph");
+					const titleEl = dock.querySelector(".mbot-main-title");
+					const wsEl = dock.querySelector(".mbot-main-ws");
+					const timeEl = dock.querySelector(".mbot-main-time");
+					if (!btn || !glyph || !titleEl || !wsEl || !timeEl) return false;
+					const isCurrent = snap?.current === mainSid;
+					const label = String(summary?.displayTitle || summary?.title || "主对话").trim() || "主对话";
+					const running = Boolean(summary?.running);
+					const info = wsStore.get(mainSid);
+					if (isCurrent) btn.setAttribute("aria-current", "page");
+					else btn.removeAttribute("aria-current");
+					btn.setAttribute("aria-label", label);
+					btn.setAttribute("title", info?.mode === "remote" && info.login ? `${label} (${info.login})` : label);
+					const nextGlyphKey = running ? "run" : "home";
+					if (glyph.getAttribute("data-g") !== nextGlyphKey) {
+						glyph.setAttribute("data-g", nextGlyphKey);
+						glyph.innerHTML = running
+							? '<span class="mbot-main-dot"></span>'
+							: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.6 4.4C2.6 3.5 3.3 2.8 4.2 2.8H11.8C12.7 2.8 13.4 3.5 13.4 4.4V9.8C13.4 10.7 12.7 11.4 11.8 11.4H6.5L3.4 13.6V11.4H4.2C3.3 11.4 2.6 10.7 2.6 9.8V4.4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+					}
+					if (titleEl.textContent !== label) titleEl.textContent = label;
+					if (info?.mode === "remote" && info.login) {
+						wsEl.style.display = "";
+						if (wsEl.textContent !== info.login) wsEl.textContent = info.login;
+						if (info.online === false) wsEl.setAttribute("data-offline", "true");
+						else wsEl.removeAttribute("data-offline");
+					} else {
+						wsEl.style.display = "none";
+					}
+					const rel = formatCompactRelativeTime(summary?.updatedAt);
+					if (timeEl.textContent !== rel) timeEl.textContent = rel;
+					return true;
+				};
+
+				const ensureNewTopicButton = () => {
+					const header = document.querySelector('[class*="_sectionHeader"]');
+					if (!header) return;
+					let btn = header.querySelector(".mbot-new-topic-btn");
+					if (!btn) {
+						btn = document.createElement("button");
+						btn.type = "button";
+						btn.className = "mbot-new-topic-btn";
+						btn.setAttribute("title", "新开话题");
+						btn.setAttribute("aria-label", "新开话题");
+						btn.innerHTML =
+							'<svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
+						btn.addEventListener("click", (event) => {
+							event.stopPropagation();
+							const nativeNew = document.querySelector('[class*="_newSession"]');
+							nativeNew?.click?.();
+						});
+						const searchSlot = header.querySelector('[class*="_searchSlot"]');
+						if (searchSlot && searchSlot.parentNode === header) {
+							header.insertBefore(btn, searchSlot);
+						} else {
+							header.appendChild(btn);
+						}
+					}
+				};
+
+				const syncSourceBadges = () => {
+					const curSid = String(ctx.sessions?.list?.getSnapshot?.()?.current || "").trim();
+					const mainSid = wsStore.getMainSessionId();
+					const isMainView = Boolean(curSid && mainSid && curSid === mainSid);
+					const nodes = document.querySelectorAll('[data-chat-flow-kind="user"]');
+					for (const el of nodes) {
+						const timeEl = el.querySelector?.('[class*="_timeStart"]');
+						if (!timeEl) continue;
+						if (!isMainView) {
+							if (timeEl.hasAttribute("data-mbot-src")) timeEl.removeAttribute("data-mbot-src");
+							continue;
+						}
+						const msgId = resolveUserFlowMessageId(el);
+						const badge = extractChannelBadgeFromId(msgId);
+						if (badge) {
+							if (timeEl.getAttribute("data-mbot-src") !== badge) {
+								timeEl.setAttribute("data-mbot-src", badge);
+							}
+						} else if (timeEl.hasAttribute("data-mbot-src")) {
+							timeEl.removeAttribute("data-mbot-src");
+						}
+					}
+				};
+
 				const syncRows = () => {
 					if (disposed) return;
+					const dockMounted = ensureMainDock();
+					ensureNewTopicButton();
+					const mainSid = wsStore.getMainSessionId();
 					const rows = document.querySelectorAll('[class*="_sessionRow"]');
 					const titleIndex = rows.length > 0 ? buildTitleIndex() : null;
 					for (const row of rows) {
 						const sid = resolveSidebarRowSessionId(row, titleIndex);
 						const info = sid ? wsStore.get(sid) : null;
+						const isMainRow = Boolean(info?.isMain || (mainSid && sid === mainSid));
+						if (isMainRow) {
+							if (row.getAttribute("data-mbot-main") !== "true") row.setAttribute("data-mbot-main", "true");
+							if (dockMounted) {
+								if (row.getAttribute("data-mbot-main-dup") !== "true") row.setAttribute("data-mbot-main-dup", "true");
+							} else if (row.hasAttribute("data-mbot-main-dup")) {
+								row.removeAttribute("data-mbot-main-dup");
+							}
+						} else {
+							if (row.hasAttribute("data-mbot-main")) row.removeAttribute("data-mbot-main");
+							if (row.hasAttribute("data-mbot-main-dup")) row.removeAttribute("data-mbot-main-dup");
+						}
 						const titleText = String(row.querySelector?.('[class*="_title"]')?.textContent || "").trim();
 						if (info?.mode === "remote" && info.login && !titleText.endsWith(` @${info.login}`)) {
 							if (row.getAttribute("data-mbot-ws") !== info.login) {
@@ -1104,6 +1982,7 @@ body[data-ds-dark-theme] {
 						}
 					}
 					syncHoverCards();
+					syncSourceBadges();
 				};
 
 				const schedule = () => {
@@ -1162,6 +2041,8 @@ body[data-ds-dark-theme] {
 					document.removeEventListener("pointerout", onPointerLeaveSidebar, true);
 					unsubWs();
 					if (typeof unsubSessions === "function") unsubSessions();
+					document.querySelector(".mbot-main-dock")?.remove?.();
+					document.querySelector(".mbot-new-topic-btn")?.remove?.();
 				};
 			}, "lab-mbot: sidebar session workspace tags");
 		}
@@ -1632,36 +2513,45 @@ body[data-ds-dark-theme] {
 		}
 
 		/**
-		 * 挑选最近活跃的真实会话（排除 subagent、已归档、blank 以及冷加载误判为 `blank:false` 的 0 轮无标题草稿）。
+		 * 挑选默认打开的会话：优先唯一置顶「主对话」（`mainSessionId`，缺省时匹配标题「主对话」），
+		 * 否则回退到最近活跃的真实会话（排除 subagent、已归档、blank 与 0 轮无标题草稿）。
 		 */
-		function pickMostRecentRealSession(sessionsSnap, workspacesSnap) {
+		function pickMostRecentRealSession(sessionsSnap, workspacesSnap, mainSessionId = "") {
 			if (!sessionsSnap || !Array.isArray(sessionsSnap.ids) || !sessionsSnap.byId) return null;
 			const archived = new Set(Array.isArray(workspacesSnap?.archivedSessionIds) ? workspacesSnap.archivedSessionIds : []);
+			const preferred = String(mainSessionId || "").trim();
+			if (preferred) {
+				const s = sessionsSnap.byId[preferred];
+				if (s && s.origin !== "subagent" && !archived.has(s.id)) return s.id;
+			}
+			let titleMain = null;
 			let best = null;
 			let bestUpdatedAt = Number.NEGATIVE_INFINITY;
 			for (const id of sessionsSnap.ids) {
 				const s = sessionsSnap.byId[id];
 				if (!s || s.origin === "subagent" || archived.has(s.id) || s.blank === true) continue;
-				const hasTitle = typeof s.title === "string" && s.title.trim().length > 0;
+				const trimmedTitle = typeof s.title === "string" ? s.title.trim() : "";
+				const hasTitle = trimmedTitle.length > 0;
 				const proj = s.projectionValues;
 				const projBlank = proj?.sessionListMetadata?.blank === true;
 				const projZeroTurns = proj?.sessionStats?.turns === 0;
 				if (!hasTitle && (projBlank || projZeroTurns)) continue;
+				if (trimmedTitle === "主对话" && titleMain === null) titleMain = s.id;
 				const ts = Number.isFinite(Number(s.updatedAt)) ? Number(s.updatedAt) : Number.NEGATIVE_INFINITY;
 				if (best === null || ts > bestUpdatedAt || (ts === bestUpdatedAt && s.id < best)) {
 					best = s.id;
 					bestUpdatedAt = ts;
 				}
 			}
-			return best;
+			return titleMain || best;
 		}
 
 		/**
-		 * 方案 A：打开首页且未指定会话时，直接打开最近活跃的真实会话，
-		 * 不再由 `UiWorkspaceService.watchNavigation()` 自动创建空白 `ubuntu` 草稿；
-		 * 只有用户显式点击「新会话」（经 `openWorkspace`）或完全没有历史会话时才新建草稿。
+		 * 个人助手默认落点：打开 `/` 且未指定 `/session-...` 时，永远优先进入唯一「主对话」
+		 * （无主对话时回退最近活跃真实会话），不再自动新建空白 `ubuntu` 草稿；
+		 * 只有用户显式点击「＋」新开话题（经 `openWorkspace`）或完全没有历史会话时才新建草稿。
 		 */
-		function installDefaultSessionNavigation(ctx) {
+		function installDefaultSessionNavigation(ctx, wsStore) {
 			ctx.inject(["uiWorkspace"], (inner) => {
 				try {
 					const uiWorkspace = inner.get("uiWorkspace");
@@ -1687,10 +2577,17 @@ body[data-ds-dark-theme] {
 					};
 					uiWorkspace.connectWorkspace = async function (workspaceId) {
 						if (explicitDepth === 0) {
+							if (wsStore?.ready) {
+								await Promise.race([
+									wsStore.ready,
+									new Promise((resolve) => setTimeout(resolve, 1_200)),
+								]);
+							}
 							const sessionsSnap = this?.sessions?.list?.getSnapshot?.() ?? ctx.sessions?.list?.getSnapshot?.();
 							const workspacesSnap = this?.workspaces?.list?.getSnapshot?.();
-							const recentId = pickMostRecentRealSession(sessionsSnap, workspacesSnap);
-							if (recentId) return recentId;
+							const mainId = wsStore?.getMainSessionId?.() || "";
+							const targetId = pickMostRecentRealSession(sessionsSnap, workspacesSnap, mainId);
+							if (targetId) return targetId;
 						}
 						return origConnectWorkspace.call(this, workspaceId);
 					};
@@ -1734,6 +2631,22 @@ body[data-ds-dark-theme] {
 				en: {
 					"hero.headline": "macchiato",
 					"hero.preview": "",
+				},
+			},
+			workspace: {
+				zh: {
+					"section.sessions": "话题",
+				},
+				en: {
+					"section.sessions": "Topics",
+				},
+			},
+			sidebar: {
+				zh: {
+					"session.new": "新话题",
+				},
+				en: {
+					"session.new": "New topic",
 				},
 			},
 			trajectory: {
@@ -2509,7 +3422,6 @@ body[data-ds-dark-theme] {
 			installCommandViewCleanup(ctx);
 			installCompactToolCalls(ctx);
 			installChatFileMentions(ctx);
-			installDefaultSessionNavigation(ctx);
 			const wsStore = createWorkspaceTagStore(ctx);
 			notifyWorkspaceSwitched = () => wsStore.scheduleAfterSwitch();
 			ctx.effect(
@@ -2519,6 +3431,9 @@ body[data-ds-dark-theme] {
 				},
 				"lab-mbot: workspace tag store lifecycle",
 			);
+			installDefaultSessionNavigation(ctx, wsStore);
+			installTrajectoryToggle(ctx);
+			installDigestCardView(ctx, wsStore);
 			installWorkspaceTags(ctx, wsStore);
 			ctx.effect(() => {
 				try {
@@ -2533,6 +3448,9 @@ body[data-ds-dark-theme] {
 		exports._buildExpandedSections = buildExpandedSections;
 		exports._deriveWorkspaceTagView = deriveWorkspaceTagView;
 		exports._resolveSidebarRowSessionId = resolveSidebarRowSessionId;
+		exports._parseDigestCommandNode = parseDigestCommandNode;
+		exports._extractChannelBadgeFromId = extractChannelBadgeFromId;
+		exports._pickDefaultSessionId = pickMostRecentRealSession;
 
 		exports.apply = apply;
 		exports.inject = inject;

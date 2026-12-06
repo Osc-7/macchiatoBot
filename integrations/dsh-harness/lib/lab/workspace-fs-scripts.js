@@ -289,9 +289,11 @@ export function collectSessionWorkspaces({
 			if (principal && ownerRef && ownerRef !== principal) continue;
 			const login = String(entry.lastRemoteLogin || "").trim();
 			const root = String(entry.lastRemotePath || "").trim();
+			const isMain = Boolean(entry.isMain);
+			const threadId = String(entry.threadId || "").trim();
 			out[sid] = login
-				? { mode: "remote", login, root, online: null }
-				: { mode: "local", login: "", root: "", online: true };
+				? { mode: "remote", login, root, online: null, isMain, threadId }
+				: { mode: "local", login: "", root: "", online: true, isMain, threadId };
 		}
 	}
 	if (cache && typeof cache.entries === "function") {
@@ -299,12 +301,17 @@ export function collectSessionWorkspaces({
 			if (!hit || nowMs - hit.at >= ttlMs || !hit.value) continue;
 			if (!(sid in out) && principal) continue;
 			const v = hit.value;
+			const prev = out[sid];
+			const isMain = Boolean(prev?.isMain);
+			const threadId = String(prev?.threadId || "");
 			if (v.mode === "remote" && v.login) {
 				out[sid] = {
 					mode: "remote",
 					login: String(v.login),
-					root: String(v.root || out[sid]?.root || ""),
+					root: String(v.root || prev?.root || ""),
 					online: v.online !== false,
+					isMain,
+					threadId,
 				};
 			} else if (v.mode === "local") {
 				out[sid] = {
@@ -312,6 +319,8 @@ export function collectSessionWorkspaces({
 					login: "",
 					root: String(v.root || ""),
 					online: true,
+					isMain,
+					threadId,
 				};
 			}
 		}
@@ -324,11 +333,14 @@ export function collectSessionWorkspaces({
 				if (selection?.login) {
 					const login = String(selection.login).trim();
 					if (!login) continue;
+					const prev = out[sid];
 					out[sid] = {
 						mode: "remote",
 						login,
 						root: String(selection.root || "~"),
-						online: out[sid]?.login === login ? out[sid].online : null,
+						online: prev?.login === login ? prev.online : null,
+						isMain: Boolean(prev?.isMain),
+						threadId: String(prev?.threadId || ""),
 					};
 				}
 			} catch {

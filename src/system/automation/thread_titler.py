@@ -284,7 +284,7 @@ class ThreadTitler:
         if not force:
             if meta.kind != "chat":
                 return None
-            if bool((meta.meta or {}).get("title_locked")):
+            if bool((meta.meta or {}).get("title_locked")) or bool((meta.meta or {}).get("is_main")):
                 return None
             if not is_auto_title_placeholder(meta.title):
                 return None
@@ -333,7 +333,7 @@ class ThreadTitler:
             return None
         if meta is None or meta.status != "open" or meta.kind != "chat":
             return None
-        if bool((meta.meta or {}).get("title_locked")):
+        if bool((meta.meta or {}).get("title_locked")) or bool((meta.meta or {}).get("is_main")):
             return None
         if not is_auto_title_placeholder(meta.title):
             return None

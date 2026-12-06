@@ -269,6 +269,28 @@ def format_inbox_preface(items: list[Any]) -> str:
         payload = getattr(item, "payload", None)
         if not isinstance(payload, dict):
             payload = {}
+        if kind in ("topic_digest", "email_digest", "space_digest", "job_digest", "cron_digest"):
+            title = str(payload.get("title") or payload.get("source_thread_id") or "摘要").strip()
+            summary = str(payload.get("summary") or payload.get("text") or "").strip()
+            bullets = payload.get("bullets")
+            bullet_str = ""
+            if isinstance(bullets, list):
+                cleaned = [str(b).strip() for b in bullets if str(b).strip()]
+                if cleaned:
+                    bullet_str = "；".join(cleaned[:3])
+            status = str(payload.get("status") or "").strip()
+            if kind == "topic_digest":
+                tag = "话题归档结论" if status == "archived" else "话题阶段结论"
+            else:
+                tag = {
+                    "email_digest": "邮件摘要",
+                    "space_digest": "群聊摘要",
+                    "job_digest": "后台任务摘要",
+                    "cron_digest": "定时任务摘要",
+                }.get(kind, "摘要")
+            body = f"{summary}（{bullet_str}）" if (summary and bullet_str and bullet_str != summary) else (summary or bullet_str)
+            lines.append(f"- [{tag}] {title}: {body}" if body else f"- [{tag}] {title}")
+            continue
         text = str(payload.get("text") or "").strip()
         job_id = str(
             payload.get("job_id")

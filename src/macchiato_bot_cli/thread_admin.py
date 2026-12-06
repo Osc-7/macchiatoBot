@@ -20,7 +20,7 @@ from system.automation.auth.store import AuthStore, default_auth_db_path
 
 def main_thread_admin(argv: list[str]) -> int:
     if not argv:
-        print("用法: macchiato principal bootstrap|merge|cleanup")
+        print("用法: macchiato principal bootstrap|merge|cleanup|promote-main")
         return 2
     if argv[0] == "principal":
         return _principal(argv[1:])
@@ -60,6 +60,25 @@ def _principal(argv: list[str]) -> int:
         default=[],
         help="额外要删除的 legacy_key（可重复传入）",
     )
+    promote = sub.add_parser(
+        "promote-main",
+        help="将指定 Principal 下的一条 open chat Thread 晋升为唯一主对话（幂等）",
+    )
+    promote.add_argument("--principal", required=True, help="目标 principal_id")
+    promote.add_argument("--thread", required=True, help="要晋升的 thread_id")
+    promote.add_argument("--title", default="主对话", help="主对话显示标题（默认「主对话」）")
+    promote.add_argument(
+        "--clear-channel",
+        action="append",
+        default=None,
+        help="清理指向其他 Thread 的入口 override（默认 cli 与 feishu；可重复传入）",
+    )
+    promote.add_argument(
+        "--stamp-existing-topics",
+        action="store_true",
+        help="为已有未打水位的非主对话 chat Thread 写入 last_digested_seq=head_seq（不改动 updated_at，避免历史话题首次补刷主对话）",
+    )
+    promote.add_argument("--auth-db", default=default_db)
     args = parser.parse_args(argv)
     if args.action == "cleanup":
         extra = list(DEFAULT_EXTRA_DROP_LEGACY) + list(args.drop_legacy or [])
@@ -94,6 +113,57 @@ def _principal(argv: list[str]) -> int:
                 external_id=f"{args.host_id}:{args.uid}",
             )
             print(f"principal={principal.principal_id} binding={binding.binding_id}")
+            return 0
+        if args.action == "promote-main":
+            from agent_core.thread.store import ThreadStore
+
+            principal = auth.get_principal(args.principal)
+            if principal is None or principal.status != "active":
+                print(f"principal 不存在或非 active: {args.principal}")
+                return 1
+            db_path = Path(principal.memory_dir) / "threads.db"
+            if not db_path.exists():
+                print(f"threads.db 不存在: {db_path}")
+                return 1
+            stamped = 0
+            store = ThreadStore(str(db_path), principal.principal_id)
+            try:
+                updated = store.set_main_thread(
+                    args.thread,
+                    title=args.title,
+                    lock_title=True,
+                )
+                if args.stamp_existing_topics:
+                    for item in store.list_threads(limit=500, kinds=["chat"]):
+                        if item.thread_id == updated.thread_id:
+                            continue
+                        tmeta = item.meta or {}
+                        if bool(tmeta.get("is_main")) or "last_digested_seq" in tmeta:
+                            continue
+                        store.update_thread_meta(
+                            item.thread_id,
+                            {"last_digested_seq": int(item.head_seq or 0)},
+                            touch_updated_at=False,
+                        )
+                        stamped += 1
+            finally:
+                store.close()
+            channels = (
+                {c.strip().lower() for c in args.clear_channel if c.strip()}
+                if args.clear_channel is not None
+                else {"cli", "feishu"}
+            )
+            cleared = 0
+            for ch, ep, ov_tid in auth.list_endpoint_overrides(principal.principal_id):
+                if ch.strip().lower() in channels and ov_tid != updated.thread_id:
+                    auth.clear_endpoint_override(principal.principal_id, ch, ep)
+                    cleared += 1
+            auth.set_active_thread(principal.principal_id, updated.thread_id)
+            print(
+                f"promoted principal={principal.principal_id} "
+                f"main_thread={updated.thread_id} title={updated.title!r} "
+                f"cleared_overrides={cleared} stamped_topics={stamped}"
+            )
             return 0
         source = auth.get_principal(args.source_id)
         target = auth.get_principal(args.target_id)

@@ -189,6 +189,9 @@ def resolve_notify_thread_ids(
         return [explicit] if _usable_chat(thread_store, explicit) else []
 
     if not fanout:
+        main = thread_store.get_main_thread()
+        if main is not None and _usable_chat(thread_store, main.thread_id):
+            return [main.thread_id]
         auth = AuthStore(_auth_db_path())
         try:
             active = auth.get_active_thread(owner_ref)
@@ -358,6 +361,82 @@ def archive_cron_child(metadata: dict[str, Any] | None, memory_owner: str) -> No
         store.archive_thread(child_id)
     finally:
         store.close()
+
+
+def append_main_digest_card(
+    store: ThreadStore,
+    *,
+    category: str,
+    title: str,
+    summary: str,
+    bullets: list[str] | tuple[str, ...] = (),
+    source_thread_id: str = "",
+    source_ref: str = "",
+    digest_key: str = "",
+    status: str = "finished",
+    dedupe_key: str | None = None,
+    channel_id: str | None = None,
+    touch_updated_at: bool = False,
+    append_inbox: bool = True,
+    wake: bool = False,
+    skip_if_running: bool = True,
+) -> dict[str, Any] | None:
+    """Append a unified collapsed ``digest_card`` to the owner's main chat Thread.
+
+    Supports ``category`` in ``("topic", "cron", "job", "email", "space")`` so future
+    email and opt-in group-chat (``Space``) highlights land in ``主对话`` with the exact
+    same schema while keeping ``Space`` storage and retrieval ACL strictly isolated.
+    """
+    main = store.get_main_thread()
+    if main is None:
+        chats = store.list_threads(limit=1, kinds=["chat"])
+        main = chats[0] if chats else None
+    if main is None:
+        return None
+    clean_cat = str(category or "topic").strip().lower() or "topic"
+    clean_title = str(title or "").strip() or "摘要"
+    clean_summary = str(summary or "").strip() or clean_title
+    clean_bullets = [str(b).strip() for b in bullets if str(b).strip()]
+    lines = [clean_summary]
+    for b in clean_bullets:
+        if b != clean_summary:
+            lines.append(f"- {b}")
+    rendered = "\n".join(lines)
+    payload: dict[str, Any] = {
+        "category": clean_cat,
+        "title": clean_title,
+        "summary": clean_summary,
+        "bullets": clean_bullets,
+        "status": str(status or "finished").strip() or "finished",
+        "source_thread_id": str(source_thread_id or "").strip(),
+        "source_ref": str(source_ref or "").strip(),
+        "digest_key": str(digest_key or "").strip(),
+        "text": rendered,
+    }
+    inbox_id: int | None = None
+    if append_inbox:
+        inbox_id = store.append_inbox(
+            main.thread_id,
+            f"{clean_cat}_digest",
+            payload,
+            wake=wake,
+            dedupe_key=dedupe_key,
+        )
+    notice_seq = store.append_notice_event(
+        main.thread_id,
+        kind="digest_card",
+        text=rendered,
+        payload=payload,
+        channel_id=channel_id or clean_cat,
+        dedupe_key=dedupe_key,
+        touch_updated_at=touch_updated_at,
+        skip_if_running=skip_if_running,
+    )
+    return {
+        "thread_id": main.thread_id,
+        "inbox_id": inbox_id,
+        "notice_seq": notice_seq,
+    }
 
 
 def notify_thread_of_cron_result(

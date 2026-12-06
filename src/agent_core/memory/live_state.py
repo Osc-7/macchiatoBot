@@ -22,8 +22,8 @@ if TYPE_CHECKING:
     from agent_core.thread.store import ThreadStore
 
 _TRANSIENT_BLOCK_RE = re.compile(
-    r"<(?:shared-state|shared-state-update|memory-recall)\b[^>]*>.*?"
-    r"</(?:shared-state|shared-state-update|memory-recall)>\s*",
+    r"<(?:shared-state|shared-state-update|main-thread-context|memory-recall)\b[^>]*>.*?"
+    r"</(?:shared-state|shared-state-update|main-thread-context|memory-recall)>\s*",
     re.DOTALL,
 )
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -55,11 +55,133 @@ LIVE_STATE_SYSTEM_PROMPT = """你是一个后台「跨会话共享状态板 (LIV
 
 
 def strip_transient_context_blocks(text: str) -> str:
-    """Remove transient ``<shared-state*>`` / ``<memory-recall>`` blocks from text."""
+    """Remove transient ``<shared-state*>`` / ``<main-thread-context>`` / ``<memory-recall>`` blocks."""
     if not text or "<" not in text:
         return text
     cleaned = _TRANSIENT_BLOCK_RE.sub("", text)
     return cleaned.strip()
+
+
+def build_main_thread_seed_preface(
+    store: "ThreadStore",
+    thread_id: str,
+    *,
+    tz_name: str = "Asia/Shanghai",
+    max_chars: int = 1200,
+    max_recent_messages: int = 6,
+) -> str:
+    """Build a one-shot ``<main-thread-context>`` seed block for Turn 1 of a fresh topic Thread.
+
+    Draws zero-latency context from the owner's open ``is_main=True`` Thread checkpoint summary
+    and latest visible user/assistant turns, keeping ``system_prompt`` static and KV-cache warm.
+    Marks ``meta["main_seed_applied"] = True`` without touching ``updated_at`` so subsequent
+    turns never re-inject the seed.
+    """
+    budget_total = int(max_chars or 0)
+    if budget_total <= 0 or not thread_id:
+        return ""
+    meta = store.get_thread(thread_id)
+    if meta is None or meta.status != "open" or meta.kind != "chat":
+        return ""
+    tmeta = meta.meta or {}
+    if bool(tmeta.get("is_main")) or bool(tmeta.get("main_seed_applied")):
+        return ""
+    if int(meta.head_seq or 0) > 0:
+        return ""
+    main = store.get_main_thread()
+    if main is None or main.thread_id == thread_id or int(main.head_seq or 0) <= 0:
+        return ""
+
+    state = store.load_state(main.thread_id)
+    summary_text = strip_transient_context_blocks(
+        str(getattr(state.checkpoint, "summary", "") or "")
+    ).strip()
+
+    # Collect latest visible user/assistant exchanges from main Thread
+    window_start = max(0, int(main.head_seq) - 80)
+    recent_events = store.events_after(main.thread_id, window_start)
+    dialogue_lines: list[str] = []
+    for ev in reversed(recent_events):
+        if len(dialogue_lines) >= max_recent_messages:
+            break
+        if ev.kind in ("user_input", "user_message"):
+            raw = str(
+                ev.text or ev.payload.get("text") or ev.payload.get("content") or ""
+            )
+            label = "用户"
+            ch = str(ev.channel_id or "").strip()
+            if ch in ("feishu", "cli", "dsh", "web"):
+                ch_name = {"feishu": "飞书", "cli": "CLI", "dsh": "Web", "web": "Web"}[ch]
+                label = f"用户({ch_name})"
+        elif ev.kind == "assistant_message":
+            raw = str(
+                ev.text or ev.payload.get("content") or ev.payload.get("text") or ""
+            )
+            label = "助手"
+        elif ev.kind == "digest_card":
+            title = str(ev.payload.get("title") or "").strip()
+            sm = str(ev.payload.get("summary") or ev.text or "").strip()
+            if not sm:
+                continue
+            ts = _format_local_ts(ev.created_at, tz_name)
+            prefix = f"[{ts}] 摘要({title})" if title else f"[{ts}] 摘要"
+            line = f"- {prefix}: {sm[:180].replace(chr(10), ' ')}"
+            dialogue_lines.append(line)
+            continue
+        else:
+            continue
+        cleaned = strip_transient_context_blocks(raw)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if not cleaned or cleaned.startswith("/"):
+            continue
+        if len(cleaned) > 200:
+            cleaned = cleaned[:199].rstrip() + "…"
+        ts = _format_local_ts(ev.created_at, tz_name)
+        dialogue_lines.append(f"- [{ts}] {label}: {cleaned}")
+    dialogue_lines.reverse()
+
+    if not summary_text and not dialogue_lines:
+        return ""
+
+    header = (
+        f'<main-thread-context main_thread_id="{main.thread_id}" head_seq="{int(main.head_seq)}">\n'
+        "[主对话近期前情（用户新开了独立话题窗口；仅作背景参考，以本窗口最新指令为准）]"
+    )
+    footer = "</main-thread-context>"
+    body_budget = max(200, budget_total) - len(header) - len(footer) - 4
+    parts: list[str] = []
+    used = 0
+    if summary_text:
+        cap = min(len(summary_text), max(160, body_budget // 2))
+        s_clean = re.sub(r"\s+", " ", summary_text).strip()
+        if len(s_clean) > cap:
+            s_clean = s_clean[: cap - 1].rstrip() + "…"
+        block = f"近期摘要：{s_clean}"
+        parts.append(block)
+        used += len(block) + 1
+    if dialogue_lines:
+        kept_rev: list[str] = []
+        for line in reversed(dialogue_lines):
+            if used + len(line) + 1 > body_budget:
+                break
+            kept_rev.append(line)
+            used += len(line) + 1
+        if kept_rev:
+            kept_rev.reverse()
+            parts.append("最近对话：\n" + "\n".join(kept_rev))
+
+    if not parts:
+        return ""
+
+    try:
+        store.update_thread_meta(
+            thread_id,
+            {"main_seed_applied": True, "main_seed_seq": int(main.head_seq)},
+            touch_updated_at=False,
+        )
+    except Exception:
+        pass
+    return f"{header}\n" + "\n".join(parts) + f"\n{footer}"
 
 
 def _format_local_ts(iso_ts: str, tz_name: str) -> str:

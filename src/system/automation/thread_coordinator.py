@@ -644,6 +644,22 @@ class ThreadCoordinator:
                             exc,
                             exc_info=True,
                         )
+                    # Schedule silent 2h-idle topic digest (or flush deferred digest cards on main Thread)
+                    try:
+                        from system.automation.topic_digest_worker import (
+                            get_topic_digest_worker,
+                        )
+
+                        digest_worker = get_topic_digest_worker()
+                        if digest_worker is not None:
+                            digest_worker.notify_turn_committed(store, thread_id)
+                    except Exception as exc:
+                        logger.warning(
+                            "thread post-commit topic_digest notify failed thread=%s: %s",
+                            thread_id,
+                            exc,
+                            exc_info=True,
+                        )
                 # Strictly AFTER commit_turn() or failure cleanup: if no other
                 # turn is queued and wakeable inbox items exist, schedule the
                 # next wake turn inside this single-writer worker. Never spin

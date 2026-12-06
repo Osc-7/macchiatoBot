@@ -212,6 +212,7 @@ tools:
     - goal_complete
     - goal_cancel
     - goal_list
+    - switch_workspace
   templates:
     default:
       exposure: pinned

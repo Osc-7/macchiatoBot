@@ -452,3 +452,54 @@ async def test_perform_switch_rejects_shuiyuan_session(monkeypatch):
     assert result.error == "WORKSPACE_SWITCH_FORBIDDEN"
     assert opened["n"] == 0
     assert get_remote_workspace_state("shuiyuan:alice") is None
+
+
+def test_compute_pinned_tools_includes_switch_workspace_for_main_thread():
+    from pathlib import Path
+    import yaml
+    from agent_core.agent.working_set_pins import compute_pinned_tool_names_for_core
+    from agent_core.config import Config, LLMConfig
+
+    cfg = Config(llm=LLMConfig(api_key="test-key", model="test-model"))
+    # Even if an existing config.yaml overrides pinned_tools without switch_workspace,
+    # an authorized main thread (exposure=pinned) still gets it pinned by default.
+    cfg.tools.pinned_tools = ["read_file", "write_file"]
+    admin_profile = CoreProfile.full_from_config(
+        cfg, frontend_id="principal", dialog_window_id="p_admin"
+    )
+    admin_profile.allow_workspace_switch = True
+    pins = compute_pinned_tool_names_for_core(cfg, admin_profile, "principal")
+    assert "switch_workspace" in pins
+
+    # Non-admin / denied / shuiyuan / cron must not receive switch_workspace in pinned_tools,
+    # even when config.tools.pinned_tools explicitly lists it.
+    cfg.tools.pinned_tools = ["read_file", "switch_workspace"]
+    member_profile = CoreProfile.full_from_config(
+        cfg, frontend_id="principal", dialog_window_id="p_member"
+    )
+    member_profile.allow_workspace_switch = False
+    assert "switch_workspace" not in compute_pinned_tool_names_for_core(
+        cfg, member_profile, "principal"
+    )
+
+    denied_profile = CoreProfile.full_from_config(
+        cfg, frontend_id="principal", dialog_window_id="p_admin"
+    )
+    denied_profile.deny_tools.append("switch_workspace")
+    assert "switch_workspace" not in compute_pinned_tool_names_for_core(
+        cfg, denied_profile, "principal"
+    )
+
+    shuiyuan = CoreProfile.for_shuiyuan(dialog_window_id="alice")
+    assert "switch_workspace" not in compute_pinned_tool_names_for_core(
+        cfg, shuiyuan, "shuiyuan"
+    )
+
+    cron = CoreProfile.default_background(frontend_id="cli", dialog_window_id="root")
+    assert "switch_workspace" not in compute_pinned_tool_names_for_core(
+        cfg, cron, "cron"
+    )
+
+    example_path = Path(__file__).resolve().parents[1] / "config" / "config.example.yaml"
+    example_raw = yaml.safe_load(example_path.read_text(encoding="utf-8"))
+    assert "switch_workspace" in example_raw["tools"]["pinned_tools"]

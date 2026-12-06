@@ -43,4 +43,16 @@ def compute_pinned_tool_names_for_core(
             deduped_pinned.append("request_permission")
         if "ask_user" not in deduped_pinned:
             deduped_pinned.append("ask_user")
+    from agent_core.kernel_interface.profile import may_switch_workspace
+
+    allow_ws_switch = may_switch_workspace(core_profile, source=source) and (
+        core_profile is None
+        or not hasattr(core_profile, "is_tool_allowed")
+        or core_profile.is_tool_allowed("switch_workspace")
+    )
+    if exposure_mode == "pinned" and allow_ws_switch:
+        if "switch_workspace" not in deduped_pinned:
+            deduped_pinned.append("switch_workspace")
+    elif not allow_ws_switch and "switch_workspace" in deduped_pinned:
+        deduped_pinned.remove("switch_workspace")
     return deduped_pinned

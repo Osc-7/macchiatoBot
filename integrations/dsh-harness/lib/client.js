@@ -125,110 +125,6 @@ window.__ModuleLoader__.load({
 
 
 		/* ================================================================
-		 * 进度计时：长步骤期间界面只有「深度求索中…」，断线重连后尤其像卡死。
-		 * 这里在状态文字后面挂一个计时器，明确告诉人「还在跑、已经等了多久」。
-		 * 用 DOM 观察而不是内部状态，是为了不依赖 DSH 私有 API；找不到状态就不显示。
-		 * ================================================================ */
-
-		const PROGRESS_STATUS = /^(深度求索中|思考中|执行中|等待批准|工作中|Running|Thinking)[…\.\!\s]*$/;
-
-		function installProgressChip() {
-			if (window.__labProgressInstalled) return;
-			window.__labProgressInstalled = true;
-
-			let startedAt = 0;
-			let chip = null;
-			let timer = null;
-
-			/** 状态文字（深度求索中…）。 */
-			const findStatus = () => {
-				const nodes = document.querySelectorAll("span, div");
-				for (const node of nodes) {
-					if (node.children.length > 0) continue;
-					const text = (node.textContent || "").trim();
-					if (text.length > 0 && text.length <= 20 && PROGRESS_STATUS.test(text)) return node;
-				}
-				return null;
-			};
-
-			/** 回合进行中的「停止」按钮 —— 工具执行阶段没有状态文字，靠它判断还在跑。 */
-			const findStopButton = () =>
-				[...document.querySelectorAll("button")].find((button) => /停止|Stop/i.test(button.getAttribute("aria-label") || "")) ?? null;
-
-			/** 返回 {anchor, before}：把计时器插到哪。 */
-			const findAnchor = () => {
-				const status = findStatus();
-				if (status?.parentElement) return { anchor: status, before: false };
-				const stop = findStopButton();
-				if (stop?.parentElement) return { anchor: stop, before: true };
-				return null;
-			};
-
-			const tick = () => {
-				if (!chip) return;
-				const seconds = Math.floor((Date.now() - startedAt) / 1000);
-				chip.textContent =
-					seconds < 60
-						? `· ${seconds}s`
-						: `· 已等待 ${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s（离开页面也不会中断）`;
-			};
-
-			const detach = () => {
-				startedAt = 0;
-				if (timer) clearInterval(timer);
-				timer = null;
-				chip?.remove();
-				chip = null;
-			};
-
-			const attach = () => {
-				const target = findAnchor();
-				if (!target) {
-					detach();
-					return;
-				}
-				const place = () => {
-					if (!chip) return;
-					if (target.before) target.anchor.parentElement?.insertBefore(chip, target.anchor);
-					else target.anchor.parentElement?.insertBefore(chip, target.anchor.nextSibling);
-				};
-				if (!startedAt) {
-					startedAt = Date.now();
-					chip = document.createElement("span");
-					chip.id = "lab-progress";
-					chip.style.cssText = "margin-left:6px;font-size:12px;opacity:.7;font-variant-numeric:tabular-nums";
-					place();
-					timer = setInterval(tick, 1000);
-					tick();
-					return;
-				}
-				/* 节点被重渲染掉了（或从「思考中」换到「工具执行中」）就重新挂 */
-				if (chip && !chip.isConnected) place();
-			};
-
-			let queued = false;
-			const schedule = () => {
-				if (queued) return;
-				queued = true;
-				queueMicrotask(() => {
-					queued = false;
-					try {
-						attach();
-					} catch {
-						/* 布局变化期间忽略 */
-					}
-				});
-			};
-
-			new MutationObserver(schedule).observe(document.body, {
-				subtree: true,
-				childList: true,
-				characterData: true,
-			});
-			schedule();
-		}
-
-		/* ================================================================
 		 * 手机端补充样式（只在窄屏生效，桌面端零影响）
 		 * ================================================================ */
 
@@ -288,12 +184,43 @@ window.__ModuleLoader__.load({
 			document.head.appendChild(style);
 		}
 
-		/* ── 品牌与扁平多 Thread 首屏：去掉前置工作区选择条，统一 macchiato 标识 ── */
+		/* ── 品牌（Logo A · Layered Shot）、扁平多 Thread 首屏与视觉降噪 ── */
 		const BRAND_CSS = `
+:root {
+	--mbot-logo-foam: #d6b89c;
+	--mbot-logo-crema: #b46d34;
+	--mbot-logo-espresso: #18181b;
+}
+body[data-ds-dark-theme] {
+	--mbot-logo-foam: #f4f4f5;
+	--mbot-logo-crema: #d49762;
+	--mbot-logo-espresso: #525866;
+}
 [data-slot="sidebar.brand.mark"] > svg:not(.macchiato-mark),
 [data-slot="conversation.hero.brand.mark"] > svg:not(.macchiato-mark) { display: none !important; }
 [data-slot="sidebar.brand.name"] > svg { display: none !important; }
 [class*="heroWorkspaceRow"] { display: none !important; }
+[class*="previewBadge"] { display: none !important; }
+[class*="callRow"]:empty { display: none !important; }
+/* 底部统计条：去掉中圆点「·」，改用极细低对比度竖线分隔并降低视觉抢镜度 */
+[class*="_pill"] > [class*="_label"] > [class*="_sep"] {
+	font-size: 0 !important;
+	line-height: 0;
+	display: inline-block;
+	width: 1px;
+	height: 10px;
+	margin: 0 7px;
+	vertical-align: -1px;
+	background: currentColor;
+	opacity: 0.24;
+}
+[class*="_pill"][aria-label*="tok"] {
+	opacity: 0.78;
+	transition: opacity 0.15s ease;
+}
+[class*="_pill"][aria-label*="tok"]:hover {
+	opacity: 1;
+}
 [data-files-root] div[data-files-path]:not([data-files-entry])[data-mbot-root] > * { display: none !important; }
 [data-files-root] div[data-files-path]:not([data-files-entry])[data-mbot-root]::before {
 	content: attr(data-mbot-root);
@@ -302,15 +229,11 @@ window.__ModuleLoader__.load({
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
-.macchiato-brand { display: inline-flex; align-items: center; gap: 8px; color: inherit; }
+.macchiato-mark { display: block; flex: none; }
+.macchiato-brand { display: inline-flex; align-items: center; color: inherit; }
 .macchiato-word {
-	font-size: 17px; font-weight: 600; letter-spacing: -0.02em; line-height: 1;
+	font-size: 16.5px; font-weight: 600; letter-spacing: -0.025em; line-height: 1;
 	text-transform: lowercase;
-}
-.macchiato-badge {
-	font-size: 10px; font-weight: 700; letter-spacing: 0.08em; line-height: 1;
-	padding: 3px 6px 2px; border-radius: 5px;
-	border: 1.5px solid currentColor; opacity: 0.9;
 }
 `;
 
@@ -322,66 +245,56 @@ window.__ModuleLoader__.load({
 			document.head.appendChild(style);
 		}
 
-		/** 一杯 macchiato（白色描边，跟随主题色）。 */
+		/** Logo A（Layered Shot）：奶泡 / 焦糖油脂 / 浓缩三层几何切面，自动适配深浅主题。 */
 		function MacchiatoMark(props) {
 			const size = props && props.size ? props.size : 24;
 			return jsxRuntime.jsxs("svg", {
 				width: size,
 				height: size,
-				viewBox: "0 0 24 24",
+				viewBox: "0 0 32 32",
 				fill: "none",
 				"aria-hidden": true,
 				className: "macchiato-mark",
 				children: [
 					jsxRuntime.jsx("path", {
-						d: "M4 10.2h11.4v4.7a5.2 5.2 0 0 1-5.2 5.2H9.2A5.2 5.2 0 0 1 4 14.9v-4.7Z",
-						stroke: "currentColor",
-						strokeWidth: 1.6,
-						strokeLinejoin: "round",
+						d: "M6.8 7.8 C6.8 6.5 7.9 5.5 9.2 5.5 L22.8 5.5 C24.1 5.5 25.2 6.5 25.2 7.8 L24.85 11.1 C24.78 11.75 24.25 12.2 23.6 12.2 L8.4 12.2 C7.75 12.2 7.22 11.75 7.15 11.1 Z",
+						fill: "var(--mbot-logo-foam)",
 					}),
 					jsxRuntime.jsx("path", {
-						d: "M15.4 11.2h1.7a2.6 2.6 0 0 1 0 5.2h-1.7",
-						stroke: "currentColor",
-						strokeWidth: 1.6,
-						strokeLinecap: "round",
+						d: "M7.55 14.4 L24.45 14.4 L23.8 18.8 L8.2 18.8 Z",
+						fill: "var(--mbot-logo-crema)",
 					}),
 					jsxRuntime.jsx("path", {
-						d: "M8 6.7c0-1.1 1-1.3 1-2.4M12 6.7c0-1.1 1-1.3 1-2.4",
-						stroke: "currentColor",
-						strokeWidth: 1.4,
-						strokeLinecap: "round",
-						opacity: 0.7,
+						d: "M8.6 21.0 L23.4 21.0 L22.7 24.2 C22.3 25.9 20.8 27.1 19.0 27.1 L13.0 27.1 C11.2 27.1 9.7 25.9 9.3 24.2 Z",
+						fill: "var(--mbot-logo-espresso)",
 					}),
 				],
 			});
 		}
 
 		function MacchiatoName() {
-			return jsxRuntime.jsxs("span", {
+			return jsxRuntime.jsx("span", {
 				className: "macchiato-brand",
-				children: [
-					jsxRuntime.jsx("span", { className: "macchiato-word", children: "macchiato" }),
-					jsxRuntime.jsx("span", { className: "macchiato-badge", children: "HARNESS" }),
-				],
+				children: jsxRuntime.jsx("span", { className: "macchiato-word", children: "macchiato" }),
 			});
 		}
 
-		/* 图标（咖啡杯），同时用于 favicon；内嵌 data URI 免得依赖静态资源 */
+		/* Favicon（Logo A 深底三层切面，内嵌 data URI 免依赖静态资源） */
 		const MACCHIATO_FAVICON =
 			"data:image/svg+xml," +
 			encodeURIComponent(
 				'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
-					'<rect width="32" height="32" rx="7" fill="#111214"/>' +
-					'<g stroke="#ffffff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">' +
-					'<path d="M8 13h13v6.2a5.6 5.6 0 0 1-5.6 5.6h-1.8A5.6 5.6 0 0 1 8 19.2V13Z"/>' +
-					'<path d="M21 14.3h1.7a2.8 2.8 0 0 1 0 5.6H21"/>' +
-					'<path d="M12.4 9.4c0-1.2 1.1-1.4 1.1-2.6M16.4 9.4c0-1.2 1.1-1.4 1.1-2.6" opacity=".7"/>' +
+					'<rect width="32" height="32" rx="7" fill="#121417"/>' +
+					'<g transform="translate(3,3) scale(0.8125)">' +
+					'<path d="M6.8 7.8 C6.8 6.5 7.9 5.5 9.2 5.5 L22.8 5.5 C24.1 5.5 25.2 6.5 25.2 7.8 L24.85 11.1 C24.78 11.75 24.25 12.2 23.6 12.2 L8.4 12.2 C7.75 12.2 7.22 11.75 7.15 11.1 Z" fill="#f4f4f5"/>' +
+					'<path d="M7.55 14.4 L24.45 14.4 L23.8 18.8 L8.2 18.8 Z" fill="#d49762"/>' +
+					'<path d="M8.6 21.0 L23.4 21.0 L22.7 24.2 C22.3 25.9 20.8 27.1 19.0 27.1 L13.0 27.1 C11.2 27.1 9.7 25.9 9.3 24.2 Z" fill="#525866"/>' +
 					"</g></svg>",
 			);
 
 		function applyBrand(ctx) {
 			ensureBrandStyles();
-			const title = "macchiato harness";
+			const title = "macchiato";
 			const previousTitle = document.title;
 
 			/*
@@ -979,13 +892,143 @@ window.__ModuleLoader__.load({
 			});
 		}
 
+		/**
+		 * 通过官方 `ctx.locale` 安全覆写 DeepSeek 残留文案与中圆点 `·` 分隔符，
+		 * 兼容插件先后加载顺序并在卸载时恢复原值。
+		 */
+		const LOCALE_OVERRIDES = {
+			chat: {
+				zh: {
+					"chat.deepDiving": "思考中…",
+					"message.turnProcess.separator": " / ",
+					"message.retry.status": "{label}（{retry}/{maximum}），{seconds}s",
+					"message.referenceSummary": "引用会话：{labels}",
+					"message.context.recall.counts": "保留 {retained} 条，省略 {omitted} 条",
+				},
+				en: {
+					"chat.deepDiving": "Thinking...",
+					"message.turnProcess.separator": " / ",
+					"message.retry.status": "{label} ({retry}/{maximum}), {seconds}s",
+					"message.referenceSummary": "Referenced: {labels}",
+					"message.context.recall.counts": "{retained} kept, {omitted} omitted",
+				},
+			},
+			conversation: {
+				zh: {
+					"hero.headline": "macchiato",
+					"hero.preview": "",
+				},
+				en: {
+					"hero.headline": "macchiato",
+					"hero.preview": "",
+				},
+			},
+			trajectory: {
+				zh: {
+					"source.pluginNamed": "插件：{plugin}",
+					"source.goalRound": "目标 / Round {round}",
+					"request.labelCompaction": "请求 #{request}（压缩）",
+					"request.compaction": "压缩 / {section}",
+					"timeline.ttftDecoding": "首 token {ttft} / 解码 {decoding}",
+				},
+				en: {
+					"source.pluginNamed": "Plugin: {plugin}",
+					"source.goalRound": "Goal / Round {round}",
+					"request.labelCompaction": "Request #{request} (Compaction)",
+					"request.compaction": "Compaction / {section}",
+					"timeline.ttftDecoding": "TTFT {ttft} / Decoding {decoding}",
+				},
+			},
+		};
+
+		function installLocaleOverrides(ctx) {
+			ctx.inject(["locale"], (inner) => {
+				try {
+					const locale = inner.get("locale");
+					if (!locale || typeof locale.dicts?.entries !== "function" || locale.__mbotLocalePatched) return;
+					const saved = [];
+					const patchDict = (ns, langKey, dict) => {
+						const nsPatch = LOCALE_OVERRIDES[ns];
+						if (!nsPatch || !dict || typeof dict !== "object") return false;
+						const norm = String(langKey || "").toLowerCase();
+						const patch = norm.startsWith("zh") ? nsPatch.zh : norm.startsWith("en") ? nsPatch.en : null;
+						if (!patch) return false;
+						let touched = false;
+						for (const [k, v] of Object.entries(patch)) {
+							if (Object.prototype.hasOwnProperty.call(dict, k) && dict[k] !== v) {
+								if (!Object.isFrozen(dict)) {
+									saved.push({ dict, key: k, prev: dict[k] });
+									dict[k] = v;
+									touched = true;
+								}
+							}
+						}
+						return touched;
+					};
+					let changed = false;
+					for (const [ns, langMap] of locale.dicts.entries()) {
+						if (typeof langMap?.entries !== "function") continue;
+						for (const [langKey, dict] of langMap.entries()) {
+							if (patchDict(ns, langKey, dict)) changed = true;
+						}
+					}
+					if (changed && typeof locale.publish === "function" && locale.snapshot?.active) {
+						locale.publish(locale.snapshot.active, false);
+					}
+					const origRegister = typeof locale.register === "function" ? locale.register : null;
+					locale.__mbotLocalePatched = true;
+					if (origRegister) {
+						locale.register = function (ns, localeOrDicts, dict) {
+							const disposer = origRegister.call(this, ns, localeOrDicts, dict);
+							const langMap = this.dicts?.get?.(ns);
+							if (typeof langMap?.entries === "function") {
+								let patchedNow = false;
+								for (const [langKey, entries] of langMap.entries()) {
+									if (patchDict(ns, langKey, entries)) patchedNow = true;
+								}
+								if (patchedNow && typeof this.publish === "function" && this.snapshot?.active) {
+									this.publish(this.snapshot.active, false);
+								}
+							}
+							return disposer;
+						};
+					}
+					inner.effect(() => () => {
+						if (origRegister) locale.register = origRegister;
+						for (let i = saved.length - 1; i >= 0; i -= 1) {
+							const { dict, key, prev } = saved[i];
+							dict[key] = prev;
+						}
+						delete locale.__mbotLocalePatched;
+						if (saved.length > 0 && typeof locale.publish === "function" && locale.snapshot?.active) {
+							locale.publish(locale.snapshot.active, false);
+						}
+					}, "lab-mbot: restore locale overrides");
+				} catch {
+					/* ignore */
+				}
+			});
+		}
+
+		/** 隐藏对话流里由底部权限下拉框产生的 `permission · preset ...` 噪音条（「轨迹」页仍保留审计）。 */
+		function installCommandViewCleanup(ctx) {
+			ctx.effect(
+				() =>
+					ctx.slots.inject("conversation.chat.commandview", () =>
+						ctx.slots.register({ name: "conversation.chat.commandview", key: "permission" }, () => null),
+					),
+				"lab-mbot: hide permission command row in chat",
+			);
+		}
+
 		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
 			ensureMobileStyles();
 			applyBrand(ctx);
 			setupMobileDrawer();
-			installProgressChip();
+			installLocaleOverrides(ctx);
+			installCommandViewCleanup(ctx);
 			installChatFileMentions(ctx);
 			installDefaultSessionNavigation(ctx);
 			ctx.effect(() => {

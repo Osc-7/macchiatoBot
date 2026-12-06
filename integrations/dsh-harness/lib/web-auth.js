@@ -267,24 +267,73 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 }
 
 export function renderLoginPageHtml() {
+	const favicon =
+		"data:image/svg+xml," +
+		encodeURIComponent(
+			'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+				'<rect width="32" height="32" rx="7" fill="#121417"/>' +
+				'<g transform="translate(3,3) scale(0.8125)">' +
+				'<path d="M6.8 7.8 C6.8 6.5 7.9 5.5 9.2 5.5 L22.8 5.5 C24.1 5.5 25.2 6.5 25.2 7.8 L24.85 11.1 C24.78 11.75 24.25 12.2 23.6 12.2 L8.4 12.2 C7.75 12.2 7.22 11.75 7.15 11.1 Z" fill="#f4f4f5"/>' +
+				'<path d="M7.55 14.4 L24.45 14.4 L23.8 18.8 L8.2 18.8 Z" fill="#d49762"/>' +
+				'<path d="M8.6 21.0 L23.4 21.0 L22.7 24.2 C22.3 25.9 20.8 27.1 19.0 27.1 L13.0 27.1 C11.2 27.1 9.7 25.9 9.3 24.2 Z" fill="#525866"/>' +
+				"</g></svg>",
+		);
 	return `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
-  <title>登录 · macchiato harness</title>
+  <title>登录 - macchiato</title>
+  <link rel="icon" href="${favicon}" />
   <style>
     :root {
-      color-scheme: dark;
-      --bg: #0f1115;
-      --card: #171a21;
-      --border: rgba(255, 255, 255, 0.09);
-      --text: #eceff4;
-      --muted: #8b949e;
-      --accent: #3b82f6;
-      --accent-hover: #2563eb;
-      --danger: #f87171;
-      --input-bg: #111318;
+      color-scheme: light dark;
+      --bg: #f6f7f8;
+      --card: #ffffff;
+      --surface: #f1f2f4;
+      --tab-active: #ffffff;
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --text: #14161a;
+      --muted: #646a73;
+      --focus: #b46d34;
+      --btn-bg: #18181b;
+      --btn-hover: #27272a;
+      --btn-text: #ffffff;
+      --danger: #dc2626;
+      --danger-bg: rgba(220, 38, 38, 0.08);
+      --danger-border: rgba(220, 38, 38, 0.24);
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 12px 32px rgba(15, 23, 42, 0.06);
+      --tab-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+      --code-bg: rgba(15, 23, 42, 0.06);
+      --logo-foam: #d6b89c;
+      --logo-crema: #b46d34;
+      --logo-espresso: #18181b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0e1013;
+        --card: #15181d;
+        --surface: #0f1116;
+        --tab-active: #20242c;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.14);
+        --text: #f3f4f6;
+        --muted: #8b929e;
+        --focus: #d49762;
+        --btn-bg: #f4f4f5;
+        --btn-hover: #e4e4e7;
+        --btn-text: #111317;
+        --danger: #f87171;
+        --danger-bg: rgba(248, 113, 113, 0.1);
+        --danger-border: rgba(248, 113, 113, 0.28);
+        --shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+        --tab-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+        --code-bg: rgba(255, 255, 255, 0.08);
+        --logo-foam: #f4f4f5;
+        --logo-crema: #d49762;
+        --logo-espresso: #525866;
+      }
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body {
@@ -294,49 +343,40 @@ export function renderLoginPageHtml() {
       align-items: center;
       justify-content: center;
       padding: 20px;
-      background: radial-gradient(circle at 50% 0%, #1b2234 0%, var(--bg) 62%);
+      background: var(--bg);
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     }
     .card {
       width: 100%;
-      max-width: 400px;
+      max-width: 392px;
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 16px;
+      border-radius: 14px;
       padding: 28px 26px 24px;
-      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      box-shadow: var(--shadow);
     }
     .brand {
       display: flex;
       align-items: center;
       gap: 12px;
-      margin-bottom: 22px;
+      margin-bottom: 24px;
     }
     .brand-icon {
       width: 38px;
       height: 38px;
       border-radius: 10px;
-      background: #111318;
+      background: var(--surface);
       border: 1px solid var(--border);
       display: grid;
       place-items: center;
+      flex: none;
     }
     .brand-title {
-      display: flex;
-      align-items: center;
-      gap: 8px;
       font-size: 18px;
       font-weight: 600;
-      letter-spacing: -0.01em;
-    }
-    .badge {
-      font-size: 10px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      padding: 2px 6px;
-      border-radius: 5px;
-      border: 1.5px solid rgba(255,255,255,0.75);
+      letter-spacing: -0.025em;
+      line-height: 1.15;
     }
     .subtitle {
       margin: 3px 0 0;
@@ -346,10 +386,10 @@ export function renderLoginPageHtml() {
     .tabs {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 6px;
-      background: var(--input-bg);
-      padding: 4px;
-      border-radius: 10px;
+      gap: 4px;
+      background: var(--surface);
+      padding: 3px;
+      border-radius: 9px;
       border: 1px solid var(--border);
       margin-bottom: 18px;
     }
@@ -359,15 +399,15 @@ export function renderLoginPageHtml() {
       color: var(--muted);
       font-size: 13px;
       font-weight: 500;
-      padding: 8px 10px;
+      padding: 7px 10px;
       border-radius: 7px;
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: background 0.15s ease, color 0.15s ease;
     }
     .tab.active {
-      background: #232834;
+      background: var(--tab-active);
       color: var(--text);
-      box-shadow: 0 1px 4px rgba(0,0,0,0.3);
+      box-shadow: var(--tab-shadow);
     }
     .field {
       display: flex;
@@ -377,21 +417,24 @@ export function renderLoginPageHtml() {
     }
     .field span {
       font-size: 12.5px;
+      font-weight: 500;
       color: var(--muted);
     }
     input {
       width: 100%;
       padding: 10px 12px;
-      font-size: 16px;
+      font-size: 15px;
       color: var(--text);
-      background: var(--input-bg);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 9px;
+      border-radius: 8px;
       outline: none;
-      transition: border-color 0.15s;
+      transition: border-color 0.15s, box-shadow 0.15s;
     }
+    input:hover { border-color: var(--border-strong); }
     input:focus {
-      border-color: var(--accent);
+      border-color: var(--focus);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 20%, transparent);
     }
     .code-input {
       letter-spacing: 0.28em;
@@ -403,8 +446,8 @@ export function renderLoginPageHtml() {
       margin: 0 0 12px;
       padding: 9px 11px;
       border-radius: 8px;
-      background: rgba(248, 113, 113, 0.12);
-      border: 1px solid rgba(248, 113, 113, 0.3);
+      background: var(--danger-bg);
+      border: 1px solid var(--danger-border);
       color: var(--danger);
       font-size: 13px;
       display: none;
@@ -412,19 +455,19 @@ export function renderLoginPageHtml() {
     .error.show { display: block; }
     .submit {
       width: 100%;
-      margin-top: 4px;
-      padding: 11px 16px;
-      font-size: 14.5px;
+      margin-top: 6px;
+      padding: 10px 16px;
+      font-size: 14px;
       font-weight: 600;
-      color: #fff;
-      background: var(--accent);
+      color: var(--btn-text);
+      background: var(--btn-bg);
       border: 0;
-      border-radius: 9px;
+      border-radius: 8px;
       cursor: pointer;
-      transition: background 0.15s;
+      transition: background 0.15s, opacity 0.15s;
     }
-    .submit:hover:not(:disabled) { background: var(--accent-hover); }
-    .submit:disabled { opacity: 0.6; cursor: default; }
+    .submit:hover:not(:disabled) { background: var(--btn-hover); }
+    .submit:disabled { opacity: 0.55; cursor: default; }
     .hint {
       margin: 16px 0 0;
       font-size: 12px;
@@ -434,28 +477,29 @@ export function renderLoginPageHtml() {
     code {
       padding: 1px 5px;
       border-radius: 4px;
-      background: rgba(255,255,255,0.07);
+      background: var(--code-bg);
       font-size: 11.5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     .hidden { display: none !important; }
+    @media (max-width: 640px) {
+      input { font-size: 16px; }
+    }
   </style>
 </head>
 <body>
   <div class="card">
     <div class="brand">
       <div class="brand-icon">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M4 10.2h11.4v4.7a5.2 5.2 0 0 1-5.2 5.2H9.2A5.2 5.2 0 0 1 4 14.9v-4.7Z"/>
-          <path d="M15.4 11.2h1.7a2.6 2.6 0 0 1 0 5.2h-1.7"/>
-          <path d="M8 6.7c0-1.1 1-1.3 1-2.4M12 6.7c0-1.1 1-1.3 1-2.4" opacity="0.7"/>
+        <svg width="24" height="24" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <path d="M6.8 7.8 C6.8 6.5 7.9 5.5 9.2 5.5 L22.8 5.5 C24.1 5.5 25.2 6.5 25.2 7.8 L24.85 11.1 C24.78 11.75 24.25 12.2 23.6 12.2 L8.4 12.2 C7.75 12.2 7.22 11.75 7.15 11.1 Z" fill="var(--logo-foam)"/>
+          <path d="M7.55 14.4 L24.45 14.4 L23.8 18.8 L8.2 18.8 Z" fill="var(--logo-crema)"/>
+          <path d="M8.6 21.0 L23.4 21.0 L22.7 24.2 C22.3 25.9 20.8 27.1 19.0 27.1 L13.0 27.1 C11.2 27.1 9.7 25.9 9.3 24.2 Z" fill="var(--logo-espresso)"/>
         </svg>
       </div>
       <div>
-        <div class="brand-title">
-          <span>macchiato</span>
-          <span class="badge">HARNESS</span>
-        </div>
-        <p class="subtitle">登录进入多 Thread 智能体工作台</p>
+        <div class="brand-title">macchiato</div>
+        <p class="subtitle">登录工作台</p>
       </div>
     </div>
 

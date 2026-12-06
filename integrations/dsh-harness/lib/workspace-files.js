@@ -28,30 +28,26 @@ import {
 } from "./lab/workspace-fs-scripts.js";
 import { getBinding, resolveSessionWorkspace } from "./lab/workspace-model.js";
 
-/** sessionId → { at, value: { mode, login, root, online } } short TTL cache. */
+/** sessionId → { at, value: { mode, login, root, online } } TTL cache. */
 const WORKSPACE_CACHE = new Map();
-const WORKSPACE_TTL_MS = 5_000;
+/** sessionId → 并发探测中的 Promise，避免页面重载/多标签同时触发重复 probe。 */
+const WORKSPACE_INFLIGHT = new Map();
+const WORKSPACE_TTL_MS = 30_000;
 
 export function invalidateRemoteWorkspaceCache(sessionId) {
 	if (!sessionId) {
 		WORKSPACE_CACHE.clear();
+		WORKSPACE_INFLIGHT.clear();
 		releaseChannel();
 	} else {
-		WORKSPACE_CACHE.delete(String(sessionId));
-		releaseChannel(String(sessionId));
+		const sid = String(sessionId);
+		WORKSPACE_CACHE.delete(sid);
+		WORKSPACE_INFLIGHT.delete(sid);
+		releaseChannel(sid);
 	}
 }
 
-/** 探测当前 DSH 会话对应的真实目标工作区（远程 worker 或 Principal 本机隔离根目录）。 */
-async function resolveWorkspaceTarget(sessionId) {
-	const sid = String(sessionId ?? "").trim();
-	if (!sid) return null;
-	const config = labConfig();
-	if (config.canned) return null;
-
-	const cached = WORKSPACE_CACHE.get(sid);
-	if (cached && Date.now() - cached.at < WORKSPACE_TTL_MS) return cached.value;
-
+async function probeWorkspaceTarget(sid, config) {
 	/* 显式本地三层绑定（/machine）优先。 */
 	if (getBinding(sid)) {
 		try {
@@ -114,11 +110,36 @@ async function resolveWorkspaceTarget(sessionId) {
 	return val;
 }
 
+/** 探测当前 DSH 会话对应的真实目标工作区（带 TTL 缓存与并发 in-flight 合并）。 */
+async function resolveWorkspaceTarget(sessionId) {
+	const sid = String(sessionId ?? "").trim();
+	if (!sid) return null;
+	const config = labConfig();
+	if (config.canned) return null;
+
+	const cached = WORKSPACE_CACHE.get(sid);
+	if (cached && Date.now() - cached.at < WORKSPACE_TTL_MS) return cached.value;
+
+	const inflight = WORKSPACE_INFLIGHT.get(sid);
+	if (inflight) return inflight;
+
+	const promise = probeWorkspaceTarget(sid, config).finally(() => {
+		if (WORKSPACE_INFLIGHT.get(sid) === promise) {
+			WORKSPACE_INFLIGHT.delete(sid);
+		}
+	});
+	WORKSPACE_INFLIGHT.set(sid, promise);
+	return promise;
+}
+
 /** 供 `/mbot-auth/workspace-root` 返回给前端文件面板顶部路径栏展示的真实工作区描述。 */
 export async function describeWorkspaceTarget(sessionId, { refresh = false } = {}) {
 	const sid = String(sessionId ?? "").trim();
 	if (!sid) return { mode: "none", login: "", root: "", online: false, display: "" };
-	if (refresh) WORKSPACE_CACHE.delete(sid);
+	if (refresh) {
+		WORKSPACE_CACHE.delete(sid);
+		WORKSPACE_INFLIGHT.delete(sid);
+	}
 	const target = await resolveWorkspaceTarget(sid);
 	if (!target || target.mode === "none" || !target.root) {
 		return { mode: "none", login: "", root: "", online: false, display: "" };

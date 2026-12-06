@@ -151,6 +151,38 @@ try {
 	/* Preamble noise tolerance */
 	assert.deepEqual(parseJsonResult("Welcome banner\n{\"ok\":true,\"x\":1}\n"), { ok: true, x: 1 });
 
+	/* remote-fs connection pool helpers: local signature ignores path; retireChannel drains in-flight work */
+	const { channelSignature, retireChannel } = await import("../lib/lab/remote-fs.js");
+	assert.equal(
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "", path: "" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "", path: "/home/m_principal_bf3212b1" }),
+	);
+	assert.notEqual(
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/osc7" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/osc7/Codes" }),
+	);
+	assert.notEqual(
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/osc7" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "sii", path: "/Users/osc7" }),
+	);
+	let closed = false;
+	let releaseWork;
+	const work = new Promise((resolve) => {
+		releaseWork = resolve;
+	});
+	retireChannel({
+		link: { closed: false },
+		chain: work,
+		close() {
+			closed = true;
+		},
+	});
+	await Promise.resolve();
+	assert.equal(closed, false, "retireChannel must not kill an in-flight request before chain drains");
+	releaseWork();
+	await new Promise((r) => setTimeout(r, 10));
+	assert.equal(closed, true, "retireChannel should close socket once chain drains");
+
 	console.log("smoke-workspace-files: PASS");
 } finally {
 	rmSync(root, { recursive: true, force: true });

@@ -36,7 +36,7 @@ const PROVIDER_NAMES = {
 	mercury: "Inception Mercury",
 	sjtu: "交大 / 校内算力",
 	tai: "TAI",
-	mbot: "macchiatoBot · 其他",
+	mbot: "其他模型",
 };
 
 /** base_url 主机名 → (provider id, 中文名)。顺序即展示顺序（先匹配聚合网关以免被子串误抢）。 */
@@ -55,7 +55,7 @@ const BACKENDS = [
 ];
 
 /** 未知后端统一落在这里，保证模型不会因为认不出 host 就消失。 */
-const FALLBACK = { id: "mbot", name: "macchiatoBot · 其他" };
+const FALLBACK = { id: "mbot", name: "其他模型" };
 
 function backendOf(entry) {
 	const baseUrl = String(entry?.base_url ?? "");

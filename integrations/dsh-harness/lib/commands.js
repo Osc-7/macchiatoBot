@@ -57,7 +57,7 @@ function machineLine(machine, currentMachine, currentProj) {
 	const projs = machine.projs.map((proj) =>
 		machine.name === currentMachine && proj.name === currentProj ? `[${proj.name}]` : proj.name,
 	);
-	return `${mark} ${machine.name}${machine.login ? "" : "（本机）"} · ${projs.length === 0 ? "（无 proj）" : projs.join(" ")}`;
+	return `${mark} ${machine.name}${machine.login ? "" : "（本机）"}  ${projs.length === 0 ? "（无 proj）" : projs.join(" ")}`;
 }
 
 /** 在当前 Thread 上即时应用远程或本机工作区切换。 */
@@ -104,7 +104,7 @@ export function apply(ctx) {
 	ctx.commands.register({
 		name: "principal",
 		description: "查看当前登录的 Principal 身份，或签发跨端绑定码（/principal bind [dsh|feishu]）",
-		input: { hint: "留空查看身份 · bind [dsh|feishu] 签发 6 位绑定码", attachments: false },
+		input: { hint: "留空查看身份 / bind [dsh|feishu] 签发 6 位绑定码", attachments: false },
 		handler: async ({ agent, rawInput }) => {
 			const raw = String(rawInput ?? "").trim();
 			const parts = raw ? raw.split(/\s+/) : [];
@@ -142,7 +142,7 @@ export function apply(ctx) {
 				const who = await link.request("thread_whoami", { client_id: identity.clientId }, { timeoutMs: 10_000 });
 				const saved = readDshPrincipalState();
 				const lines = [
-					`Principal：${who.principal_id}（role=${who.role} · os_user=${who.os_user || "—"}）`,
+					`Principal：${who.principal_id}（role=${who.role}, os_user=${who.os_user || "—"}）`,
 					`登录方式：${saved ? `显式绑定 (${saved.externalId})` : `宿主机同 UID 默认绑定 (${who.thread_scope_id || "local"})`}`,
 					`当前窗口 Thread：${identity.pinnedThreadId || auth.threadId || "（发送首条消息时自动创建）"}`,
 				];
@@ -155,7 +155,7 @@ export function apply(ctx) {
 				}
 				lines.push(
 					"",
-					"用法：/principal bind dsh（签发 DSH 登录码） · /principal bind feishu · /login <6位码> · /logout",
+					"用法：/principal bind dsh（签发 DSH 登录码） / /principal bind feishu / /login <6位码> / /logout",
 				);
 				return { kind: "success", text: lines.join("\n") };
 			} catch (error) {
@@ -238,7 +238,7 @@ export function apply(ctx) {
 	ctx.commands.register({
 		name: "thread",
 		description: "管理多 Thread 对话：列出、跨端切换已有 Thread、新建或改标题",
-		input: { hint: "留空列出 · use <thread_id> · new [标题] · title <新标题>", attachments: false },
+		input: { hint: "留空列出 / use <thread_id> / new [标题] / title <新标题>", attachments: false },
 		handler: async ({ agent, rawInput }) => {
 			const sessionId = String(agent.session.id ?? "");
 			const displayTitle = String(agent.session.header?.title ?? "").trim();
@@ -276,10 +276,10 @@ export function apply(ctx) {
 						const rw = item.remote_workspace;
 						const wsTag =
 							rw && typeof rw === "object" && rw.login
-								? ` · [${rw.login}:${rw.resolved_path || rw.requested_path || "~"}]`
-								: " · [本机]";
+								? `  [${rw.login}:${rw.resolved_path || rw.requested_path || "~"}]`
+								: "  [本机]";
 						const updated = String(item.updated_at || "").slice(5, 16).replace("T", " ");
-						lines.push(`${mark} ${tid}  ${title}${wsTag}  (seq=${item.head_seq ?? 0}${updated ? ` · ${updated}` : ""})`);
+						lines.push(`${mark} ${tid}  ${title}${wsTag}  (seq=${item.head_seq ?? 0}${updated ? `, ${updated}` : ""})`);
 					}
 					lines.push(
 						"",
@@ -344,7 +344,7 @@ export function apply(ctx) {
 					triggerThreadSync();
 					return {
 						kind: "success",
-						text: `已新建并切换到 Thread：${newTid}（标题：${title} · 默认使用本机工作区，可用 /workspace 按需切换远程机器）`,
+						text: `已新建并切换到 Thread：${newTid}（标题：${title}；默认使用本机工作区，可用 /workspace 按需切换远程机器）`,
 					};
 				}
 
@@ -372,7 +372,7 @@ export function apply(ctx) {
 	ctx.commands.register({
 		name: "workspace",
 		description: "查看或在当前 Thread 内切换本机 / 远程机器工作区（无需前置选工作区）",
-		input: { hint: "留空查看状态与在线机器 · local 切回本机 · <login>[:<绝对路径>] 切远程", attachments: false },
+		input: { hint: "留空查看状态与在线机器 / local 切回本机 / <login>[:<绝对路径>] 切远程", attachments: false },
 		handler: async ({ agent, rawInput }) => {
 			const sessionId = String(agent.session.id ?? "");
 			const displayTitle = String(agent.session.header?.title ?? "").trim();
@@ -416,7 +416,7 @@ export function apply(ctx) {
 						for (const w of workers) {
 							const mark = status?.active && st?.login === w.login ? "●" : "○";
 							const label = w.device_label ? ` (${w.device_label})` : "";
-							const defWs = w.default_workspace ? ` · 默认目录 ${w.default_workspace}` : "";
+							const defWs = w.default_workspace ? `（默认目录 ${w.default_workspace}）` : "";
 							lines.push(`  ${mark} ${w.login}${label}${defWs}`);
 						}
 					} else {
@@ -581,7 +581,7 @@ export function apply(ctx) {
 	ctx.commands.register({
 		name: "proj",
 		description: "在当前预设机器下选择 proj（项目）与子目录，并同步到当前 Thread",
-		input: { hint: "<proj>[/子目录] · add <名字>=<路径> · 留空列出", attachments: false },
+		input: { hint: "<proj>[/子目录] / add <名字>=<路径> / 留空列出", attachments: false },
 		handler: async ({ agent, rawInput }) => {
 			const sessionId = String(agent.session.id ?? "");
 			const displayTitle = String(agent.session.header?.title ?? "").trim();
@@ -597,7 +597,7 @@ export function apply(ctx) {
 					const mark = proj.name === (binding.proj || machine.default_proj) ? "●" : "○";
 					lines.push(`${mark} ${proj.name} → ${proj.path}${proj.default_dir !== "." ? `（默认进 ${proj.default_dir}）` : ""}`);
 				}
-				lines.push("", "用法：/proj data · /proj data/exp/0712 · /proj add exp=/root/exp");
+				lines.push("", "用法：/proj data  |  /proj data/exp/0712  |  /proj add exp=/root/exp");
 				return { kind: "success", text: lines.join("\n") };
 			}
 
@@ -662,10 +662,17 @@ export function apply(ctx) {
 					config,
 					dshSessionId: sessionId,
 					threadTitle: identity.threadTitle,
-					ensureThread: true,
+					/* 空白草稿不提前创建 daemon Thread，避免产生无消息的 `dsh-xxx` 空线程。 */
+					ensureThread: Boolean(identity.pinnedThreadId),
 					timeoutMs: 10_000,
 				});
-				const sid = auth.kernelSessionId || identity.sessionId;
+				if (!auth.threadId || !auth.kernelSessionId) {
+					return {
+						kind: "success",
+						text: "当前是空白会话，发送第一条消息后即可查看上下文与 token 用量。",
+					};
+				}
+				const sid = auth.kernelSessionId;
 				const result = await link.request(
 					"get_token_usage",
 					{ client_id: identity.clientId, session_id: sid },
@@ -686,8 +693,8 @@ export function apply(ctx) {
 				const thousand = (value) => Number(value || 0).toLocaleString("en-US");
 				const lines = [
 					`上下文：${thousand(current)} / ${thousand(max)} tok（${percent}%）`,
-					`累计：⬆︎ ${thousand(usage.prompt_tokens)} · ⬇︎ ${thousand(usage.completion_tokens)} · Σ ${thousand(usage.total_tokens)}`,
-					`缓存命中：${thousand(usage.prompt_cache_hit_tokens)} tok · 调用 ${usage.call_count ?? 0} 次`,
+					`累计：输入 ${thousand(usage.prompt_tokens)} / 输出 ${thousand(usage.completion_tokens)} / 总计 ${thousand(usage.total_tokens)} tok`,
+					`缓存命中：${thousand(usage.prompt_cache_hit_tokens)} tok，调用 ${usage.call_count ?? 0} 次`,
 				];
 				if (usage.cost_yuan !== undefined) lines.push(`花费：¥${Number(usage.cost_yuan).toFixed(4)}`);
 				lines.push(`Thread：${auth.threadId}（Principal: ${auth.ownerRef}）`);

@@ -39,8 +39,24 @@
     - id: lab-mbot-web-auth
       name: '@lab/dsh-agent-mbot/web-auth'
 
-# 禁用官方品牌槽占用（由本包 client.js 统一提供 macchiato HARNESS 标识）。
+# 禁用官方品牌槽占用（由本包 client.js 统一提供 macchiato 标识）。
 - id: ui-brand-official
+  disabled: true
+
+# 界面降噪：关闭无头 Linux 不可用或未接 mbot 后端的纯展示 UI 插件（不影响宿主核心能力）。
+- id: ui-open-in-app
+  disabled: true
+
+- id: ui-message-feedback
+  disabled: true
+
+- id: ui-agent-preset
+  disabled: true
+
+- id: ui-settings-plugins
+  disabled: true
+
+- id: ui-settings-plugin-inventory
   disabled: true
 
 # 扁平多 Thread 模式：收敛历史遗留的工作区文件夹，并禁用侧栏/首屏的前置目录选择器；

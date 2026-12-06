@@ -564,4 +564,76 @@ for (const order of ["deliv-first", "lab-first"]) {
 	console.log("ok: client.js default-session navigation & flat sort reset");
 }
 
+/* ── 5. Brand cleanup, permission command hiding, and ctx.locale overrides ── */
+{
+	const plugin = loadClientPlugin();
+	const registeredSlots = [];
+	const chatZh = {
+		"chat.deepDiving": "深度求索中...",
+		"message.turnProcess.separator": " · ",
+		"message.retry.status": "{label}（{retry}/{maximum}） · {seconds}s",
+		"message.referenceSummary": "引用会话 · {labels}",
+		"message.context.recall.counts": "保留 {retained} 条 · 省略 {omitted} 条",
+	};
+	const convZh = { "hero.headline": "探索未至之境", "hero.preview": "预览版" };
+	let publishCount = 0;
+	const fakeLocale = {
+		dicts: new Map([["chat", new Map([["zh", chatZh]])]]),
+		snapshot: { active: "zh" },
+		publish() {
+			publishCount += 1;
+		},
+		register(ns, mapObj) {
+			const m = new Map(Object.entries(mapObj));
+			this.dicts.set(ns, m);
+			return () => this.dicts.delete(ns);
+		},
+	};
+	const brandRoot = new Context();
+	brandRoot.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			registeredSlots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	brandRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "s1" }), subscribe: () => () => {} } });
+	brandRoot.provide("locale", fakeLocale);
+	const fork = brandRoot.plugin({ name: "@lab/dsh-agent-mbot", ...plugin });
+	await new Promise((r) => setTimeout(r, 25));
+
+	/* Pre-registered namespace patched immediately */
+	assert.equal(chatZh["chat.deepDiving"], "思考中…");
+	assert.equal(chatZh["message.turnProcess.separator"], " / ");
+	assert.ok(!chatZh["message.retry.status"].includes("·"));
+	assert.ok(publishCount >= 1);
+
+	/* Post-registered namespace patched through wrapped locale.register */
+	fakeLocale.register("conversation", { zh: convZh });
+	assert.equal(convZh["hero.headline"], "macchiato");
+	assert.equal(convZh["hero.preview"], "");
+
+	/* Permission command card hidden via official keyed slot */
+	const permSlot = registeredSlots.find(
+		(s) => s.opts?.name === "conversation.chat.commandview" && s.opts?.key === "permission",
+	);
+	assert.ok(permSlot, "expected keyed commandview slot for permission");
+	assert.equal(permSlot.comp(), null);
+
+	/* Dispose restores original locale strings */
+	await fork.dispose();
+	assert.equal(chatZh["chat.deepDiving"], "深度求索中...");
+	assert.equal(convZh["hero.headline"], "探索未至之境");
+
+	/* Login page uses Logo A, adaptive theme, and no middle dot / HARNESS badge */
+	const { renderLoginPageHtml } = await import("../lib/web-auth.js");
+	const html = renderLoginPageHtml();
+	assert.ok(html.includes("<title>登录 - macchiato</title>"));
+	assert.ok(!html.includes("HARNESS"));
+	assert.ok(!html.includes("·"));
+	assert.ok(html.includes("--logo-crema"));
+	assert.ok(html.includes("prefers-color-scheme: dark"));
+	console.log("ok: brand Logo A, locale overrides, permission slot cleanup, and login HTML");
+}
+
 process.exit(0);

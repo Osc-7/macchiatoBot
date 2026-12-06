@@ -308,5 +308,5 @@ export function describeSelection(selection) {
 	if (!selection) return "未绑定（工具跑在 daemon 本机）";
 	const who = selection.login ? selection.login : "本机";
 	const where = [selection.proj, selection.dir && selection.dir !== "." ? selection.dir : ""].filter(Boolean).join("/");
-	return `${who}${where ? ` · ${where}` : ""} → ${selection.root}`;
+	return `${who}${where ? ` / ${where}` : ""} → ${selection.root}`;
 }

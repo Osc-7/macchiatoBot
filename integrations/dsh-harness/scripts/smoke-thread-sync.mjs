@@ -227,8 +227,8 @@ try {
 	const cronAssistants = cronEvents.filter((e) => e.type === "assistant/message");
 	assert.equal(cronUsers.length, 2);
 	assert.equal(cronUsers[0].data.source.kind, "user");
-	assert.equal(cronUsers[0].data.content[0].text, "⏰ 定时任务 · morning_update");
-	assert.equal(cronUsers[1].data.content[0].text, "⏰ 定时任务 · daily_memory_sync（失败）");
+	assert.equal(cronUsers[0].data.content[0].text, "[定时任务] morning_update");
+	assert.equal(cronUsers[1].data.content[0].text, "[定时任务] daily_memory_sync（失败）");
 	assert.equal(cronAssistants[0].data.message.content[0].text, "今日日程：10:00 组会");
 
 	/* 10. selectStaleBlankSessions: pre-boot orphan, post-boot duplicate, idle detached, and safety guards */

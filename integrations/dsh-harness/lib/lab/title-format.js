@@ -147,7 +147,7 @@ export function buildMirrorTurnEvents(
 				user: {
 					...cur,
 					role: "user",
-					text: `⏰ 定时任务 · ${jobLabel}${failed ? "（失败）" : ""}`,
+					text: `[定时任务] ${jobLabel}${failed ? "（失败）" : ""}`,
 				},
 				assistant: cur,
 			});

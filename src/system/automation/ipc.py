@@ -475,22 +475,29 @@ class AutomationIPCServer:
                                 ConnectionResetError("client closed stream socket")
                             )
                             turn_task.cancel()
-                            cancel_coros = [
-                                self._endpoint().cancel_thread(auth, req_tid)
-                            ]
-                            if self._terminal is not None:
+                            cancelled = False
+                            try:
+                                cancelled = await self._endpoint().cancel_thread(
+                                    auth, req_tid
+                                )
+                            except Exception:
+                                logger.debug(
+                                    "disconnect cancel_thread failed thread=%s",
+                                    req_tid,
+                                    exc_info=True,
+                                )
+                            # 仅当 Coordinator 未命中活跃 turn 时才回退 terminal.cancel，避免并发双取消竞态。
+                            if not cancelled and self._terminal is not None:
                                 cancel_sid = (
                                     f"thread:{auth.owner_ref}:{req_tid}"
                                     if req_tid
                                     else active_session
                                 )
                                 if cancel_sid and not cancel_sid.endswith(":"):
-                                    cancel_coros.append(
-                                        self._terminal.cancel(cancel_sid)
-                                    )
-                            await asyncio.gather(
-                                *cancel_coros, return_exceptions=True
-                            )
+                                    try:
+                                        await self._terminal.cancel(cancel_sid)
+                                    except Exception:
+                                        pass
                 handle = await turn_task
             finally:
                 if eof_task is not None and not eof_task.done():
@@ -927,13 +934,25 @@ class AutomationIPCServer:
             from system.automation.thread_session import register_thread_session_channel
 
             register_thread_session_channel(session_id, auth.channel_id)
-            result = await self._gateway.inject_message(
-                InjectMessageCommand(
-                    session_id=session_id,
-                    input=AgentRunInput(text=request.text, metadata=metadata),
-                ),
-                hooks=hooks if isinstance(hooks, AgentHooks) else None,
-            )
+            try:
+                result = await self._gateway.inject_message(
+                    InjectMessageCommand(
+                        session_id=session_id,
+                        input=AgentRunInput(text=request.text, metadata=metadata),
+                    ),
+                    hooks=hooks if isinstance(hooks, AgentHooks) else None,
+                )
+            except asyncio.CancelledError:
+                partial = commit_sink[-1] if commit_sink else None
+                if isinstance(partial, CommitPayload) and partial.status == "interrupted":
+                    return partial
+                raise
+            except Exception as exc:
+                partial = commit_sink[-1] if commit_sink else None
+                if isinstance(partial, CommitPayload) and partial.status == "interrupted":
+                    partial.original_error = exc
+                    return partial
+                raise
             payload = commit_sink[-1] if commit_sink else None
             if not isinstance(payload, CommitPayload):
                 raise RuntimeError("AgentCore 未返回 Thread 提交载荷")
@@ -1052,13 +1071,31 @@ class AutomationIPCServer:
                     metadata.update(feishu_md)
                 commit_sink: list[CommitPayload] = []
                 metadata["_thread_commit_sink"] = commit_sink
-                result = await self._gateway.inject_message(
-                    InjectMessageCommand(
-                        session_id=session_id,
-                        input=AgentRunInput(text=wake_text, metadata=metadata),
-                    ),
-                    hooks=hooks,
-                )
+                try:
+                    result = await self._gateway.inject_message(
+                        InjectMessageCommand(
+                            session_id=session_id,
+                            input=AgentRunInput(text=wake_text, metadata=metadata),
+                        ),
+                        hooks=hooks,
+                    )
+                except asyncio.CancelledError:
+                    partial = commit_sink[-1] if commit_sink else None
+                    if (
+                        isinstance(partial, CommitPayload)
+                        and partial.status == "interrupted"
+                    ):
+                        return partial
+                    raise
+                except Exception as exc:
+                    partial = commit_sink[-1] if commit_sink else None
+                    if (
+                        isinstance(partial, CommitPayload)
+                        and partial.status == "interrupted"
+                    ):
+                        partial.original_error = exc
+                        return partial
+                    raise
                 payload = commit_sink[-1] if commit_sink else None
                 if not isinstance(payload, CommitPayload):
                     raise RuntimeError("AgentCore 未返回 Thread 唤醒提交载荷")
@@ -1317,7 +1354,6 @@ class AutomationIPCServer:
             "thread_rename",
             "thread_auto_title",
             "thread_cancel",
-            "thread_steer",
             "thread_main",
             "thread_promote_main",
         }:
@@ -1342,32 +1378,29 @@ class AutomationIPCServer:
         if method == "thread_cancel":
             tid = str(params.get("thread_id") or "").strip() or None
             cancelled = await endpoint.cancel_thread(auth, tid)
-            if self._terminal is not None:
-                eff_tid = tid or endpoint.active_thread(auth) or ""
-                if eff_tid:
-                    try:
-                        cancelled = (
-                            await self._terminal.cancel(
-                                f"thread:{auth.owner_ref}:{eff_tid}"
-                            )
-                            or cancelled
+            eff_tid = tid or endpoint.active_thread(auth) or ""
+            if not cancelled and self._terminal is not None and eff_tid:
+                try:
+                    cancelled = (
+                        await self._terminal.cancel(
+                            f"thread:{auth.owner_ref}:{eff_tid}"
                         )
-                    except Exception:
-                        pass
-            return {"cancelled": cancelled}
-        if method == "thread_steer":
-            core_pool = getattr(
-                getattr(self._gateway, "_kernel_scheduler", None),
-                "core_pool",
-                None,
-            )
-            raw_tid = params.get("thread_id")
-            return endpoint.steer_thread(
-                auth,
-                str(raw_tid).strip() if raw_tid is not None else None,
-                str(params.get("text") or ""),
-                core_pool=core_pool,
-            )
+                        or cancelled
+                    )
+                except Exception:
+                    pass
+            head_seq = 0
+            if eff_tid:
+                try:
+                    head_seq = endpoint.thread_head_seq(auth, eff_tid)
+                except Exception:
+                    head_seq = 0
+            return {
+                "cancelled": cancelled,
+                "thread_id": eff_tid,
+                "head_seq": head_seq,
+                "status": "interrupted" if cancelled else "idle",
+            }
         if method == "thread_list":
             raw_limit = params.get("limit")
             limit = 20
@@ -1563,7 +1596,6 @@ class AutomationIPCServer:
             "thread_rename",
             "thread_auto_title",
             "thread_cancel",
-            "thread_steer",
             "thread_follow",
             "thread_main",
             "thread_promote_main",

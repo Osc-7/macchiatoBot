@@ -19,6 +19,18 @@ class ContextBuilder:
                 if summary:
                     messages = [{"role": "user", "content": summary}]
                 continue
+            if (
+                event.kind == "turn_interrupted"
+                and bool(event.payload.get("partial_assistant"))
+                and messages
+                and messages[-1].get("role") == "assistant"
+                and not messages[-1].get("tool_calls")
+            ):
+                note = str(event.text or "").strip()
+                if note:
+                    prev = str(messages[-1].get("content") or "")
+                    messages[-1] = {**messages[-1], "content": f"{prev}\n\n[系统提示] {note}"}
+                continue
             rendered = self._render_event(event)
             if rendered is not None:
                 messages.append(rendered)

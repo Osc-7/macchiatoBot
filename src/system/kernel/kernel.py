@@ -96,36 +96,6 @@ class AgentKernel:
         *,
         channel_metadata: Optional[Dict[str, Any]] = None,
     ) -> AgentRunResult:
-        """驱动 run_loop，并在驱动期间对该 Core 开放用户插话（steer）。
-
-        收到 ReturnAction 后同步 return，finally 里立刻 close_steer，
-        Core 的最后一次插话检查与关闭之间没有 await，插话不会落到下一轮。
-        """
-        open_steer = getattr(agent, "open_steer", None)
-        if callable(open_steer):
-            open_steer()
-        try:
-            return await self._drive(
-                agent,
-                turn_id,
-                hooks,
-                on_signal,
-                channel_metadata=channel_metadata,
-            )
-        finally:
-            close_steer = getattr(agent, "close_steer", None)
-            if callable(close_steer):
-                close_steer()
-
-    async def _drive(
-        self,
-        agent: "AgentCore",
-        turn_id: int = 0,
-        hooks: Optional[AgentHooks] = None,
-        on_signal: Optional[Callable[[], None]] = None,
-        *,
-        channel_metadata: Optional[Dict[str, Any]] = None,
-    ) -> AgentRunResult:
         """
         驱动 AgentCore 的 run_loop()。
 
@@ -515,9 +485,20 @@ class AgentKernel:
                             if replayed is not None:
                                 result = replayed
                             else:
-                                result = await agent_registry.execute(
-                                    action.tool_name, **parsed_args
-                                )
+                                try:
+                                    result = await agent_registry.execute(
+                                        action.tool_name, **parsed_args
+                                    )
+                                except asyncio.CancelledError:
+                                    interrupt_info = _ctx.get("_interrupt_info")
+                                    recorder = getattr(
+                                        agent, "record_tool_interrupt_info", None
+                                    )
+                                    if callable(recorder) and isinstance(
+                                        interrupt_info, dict
+                                    ):
+                                        recorder(interrupt_info)
+                                    raise
                                 try:
                                     finish_tool_journal(agent, result)
                                 except Exception:

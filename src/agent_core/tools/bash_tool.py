@@ -400,7 +400,7 @@ class BashTool(BaseTool):
 
         if self._is_stateful_shell_command(command):
             return await self._execute_stateful_sync(
-                command=command, timeout=hard_timeout
+                command=command, timeout=hard_timeout, exec_ctx=exec_ctx
             )
 
         return await self._execute_local_sync_via_job(
@@ -411,13 +411,43 @@ class BashTool(BaseTool):
             exec_ctx=exec_ctx,
         )
 
+    @staticmethod
+    def _read_log_tail_chars(log_path: Path, max_chars: int = 2000) -> str:
+        """Read up to ``max_chars`` trailing UTF-8 characters without loading huge logs."""
+        try:
+            size = log_path.stat().st_size
+            read_bytes = min(size, max(4096, max_chars * 4))
+            with log_path.open("rb") as fh:
+                if size > read_bytes:
+                    fh.seek(size - read_bytes)
+                raw = fh.read(read_bytes)
+            text = raw.decode("utf-8", errors="replace")
+            if len(text) > max_chars:
+                return "…" + text[-max_chars:]
+            return text
+        except OSError:
+            return ""
+
     async def _execute_stateful_sync(
         self,
         *,
         command: str,
         timeout: Optional[float],
+        exec_ctx: Optional[dict] = None,
     ) -> ToolResult:
-        result = await self._bash.execute(command, timeout=timeout)
+        try:
+            result = await self._bash.execute(command, timeout=timeout)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(self._bash._kill_process(), timeout=3.0)
+            except Exception:
+                pass
+            if isinstance(exec_ctx, dict):
+                exec_ctx["_interrupt_info"] = {
+                    "command": command,
+                    "stateful_reset": True,
+                }
+            raise
         data = {
             "command": result.command,
             "stdout": result.stdout,
@@ -478,13 +508,43 @@ class BashTool(BaseTool):
         )
         end_at = asyncio.get_running_loop().time() + max(0.0, wait_window_seconds)
         current = handle
-        while current.status == JobStatus.RUNNING and (
-            wait_for_completion or asyncio.get_running_loop().time() < end_at
-        ):
-            await asyncio.sleep(0.05)
-            latest = await manager.job_status(handle.job_id)
-            if latest is not None:
-                current = latest
+        try:
+            while current.status == JobStatus.RUNNING and (
+                wait_for_completion or asyncio.get_running_loop().time() < end_at
+            ):
+                await asyncio.sleep(0.05)
+                latest = await manager.job_status(handle.job_id)
+                if latest is not None:
+                    current = latest
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(
+                    manager.stop_job(
+                        handle.job_id, signal_name="SIGTERM", grace_seconds=2.0
+                    ),
+                    timeout=5.0,
+                )
+            except (asyncio.CancelledError, Exception):
+                # Best-effort fallback if cancelled again mid-stop
+                proc = handle.process
+                if proc is not None and proc.returncode is None:
+                    try:
+                        import signal as _sig
+
+                        os.killpg(proc.pid, _sig.SIGKILL)
+                    except OSError:
+                        pass
+            tail = self._read_log_tail_chars(handle.log_path, max_chars=2000)
+            if isinstance(exec_ctx, dict):
+                exec_ctx["_interrupt_info"] = {
+                    "command": command,
+                    "job_id": handle.job_id,
+                    "pid": handle.pid,
+                    "log_path": str(handle.log_path),
+                    "log_tail": tail,
+                    "process_stopped": True,
+                }
+            raise
 
         if current.status == JobStatus.RUNNING:
             result = self._background_job_result(
@@ -1387,6 +1447,14 @@ class BashTool(BaseTool):
                 output_limit=cfg.command_tools.default_output_limit,
                 exec_ctx=exec_ctx,
             )
+        except asyncio.CancelledError:
+            if isinstance(exec_ctx, dict):
+                exec_ctx["_interrupt_info"] = {
+                    "remote": True,
+                    "remote_login": str(getattr(remote_state, "login", "") or ""),
+                    "command": command,
+                }
+            raise
         except Exception as exc:  # noqa: BLE001 —— 远端断连不该终止整轮
             # 2026-11-12：worker 断线/重连期抛 RuntimeError 曾让整个回合崩掉。
             # 转成可重试的工具错误，agent 可以重试或直接告诉用户。

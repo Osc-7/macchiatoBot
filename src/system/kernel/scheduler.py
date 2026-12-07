@@ -514,6 +514,102 @@ class KernelScheduler:
                 fut.cancel()
         self._agent_inbox_waiters.clear()
 
+    @staticmethod
+    def _capture_interrupted_thread_commit(
+        *,
+        agent: Any,
+        thread_store: Any,
+        thread_id: str,
+        thread_turn_id: Any,
+        thread_base_seq: Any,
+        thread_commit_sink: Any,
+        auto_thread_fence: bool,
+        session_id: str,
+        reason: str,
+        include_user_only: bool,
+    ) -> bool:
+        """Synchronously repair and emit a partial ``interrupted`` CommitPayload if worth keeping."""
+        if agent is None or thread_store is None or not thread_id:
+            return False
+        if not auto_thread_fence and not (
+            callable(thread_commit_sink) or isinstance(thread_commit_sink, list)
+        ):
+            return False
+        finalize_fn = getattr(agent, "finalize_interrupted_turn", None)
+        if not callable(finalize_fn):
+            return False
+        try:
+            if not finalize_fn(reason=reason, include_user_only=include_user_only):
+                return False
+            from agent_core.thread.models import ThreadConflict
+            from system.automation.thread_coordinator import CommitPayload
+
+            checkpoint = agent.build_thread_checkpoint()
+            events = agent.drain_thread_events()
+            if not events:
+                return False
+            has_user = any(getattr(ev, "kind", "") == "user_input" for ev in events)
+            consumed_inbox_ids = (
+                list(getattr(agent, "_consumed_inbox_ids", []) or [])
+                if has_user
+                else []
+            )
+            if has_user:
+                setattr(agent, "_consumed_inbox_ids", [])
+            payload = CommitPayload(
+                events=events,
+                checkpoint=checkpoint,
+                consumed_inbox_ids=consumed_inbox_ids,
+                output_text="",
+                status="interrupted",
+                error=str(reason or "turn cancelled"),
+            )
+            delivered = False
+            if callable(thread_commit_sink):
+                thread_commit_sink(payload)
+                delivered = True
+            elif isinstance(thread_commit_sink, list):
+                thread_commit_sink.append(payload)
+                delivered = True
+            if auto_thread_fence and thread_turn_id is not None and thread_base_seq is not None:
+                try:
+                    thread_store.commit_turn(
+                        thread_id,
+                        int(thread_turn_id),
+                        base_seq=int(thread_base_seq),
+                        events=payload.events,
+                        checkpoint=payload.checkpoint,
+                        consumed_inbox_ids=payload.consumed_inbox_ids,
+                        turn_status="interrupted",
+                        error=payload.error,
+                    )
+                except ThreadConflict as conflict_exc:
+                    if "head 已变化" not in str(conflict_exc):
+                        raise
+                    refreshed = thread_store.refresh_running_base_seq(
+                        thread_id, int(thread_turn_id)
+                    )
+                    thread_store.commit_turn(
+                        thread_id,
+                        int(thread_turn_id),
+                        base_seq=refreshed,
+                        events=payload.events,
+                        checkpoint=payload.checkpoint,
+                        consumed_inbox_ids=payload.consumed_inbox_ids,
+                        turn_status="interrupted",
+                        error=payload.error,
+                    )
+                delivered = True
+            return delivered
+        except Exception:
+            logger.exception(
+                "KernelScheduler: capture interrupted thread commit failed "
+                "session=%s thread=%s",
+                session_id,
+                thread_id,
+            )
+            return False
+
     async def _get_session_lock(self, session_id: str) -> asyncio.Lock:
         """
         获取指定 session 的串行化锁，不存在时懒创建。
@@ -817,6 +913,12 @@ class KernelScheduler:
                 agent = None
                 turn_id = 0
                 run_result = None
+                thread_store = None
+                thread_commit_sink = None
+                thread_id = ""
+                thread_turn_id = None
+                thread_base_seq = None
+                auto_thread_fence = False
                 try:
                     # 准备钩子（inject_turn 可经 metadata 注入 Feishu 流式/trace，见 _feishu_hook_ctx finalize）
                     hooks = None
@@ -1198,9 +1300,25 @@ class KernelScheduler:
                     self._finalize_agent_wake_delivery(request, confirmed=True)
 
                 except asyncio.CancelledError:
-                    # 取消时标记 Thread Core 下轮必须从已提交 Checkpoint 重载，避免脏上下文残留
+                    # 取消时优先构建同构的部分提交载荷（status="interrupted"），
+                    # 保留 user_input、已完成工具与半截流式正文；仅在未产出载荷或提交失败时强制重载。
+                    partial_preserved = self._capture_interrupted_thread_commit(
+                        agent=agent,
+                        thread_store=thread_store,
+                        thread_id=thread_id,
+                        thread_turn_id=thread_turn_id,
+                        thread_base_seq=thread_base_seq,
+                        thread_commit_sink=thread_commit_sink,
+                        auto_thread_fence=auto_thread_fence,
+                        session_id=session_id,
+                        reason="turn cancelled",
+                        include_user_only=True,
+                    )
                     if agent is not None:
-                        if getattr(agent, "thread_store", None) is not None:
+                        if (
+                            not partial_preserved
+                            and getattr(agent, "thread_store", None) is not None
+                        ):
                             setattr(agent, "_thread_needs_resync", True)
                         try:
                             await agent._finalize_turn(None)
@@ -1218,6 +1336,7 @@ class KernelScheduler:
                                 output_text="",
                                 metadata={
                                     "cancelled": True,
+                                    "partial_preserved": partial_preserved,
                                     "reason": "kernel task cancelled",
                                 },
                                 request_id=request.request_id,
@@ -1234,9 +1353,26 @@ class KernelScheduler:
                     err_detail = _kernel_task_exception_detail(exc)
                     # 结构化错误信息：供前端兜底回复、owner 通知与日志诊断使用
                     err_info = _classify_request_error(exc, agent=agent, request=request)
-                    # 异常时标记 Thread Core 下轮必须从已提交 Checkpoint 重载，避免未提交消息残留
+                    # 若本轮已执行过工具或已流出正文，保留已完成进度并标 interrupted；
+                    # 第 1 步纯硬错误（如 401/500 且 0 工具 0 正文）保持 failed 不污染历史。
+                    partial_preserved = self._capture_interrupted_thread_commit(
+                        agent=agent,
+                        thread_store=thread_store,
+                        thread_id=thread_id,
+                        thread_turn_id=thread_turn_id,
+                        thread_base_seq=thread_base_seq,
+                        thread_commit_sink=thread_commit_sink,
+                        auto_thread_fence=auto_thread_fence,
+                        session_id=session_id,
+                        reason=err_detail or str(exc) or "turn error",
+                        include_user_only=False,
+                    )
+                    # 未产出部分提交时标记 Thread Core 下轮必须从已提交 Checkpoint 重载，避免未提交消息残留
                     if agent is not None:
-                        if getattr(agent, "thread_store", None) is not None:
+                        if (
+                            not partial_preserved
+                            and getattr(agent, "thread_store", None) is not None
+                        ):
                             setattr(agent, "_thread_needs_resync", True)
                         try:
                             await agent._finalize_turn(None)

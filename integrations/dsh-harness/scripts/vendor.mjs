@@ -55,7 +55,9 @@ const DIRECT_IDLE_PATCHES = [
 		replacement:
 			"\tfrozenMessages = /* @__PURE__ */ new WeakSet();\n" +
 			"\t/** Idle wakeup fast-path batch avoiding transient QueueDock flash. */\n" +
-			"\tdirectIdleMessages;\n",
+			"\tdirectIdleMessages;\n" +
+			"\t/** Leading count of steered messages kept FIFO ahead of queued followups. */\n" +
+			"\tsteeredCount = 0;\n",
 	},
 	{
 		label: "send() idle fast-path",
@@ -80,6 +82,36 @@ const DIRECT_IDLE_PATCHES = [
 			"\t}\n",
 	},
 	{
+		/*
+		 * 插话发送（force push / steer）改为 abort-and-wake：
+		 * 配合 daemon 侧中断部分提交（status="interrupted"），运行中按插话会立刻中止当前轮
+		 * （保留全部已完成工具、半截正文与 KV cache 前缀，并等待 daemon 原子落盘），
+		 * 将插话按 FIFO 置顶到 next-turn 队列（保留原有排队 followup 与附件绑定），
+		 * 随后由原生 wakingAfterAbort 自动开启下一轮。空闲态沿用 directIdleMessages 快路径。
+		 */
+		label: "steer() abort-and-wake preserving queue and FIFO order",
+		target:
+			"\tsteer(input) {\n" +
+			'\t\tthis.send(input, "next-step", true);\n' +
+			"\t}\n",
+		replacement:
+			"\tsteer(input) {\n" +
+			'\t\tif (this.phase.kind === "running") {\n' +
+			"\t\t\tconst alreadyAborted = this.phase.abort.signal.aborted;\n" +
+			"\t\t\tif (!alreadyAborted) {\n" +
+			"\t\t\t\tthis.steeredCount = 0;\n" +
+			'\t\t\t\tthis.cancel({ kind: "user" }, { keepInbox: true });\n' +
+			"\t\t\t}\n" +
+			"\t\t\tconst pos = Math.min(this.steeredCount, this.inbox.nextTurn.length);\n" +
+			'\t\t\tthis.inbox.splice("next-turn", pos, 0, [input]);\n' +
+			"\t\t\tthis.steeredCount += 1;\n" +
+			"\t\t\tthis.wakeDriver(true);\n" +
+			"\t\t\treturn;\n" +
+			"\t\t}\n" +
+			'\t\tthis.send(input, "next-turn", true);\n' +
+			"\t}\n",
+	},
+	{
 		label: "cancel() directIdleMessages handling",
 		target:
 			"\tcancel(cause, options = {}) {\n" +
@@ -96,6 +128,7 @@ const DIRECT_IDLE_PATCHES = [
 			'\t\t\telse for (const message of direct) this.dispatch.emit("agent/inbox/discarded", { message });\n' +
 			"\t\t}\n" +
 			"\t\tif (!options.keepInbox) {\n" +
+			"\t\t\tthis.steeredCount = 0;\n" +
 			"\t\t\tthis.inbox.clear();\n" +
 			'\t\t\tif (this.phase.kind !== "idle") this.phase.wakeRequested = false;\n' +
 			"\t\t}\n",
@@ -112,7 +145,8 @@ const DIRECT_IDLE_PATCHES = [
 			"\t\ttry {\n" +
 			"\t\t\twhile (await this.turn());\n" +
 			"\t\t} catch (_error) {} finally {\n" +
-			"\t\t\tthis.directIdleMessages = void 0;\n",
+			"\t\t\tthis.directIdleMessages = void 0;\n" +
+			"\t\t\tif (!this.inbox.hasPending) this.steeredCount = 0;\n",
 	},
 	{
 		label: "preStep() claim directIdleMessages",
@@ -127,7 +161,11 @@ const DIRECT_IDLE_PATCHES = [
 			"\t\t\t\tturn: position.turn\n" +
 			"\t\t\t});\n" +
 			'\t\t\tclaimed = [...direct, ...this.inbox.claim("next-step", position.turn)];\n' +
-			"\t\t} else claimed = this.inbox.claim(target, position.turn);\n",
+			"\t\t} else {\n" +
+			'\t\t\tconst hadNextTurn = target === "next-turn" && this.inbox.nextTurn.length > 0;\n' +
+			"\t\t\tclaimed = this.inbox.claim(target, position.turn);\n" +
+			"\t\t\tif (hadNextTurn && this.steeredCount > 0) this.steeredCount = Math.max(0, this.steeredCount - 1);\n" +
+			"\t\t}\n",
 	},
 	{
 		/*

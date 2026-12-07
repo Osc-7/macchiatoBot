@@ -329,6 +329,85 @@ try {
 		["s-idle"],
 	);
 
+	/* 11. cancelAndSyncHead monotonic lastSyncedSeq + filterAlreadyMirroredTail fallback dedupe */
+	const { cancelAndSyncHead, filterAlreadyMirroredTail } = await import("../lib/lab/cancel.js");
+	setPinnedThread("session-cancel-1", "t_cancel_1", { ownerRef: "p_1", lastSyncedSeq: 20 });
+	const rpcLog = [];
+	let linkClosed = false;
+	const cancelRes = await cancelAndSyncHead(
+		{
+			threadId: "t_cancel_1",
+			dshSessionId: "session-cancel-1",
+			clientId: "dsh-c1",
+			config: { socket: "/tmp/fake.sock" },
+		},
+		{
+			openLink: async () => ({
+				async request(method, params) {
+					rpcLog.push({ method, params });
+					return { cancelled: true, head_seq: 28, status: "interrupted" };
+				},
+				close() {
+					linkClosed = true;
+				},
+			}),
+			authFn: async (_link, opts) => {
+				rpcLog.push({ auth: true, ensureThread: opts.ensureThread, clientId: opts.clientId });
+			},
+		},
+	);
+	assert.equal(linkClosed, true);
+	assert.deepEqual(cancelRes, { cancelled: true, headSeq: 28, status: "interrupted" });
+	assert.equal(rpcLog[0].auth, true);
+	assert.equal(rpcLog[0].ensureThread, false);
+	assert.equal(rpcLog[1].method, "thread_cancel");
+	assert.equal(rpcLog[1].params.thread_id, "t_cancel_1");
+	assert.equal(getPinnedThreadEntry("session-cancel-1")?.lastSyncedSeq, 28);
+
+	/* Monotonic guard: lower head_seq never rewinds lastSyncedSeq */
+	await cancelAndSyncHead(
+		{
+			threadId: "t_cancel_1",
+			dshSessionId: "session-cancel-1",
+			clientId: "dsh-c1",
+			config: { socket: "/tmp/fake.sock" },
+		},
+		{
+			openLink: async () => ({
+				request: async () => ({ cancelled: false, head_seq: 15, status: "idle" }),
+				close() {},
+			}),
+			authFn: async () => {},
+		},
+	);
+	assert.equal(getPinnedThreadEntry("session-cancel-1")?.lastSyncedSeq, 28);
+
+	/* Fallback dedupe strips matching trailing dsh interrupted turn but keeps feishu & digest cards */
+	const baseTs = Date.parse("2026-12-07T09:10:00.000Z");
+	const existing = [
+		{ type: "user/message", time: baseTs, data: { content: [{ type: "text", text: "用阿里云 ASR" }] } },
+	];
+	const incoming = [
+		{ seq: 21, role: "user", channel_id: "dsh", content: "用阿里云 ASR", timestamp: "2026-12-07T09:10:04+00:00" },
+		{ seq: 22, role: "assistant", content: "先查一下 autocanvas", timestamp: "2026-12-07T09:10:08+00:00" },
+		{ seq: 23, role: "assistant", kind: "digest_card", content: "摘要卡", timestamp: "2026-12-07T09:10:15+00:00" },
+		{ seq: 24, role: "user", channel_id: "feishu", content: "用阿里云 ASR", timestamp: "2026-12-07T09:10:20+00:00" },
+	];
+	const afterDedupe = filterAlreadyMirroredTail(incoming, existing);
+	assert.deepEqual(afterDedupe.map((r) => r.seq), [23, 24]);
+
+	/* Never strips feishu message even if text matches within window */
+	const feishuOnly = [
+		{ seq: 25, role: "user", channel_id: "feishu", content: "用阿里云 ASR", timestamp: "2026-12-07T09:10:05+00:00" },
+	];
+	assert.deepEqual(filterAlreadyMirroredTail(feishuOnly, existing).map((r) => r.seq), [25]);
+
+	/* Never strips later intentional repeat on dsh outside skew window */
+	const laterRepeat = [
+		{ seq: 26, role: "user", channel_id: "dsh", content: "用阿里云 ASR", timestamp: "2026-12-07T09:20:00+00:00" },
+	];
+	assert.deepEqual(filterAlreadyMirroredTail(laterRepeat, existing).map((r) => r.seq), [26]);
+
 	console.log("smoke-thread-sync: PASS");
 } finally {
 	rmSync(tempHome, { recursive: true, force: true });

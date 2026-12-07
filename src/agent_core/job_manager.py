@@ -230,6 +230,7 @@ class JobManager:
         job_id: str,
         *,
         signal_name: str = "SIGTERM",
+        grace_seconds: float | None = None,
     ) -> bool:
         """终止指定 job。"""
         handle = await self.job_status(job_id)
@@ -243,7 +244,15 @@ class JobManager:
         if proc is None:
             return False
 
-        await _terminate_process_tree(proc, sig)
+        await _terminate_process_tree(
+            proc,
+            sig,
+            grace_seconds=(
+                _JOB_KILL_GRACE_SECONDS
+                if grace_seconds is None
+                else max(0.1, float(grace_seconds))
+            ),
+        )
 
         handle.status = JobStatus.CANCELLED
         handle.end_time = time.time()
@@ -333,6 +342,8 @@ def get_job_manager(workspace_root: Optional[str] = None) -> JobManager:
 async def _terminate_process_tree(
     proc: asyncio.subprocess.Process,
     sig: signal.Signals,
+    *,
+    grace_seconds: float = _JOB_KILL_GRACE_SECONDS,
 ) -> None:
     """Best-effort killpg first, then terminate/kill fallback."""
     if proc.returncode is not None:
@@ -348,7 +359,7 @@ async def _terminate_process_tree(
         except ProcessLookupError:
             return
     try:
-        await asyncio.wait_for(proc.wait(), timeout=_JOB_KILL_GRACE_SECONDS)
+        await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
     except asyncio.TimeoutError:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -358,6 +369,6 @@ async def _terminate_process_tree(
             except ProcessLookupError:
                 return
         try:
-            await asyncio.wait_for(proc.wait(), timeout=_JOB_KILL_GRACE_SECONDS)
+            await asyncio.wait_for(proc.wait(), timeout=grace_seconds)
         except asyncio.TimeoutError:
             return

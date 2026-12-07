@@ -196,10 +196,12 @@ class AgentCore:
         self._os_user = (os_user or "").strip() or None
         self._turn_buffer: Optional[TurnBuffer] = None
         self._thread_kind: Optional[str] = None
-        # 插话（steer）：用户在本轮运行中追加的消息，下一次 LLM 调用前并入上下文。
-        # 只在 Kernel 驱动 run_loop 期间开放（open_steer/close_steer），避免落到下一轮。
-        self._steer_queue: List[str] = []
-        self._steer_open = False
+        self._active_stream_chunks: List[str] = []
+        self._active_tool_batch: List[tuple[str, str]] = []
+        self._completed_tool_ids: set[str] = set()
+        self._active_tool_call: Optional[tuple[str, str]] = None
+        self._last_tool_interrupt_info: Optional[Dict[str, Any]] = None
+        self._turn_interrupt_finalized: bool = False
         _provider_frontend = (
             str(getattr(core_profile, "frontend_id", "") or "").strip()
             if core_profile is not None
@@ -407,6 +409,7 @@ class AgentCore:
         if self._thread_store is None or not self._thread_id:
             raise RuntimeError("AgentCore 未配置 ThreadStore 和 thread_id")
         self._thread_tool_seq = 0
+        self._reset_turn_interrupt_tracking()
         self._turn_buffer = TurnBuffer(
             self._thread_id,
             turn_id,
@@ -416,6 +419,207 @@ class AgentCore:
             endpoint_id=endpoint_id,
         )
         return self._turn_buffer
+
+    def _reset_turn_interrupt_tracking(self) -> None:
+        self._active_stream_chunks = []
+        self._active_tool_batch = []
+        self._completed_tool_ids = set()
+        self._active_tool_call = None
+        self._last_tool_interrupt_info = None
+        self._turn_interrupt_finalized = False
+
+    def record_tool_interrupt_info(self, info: Optional[Dict[str, Any]]) -> None:
+        """Record interrupt details reported by an active tool (e.g. stopped bash job)."""
+        if isinstance(info, dict) and info:
+            self._last_tool_interrupt_info = dict(info)
+
+    def _build_interrupted_tool_result(
+        self, tc_name: str, *, is_active: bool
+    ) -> ToolResult:
+        if not is_active:
+            return ToolResult(
+                success=False,
+                error="CANCELLED_SKIPPED",
+                message="因上一操作被中断，该调用未执行",
+            )
+        info = self._last_tool_interrupt_info
+        if isinstance(info, dict) and info:
+            if info.get("process_stopped"):
+                tail = str(info.get("log_tail") or "")
+                suffix = "已保留中断前的部分输出。" if tail.strip() else ""
+                msg = f"命令已被中断，前台进程已终止。{suffix}".strip()
+                data: Dict[str, Any] = {
+                    "command": str(info.get("command") or ""),
+                    "interrupted": True,
+                    "process_stopped": True,
+                }
+                if info.get("job_id"):
+                    data["job_id"] = str(info["job_id"])
+                if info.get("pid") is not None:
+                    data["pid"] = info["pid"]
+                if info.get("log_path"):
+                    data["log_path"] = str(info["log_path"])
+                if tail:
+                    data["stdout"] = tail
+                return ToolResult(
+                    success=False,
+                    error="CANCELLED",
+                    message=msg,
+                    data=data,
+                )
+            if info.get("stateful_reset"):
+                return ToolResult(
+                    success=False,
+                    error="CANCELLED",
+                    message="前台 shell 命令已被中断，会话进程已终止，下次命令将自动重建。",
+                    data={
+                        "command": str(info.get("command") or ""),
+                        "interrupted": True,
+                        "process_stopped": True,
+                    },
+                )
+            if info.get("remote"):
+                login = str(info.get("remote_login") or "").strip()
+                who = f"{login} " if login else ""
+                return ToolResult(
+                    success=False,
+                    error="CANCELLED",
+                    message=f"远程命令等待已被中断（{who}远端进程可能仍在执行，必要时请检查）。",
+                    data={
+                        "remote": True,
+                        "remote_login": login,
+                        "command": str(info.get("command") or ""),
+                        "interrupted": True,
+                    },
+                )
+            return ToolResult(
+                success=False,
+                error="CANCELLED",
+                message=str(info.get("message") or f"工具 {tc_name} 执行已被中断"),
+                data=dict(info),
+            )
+        label = f"工具 {tc_name}" if tc_name else "工具"
+        return ToolResult(
+            success=False,
+            error="CANCELLED",
+            message=f"{label}执行已被中断",
+        )
+
+    def finalize_interrupted_turn(
+        self,
+        reason: str = "turn cancelled",
+        *,
+        include_user_only: bool = True,
+    ) -> bool:
+        """Repair context and TurnBuffer symmetrically for partial commit on cancel/timeout/error.
+
+        Returns True when ``self._turn_buffer`` holds progress worth committing as
+        ``status='interrupted'``; returns False when the turn should stay failed/empty.
+        Idempotent within the same turn.
+        """
+        if getattr(self, "_turn_interrupt_finalized", False):
+            return bool(self._turn_buffer is not None and self._turn_buffer.snapshot())
+        buf = self._turn_buffer
+        if buf is None:
+            self._reset_turn_interrupt_tracking()
+            return False
+        snap = buf.snapshot()
+        if not snap:
+            self._reset_turn_interrupt_tracking()
+            return False
+
+        partial_chunks = list(getattr(self, "_active_stream_chunks", []) or [])
+        partial_text = "".join(partial_chunks).strip()
+        active_batch = list(getattr(self, "_active_tool_batch", []) or [])
+        completed_ids = set(getattr(self, "_completed_tool_ids", set()) or set())
+        active_call = getattr(self, "_active_tool_call", None)
+
+        has_user = any(ev.kind == "user_input" for ev in snap)
+        has_tools = any(ev.kind == "tool_result" for ev in snap) or bool(active_batch)
+        has_assistant = any(
+            ev.kind == "assistant_message" and str(ev.text or "").strip()
+            for ev in snap
+        )
+        if not include_user_only and not (has_tools or has_assistant or partial_text):
+            self._reset_turn_interrupt_tracking()
+            return False
+        if not (has_user or has_tools or has_assistant or partial_text):
+            self._reset_turn_interrupt_tracking()
+            return False
+
+        interrupted_tool_name = ""
+        if active_batch:
+            existing_buf_tool_ids = {
+                str(ev.payload.get("tool_call_id") or "").strip()
+                for ev in snap
+                if ev.kind == "tool_result"
+            }
+            existing_ctx_tool_ids = {
+                str(m.get("tool_call_id") or "").strip()
+                for m in self._context.messages
+                if m.get("role") == "tool" and m.get("tool_call_id")
+            }
+            active_id = active_call[0] if active_call else ""
+            saw_active = False
+            for tc_id, tc_name in active_batch:
+                if tc_id in completed_ids:
+                    continue
+                is_active = (tc_id == active_id) if active_id else (not saw_active)
+                if is_active:
+                    saw_active = True
+                    interrupted_tool_name = tc_name
+                synth = self._build_interrupted_tool_result(
+                    tc_name, is_active=is_active
+                )
+                if tc_id not in existing_ctx_tool_ids:
+                    self._context.add_tool_result(tc_id, synth)
+                    existing_ctx_tool_ids.add(tc_id)
+                if tc_id not in existing_buf_tool_ids:
+                    buf.add_tool_result(tc_id, tc_name, synth)
+                    existing_buf_tool_ids.add(tc_id)
+        elif partial_text:
+            self._context.add_assistant_message(content=partial_text)
+            buf.add_assistant(partial_text, interrupted=True)
+
+        # Belt-and-suspenders: guarantee zero dangling tool_call_id in either store.
+        self._context.repair_dangling_assistant_tool_calls()
+        buf.repair_dangling_tool_calls()
+
+        clean_reason = str(reason or "turn cancelled").strip() or "turn cancelled"
+        if "timeout" in clean_reason.lower():
+            note = "本轮因执行超时中断，以上已完成步骤已保留。"
+        elif clean_reason == "turn cancelled":
+            note = (
+                "本轮回复在输出中途被用户中断。"
+                if (partial_text and not active_batch)
+                else "本轮已被用户中断，以上已完成步骤已保留。"
+            )
+        else:
+            note = f"本轮执行中途异常中断（{clean_reason[:160]}），以上已完成步骤已保留。"
+
+        had_partial = bool(partial_text and not active_batch)
+        buf.add_interrupted(
+            note,
+            reason=clean_reason,
+            interrupted_tool=interrupted_tool_name,
+            partial_assistant=had_partial,
+        )
+        # Keep hot context alternation valid and aligned with ContextBuilder.
+        msgs = self._context.messages
+        if had_partial and msgs and msgs[-1].get("role") == "assistant" and not msgs[-1].get("tool_calls"):
+            prev_content = str(msgs[-1].get("content") or "")
+            msgs[-1] = {**msgs[-1], "content": f"{prev_content}\n\n[系统提示] {note}"}
+        else:
+            self._context.add_assistant_message(content=f"[系统提示] {note}")
+
+        self._last_prompt_tokens = None
+        self._active_stream_chunks = []
+        self._active_tool_batch = []
+        self._completed_tool_ids = set()
+        self._active_tool_call = None
+        self._last_tool_interrupt_info = None
+        self._turn_interrupt_finalized = True
+        return True
 
     def drain_thread_events(self):
         """Return buffered events for ThreadStore.commit_turn and clear the buffer."""
@@ -545,68 +749,6 @@ class AgentCore:
         if self._session_has_deferred_wake():
             return True
         return self._goal_store.goals_defer_auto_continue()
-
-    # ── 插话（steer）：运行中追加用户消息 ─────────────────────────────
-
-    def open_steer(self) -> None:
-        """Kernel 开始驱动 run_loop 时调用：本轮开始接受插话。"""
-        self._steer_queue.clear()
-        self._steer_open = True
-
-    def close_steer(self) -> int:
-        """Kernel 结束驱动 run_loop 时调用：停止接受插话，返回被丢弃的条数。"""
-        self._steer_open = False
-        dropped = len(self._steer_queue)
-        self._steer_queue.clear()
-        if dropped:
-            logger.warning(
-                "AgentCore: %d steer message(s) dropped at turn end: session=%s",
-                dropped,
-                self._session_id,
-            )
-        return dropped
-
-    @property
-    def accepts_steer(self) -> bool:
-        return self._steer_open
-
-    def enqueue_steer(self, text: str) -> bool:
-        """把用户插话排进当前运行中的回合；回合未在运行时返回 False（调用方应改为开新回合）。"""
-        clean = str(text or "").strip()
-        if not clean or not self._steer_open:
-            return False
-        self._steer_queue.append(clean)
-        return True
-
-    async def _drain_steer(
-        self, turn_id: int, hooks: Optional["AgentHooks"] = None
-    ) -> int:
-        """把排队的插话并入上下文与 TurnBuffer，返回并入条数。"""
-        if not self._steer_queue:
-            return 0
-        pending = list(self._steer_queue)
-        self._steer_queue.clear()
-        for text in pending:
-            effective = text
-            if _should_attach_user_time_stamp(effective, None):
-                effective = apply_user_message_time_prefix(effective, self._timezone)
-            self._context.add_user_message(effective, turn_id=turn_id)
-            if self._turn_buffer is not None:
-                self._turn_buffer.add_user_input(text, content_refs=[])
-            if self._session_logger:
-                self._session_logger.on_user_message(turn_id, text)
-            await self._emit_trace(
-                hooks,
-                {"type": "user_steer", "turn_id": turn_id, "text": text},
-            )
-        self._last_prompt_tokens = None
-        logger.info(
-            "AgentCore: merged %d steer message(s) into running turn: session=%s turn=%s",
-            len(pending),
-            self._session_id,
-            turn_id,
-        )
-        return len(pending)
 
     async def _try_inject_goal_check(self, turn_id: int) -> bool:
         """模型准备结束且仍有活跃目标时，注入自检提示并返回 True（run_loop 继续迭代）。"""
@@ -1580,8 +1722,6 @@ class AgentCore:
 
         while iteration < self._max_iterations:
             iteration += 1
-            # 用户插话：在本次 LLM 调用前并入上下文（工具结果之后 / 上一条回复之后）
-            await self._drain_steer(turn_id, hooks)
             previous_messages = self._context.get_messages()
 
             try:
@@ -1644,20 +1784,38 @@ class AgentCore:
                     effective_max_tokens = self._compute_effective_max_tokens(payload)
 
                     # ── AgentCore 直接调用 LLM（CPU 自旋，无 Kernel 中介）───
+                    self._active_stream_chunks = []
+                    base_content_delta = hooks.on_assistant_delta if hooks else None
+                    if base_content_delta is not None:
+
+                        async def _capture_content_delta(
+                            delta: str,
+                            _cb: Callable[[str], Any] = base_content_delta,
+                        ) -> None:
+                            if delta:
+                                self._active_stream_chunks.append(delta)
+                            maybe = _cb(delta)
+                            if inspect.isawaitable(maybe):
+                                await maybe
+
+                        effective_content_delta: Optional[Callable[[str], Any]] = (
+                            _capture_content_delta
+                        )
+                    else:
+                        effective_content_delta = None
                     try:
                         response = await self._llm_client.chat_with_tools(
                             system_message=payload.system,
                             messages=payload.messages,
                             tools=payload.tools,
                             tool_choice="auto",
-                            on_content_delta=(
-                                hooks.on_assistant_delta if hooks else None
-                            ),
+                            on_content_delta=effective_content_delta,
                             on_reasoning_delta=(
                                 hooks.on_reasoning_delta if hooks else None
                             ),
                             max_tokens_override=effective_max_tokens,
                         )
+                        self._active_stream_chunks = []
                     except Exception as llm_exc:
                         if (
                             context_overflow_retried
@@ -1821,6 +1979,12 @@ class AgentCore:
                 if response.tool_calls:
                     self._add_assistant_message_with_tool_calls(response)
                     self._last_prompt_tokens = None
+                    self._active_tool_batch = [
+                        (str(tc.id), str(tc.name)) for tc in response.tool_calls
+                    ]
+                    self._completed_tool_ids = set()
+                    self._active_tool_call = None
+                    self._last_tool_interrupt_info = None
 
                     from agent_core.tools.purpose import purpose_from_arguments
 
@@ -1833,6 +1997,7 @@ class AgentCore:
                                 message="本轮已因审查熔断停止，该调用未执行",
                             )
                             self._context.add_tool_result(tool_call.id, skipped)
+                            self._completed_tool_ids.add(str(tool_call.id))
                             await self._persist_chat_message(
                                 role="tool",
                                 content=skipped.to_json(),
@@ -1868,6 +2033,8 @@ class AgentCore:
                             )
 
                         # 系统调用：委托 Kernel 执行工具 IO
+                        self._active_tool_call = (str(tool_call.id), str(tool_call.name))
+                        self._last_tool_interrupt_info = None
                         t0 = time.perf_counter()
                         tool_event = yield ToolCallAction(
                             tool_call_id=tool_call.id,
@@ -1951,9 +2118,14 @@ class AgentCore:
                             tool_call_id=tool_call.id,
                             tool_result=store_result,
                         )
+                        self._completed_tool_ids.add(str(tool_call.id))
+                        self._active_tool_call = None
                         if halt_message_this:
                             pending_halt = halt_message_this
 
+                    self._active_tool_batch = []
+                    self._completed_tool_ids = set()
+                    self._active_tool_call = None
                     if pending_halt:
                         yield ReturnAction(message=pending_halt, status="error")
                         return
@@ -2000,11 +2172,6 @@ class AgentCore:
                         iteration < self._max_iterations
                         and await self._try_inject_goal_check(turn_id)
                     ):
-                        continue
-
-                    # 回复期间用户插话了：不结束本轮，下一次迭代并入后继续回答。
-                    # 这里到 yield ReturnAction 之间没有 await，Kernel 收到后同步 close_steer，不会漏消息。
-                    if self._steer_queue and iteration < self._max_iterations:
                         continue
 
                     yield ReturnAction(
@@ -2056,10 +2223,14 @@ class AgentCore:
                 return
 
             except asyncio.CancelledError:
-                self._context.messages = previous_messages
+                # 若本迭代已写入 assistant(tool_calls) 与部分 tool_result，不回滚 previous_messages，
+                # 交由 finalize_interrupted_turn() 保持 _context 与 TurnBuffer 同构并补齐配对。
+                if not self._active_tool_batch:
+                    self._context.messages = previous_messages
                 raise
             except Exception:
-                self._context.messages = previous_messages
+                if not self._active_tool_batch:
+                    self._context.messages = previous_messages
                 raise
 
         # 超出最大迭代次数

@@ -754,6 +754,8 @@ var ReactLoopAgent = class {
 	frozenMessages = /* @__PURE__ */ new WeakSet();
 	/** Idle wakeup fast-path batch avoiding transient QueueDock flash. */
 	directIdleMessages;
+	/** Leading count of steered messages kept FIFO ahead of queued followups. */
+	steeredCount = 0;
 	constructor(loopCtx, id, options, session) {
 		this.loopCtx = loopCtx;
 		this.id = id;
@@ -798,7 +800,19 @@ var ReactLoopAgent = class {
 		this.send(input, "next-turn", true);
 	}
 	steer(input) {
-		this.send(input, "next-step", true);
+		if (this.phase.kind === "running") {
+			const alreadyAborted = this.phase.abort.signal.aborted;
+			if (!alreadyAborted) {
+				this.steeredCount = 0;
+				this.cancel({ kind: "user" }, { keepInbox: true });
+			}
+			const pos = Math.min(this.steeredCount, this.inbox.nextTurn.length);
+			this.inbox.splice("next-turn", pos, 0, [input]);
+			this.steeredCount += 1;
+			this.wakeDriver(true);
+			return;
+		}
+		this.send(input, "next-turn", true);
 	}
 	inject(input) {
 		this.send(input, "next-step", false);
@@ -811,6 +825,7 @@ var ReactLoopAgent = class {
 			else for (const message of direct) this.dispatch.emit("agent/inbox/discarded", { message });
 		}
 		if (!options.keepInbox) {
+			this.steeredCount = 0;
 			this.inbox.clear();
 			if (this.phase.kind !== "idle") this.phase.wakeRequested = false;
 		}
@@ -886,6 +901,7 @@ var ReactLoopAgent = class {
 			while (await this.turn());
 		} catch (_error) {} finally {
 			this.directIdleMessages = void 0;
+			if (!this.inbox.hasPending) this.steeredCount = 0;
 			/* v8 ignore next -- kick owns a running phase until this driver boundary */
 			if (this.phase.kind === "running") {
 				const { turn, wakeRequested } = this.phase;
@@ -910,7 +926,11 @@ var ReactLoopAgent = class {
 				turn: position.turn
 			});
 			claimed = [...direct, ...this.inbox.claim("next-step", position.turn)];
-		} else claimed = this.inbox.claim(target, position.turn);
+		} else {
+			const hadNextTurn = target === "next-turn" && this.inbox.nextTurn.length > 0;
+			claimed = this.inbox.claim(target, position.turn);
+			if (hadNextTurn && this.steeredCount > 0) this.steeredCount = Math.max(0, this.steeredCount - 1);
+		}
 		const assembly = await this.loopCtx.systemPrompt.assemble(assembleContextFor(this, signal));
 		signal.throwIfAborted();
 		const sections = renderContextSections(assembly);

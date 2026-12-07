@@ -18,6 +18,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
+import { filterAlreadyMirroredTail } from "./lab/cancel.js";
 import {
 	clearPinnedThread,
 	getPinnedThreadEntry,
@@ -500,8 +501,10 @@ export function apply(ctx) {
 		const live = ctx.sessions.get(sessionId);
 		if (live) {
 			const existingEvents = live.snapshotEvents();
+			const deduped = filterAlreadyMirroredTail(messages, existingEvents);
+			if (deduped.length === 0) return false;
 			const startTurn = maxTurnNumberInEvents(existingEvents) + 1;
-			const built = buildMirrorTurnEvents(messages, {
+			const built = buildMirrorTurnEvents(deduped, {
 				startSeq: existingEvents.length,
 				startTurn,
 				defaultTimeMs: threadUpdatedMs,

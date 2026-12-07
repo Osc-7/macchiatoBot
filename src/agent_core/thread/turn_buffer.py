@@ -59,11 +59,17 @@ class TurnBuffer:
         self._append("user_input", role="user", text=text, payload=payload)
 
     def add_assistant(
-        self, content: str | None, tool_calls: list[dict[str, Any]] | None = None
+        self,
+        content: str | None,
+        tool_calls: list[dict[str, Any]] | None = None,
+        *,
+        interrupted: bool = False,
     ) -> None:
         payload: dict[str, Any] = {"content": content or ""}
         if tool_calls:
             payload["tool_calls"] = [dict(call) for call in tool_calls]
+        if interrupted:
+            payload["interrupted"] = True
         self._append(
             "assistant_message", role="assistant", text=content or "", payload=payload
         )
@@ -109,6 +115,92 @@ class TurnBuffer:
         self._append(
             kind, role="system", text=str(payload.get("text", "")), payload=payload
         )
+
+    def add_interrupted(
+        self,
+        note: str,
+        *,
+        reason: str = "turn cancelled",
+        interrupted_tool: str = "",
+        partial_assistant: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "turn_id": self.turn_id,
+            "reason": str(reason or "turn cancelled"),
+        }
+        if interrupted_tool:
+            payload["interrupted_tool"] = interrupted_tool
+        if partial_assistant:
+            payload["partial_assistant"] = True
+        self._append(
+            "turn_interrupted",
+            role="system",
+            text=str(note or "").strip(),
+            payload=payload,
+        )
+
+    def repair_dangling_tool_calls(self) -> int:
+        """Ensure every buffered ``assistant_message`` with ``tool_calls`` has matching ``tool_result`` rows."""
+        inserted = 0
+        i = 0
+        while i < len(self._events):
+            ev = self._events[i]
+            raw_calls = (
+                ev.payload.get("tool_calls")
+                if ev.kind == "assistant_message" and isinstance(ev.payload, dict)
+                else None
+            )
+            if not isinstance(raw_calls, list) or not raw_calls:
+                i += 1
+                continue
+            required: list[tuple[str, str]] = []
+            for call in raw_calls:
+                if not isinstance(call, dict):
+                    continue
+                cid = str(call.get("id") or "").strip()
+                fn = call.get("function")
+                cname = (
+                    str(fn.get("name") or "").strip()
+                    if isinstance(fn, dict)
+                    else str(call.get("name") or "").strip()
+                )
+                if cid:
+                    required.append((cid, cname))
+            if not required:
+                i += 1
+                continue
+            j = i + 1
+            found: set[str] = set()
+            while j < len(self._events) and self._events[j].kind == "tool_result":
+                tid = str(self._events[j].payload.get("tool_call_id") or "").strip()
+                if tid:
+                    found.add(tid)
+                j += 1
+            missing = [(cid, cname) for cid, cname in required if cid not in found]
+            if missing:
+                for offset, (cid, cname) in enumerate(missing):
+                    msg = "工具调用因本轮中断未返回结果"
+                    synth = NewEvent(
+                        kind="tool_result",
+                        role="tool",
+                        text=msg,
+                        payload={
+                            "success": False,
+                            "error": "CANCELLED",
+                            "message": msg,
+                            "tool_call_id": cid,
+                            "tool_name": cname,
+                        },
+                        channel_id=self.channel_id,
+                        endpoint_id=self.endpoint_id,
+                        author_ref=self.author_ref,
+                    )
+                    self._events.insert(j + offset, synth)
+                    inserted += 1
+                i = j + len(missing)
+            else:
+                i = j
+        return inserted
 
     def drain(self) -> list[NewEvent]:
         events = list(self._events)

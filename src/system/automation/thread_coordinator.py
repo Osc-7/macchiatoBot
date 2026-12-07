@@ -13,6 +13,7 @@ from agent_core.thread.models import (
     ThreadConflict,
     TurnInput,
     TurnRecord,
+    TurnStatus,
 )
 from agent_core.thread.store import ThreadStore
 
@@ -30,6 +31,9 @@ class CommitPayload:
     output_text: str = ""
     attachments: list[dict[str, Any]] = field(default_factory=list)
     result_metadata: dict[str, Any] = field(default_factory=dict)
+    status: TurnStatus = "committed"
+    error: str | None = None
+    original_error: BaseException | None = None
 
 
 class ThreadCoordinator:
@@ -53,6 +57,7 @@ class ThreadCoordinator:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._queues: dict[str, asyncio.Queue] = {}
         self._workers: dict[str, asyncio.Task] = {}
+        self._running_done_events: dict[str, asyncio.Event] = {}
         self._running: dict[str, TurnRecord] = {}
         self._running_tasks: dict[str, tuple[int, asyncio.Task[CommitPayload]]] = {}
         self._cancelled_turns: set[tuple[str, int]] = set()
@@ -206,8 +211,10 @@ class ThreadCoordinator:
             self._cancelled_turns.add(key)
             self._fail_turn(store, thread_id, turn_id, "turn timeout")
 
-    async def cancel_running_turn(self, thread_id: str) -> bool:
-        """Cancel the currently running turn on ``thread_id``, if any."""
+    async def cancel_running_turn(
+        self, thread_id: str, *, wait_timeout: float = 12.0
+    ) -> bool:
+        """Cancel the currently running turn on ``thread_id`` and wait until commit/cleanup settles."""
         tid = (thread_id or "").strip()
         if not tid:
             return False
@@ -215,11 +222,15 @@ class ThreadCoordinator:
         if running is None:
             return False
         turn_id, runner_task = running
+        done_event = self._running_done_events.get(tid)
         self._cancelled_turns.add((tid, turn_id))
         if not runner_task.done():
             runner_task.cancel()
         try:
-            await asyncio.wait_for(asyncio.shield(runner_task), timeout=5.0)
+            if done_event is not None:
+                await asyncio.wait_for(done_event.wait(), timeout=wait_timeout)
+            else:
+                await asyncio.wait_for(asyncio.shield(runner_task), timeout=wait_timeout)
         except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
             pass
         await asyncio.sleep(0)
@@ -356,6 +367,9 @@ class ThreadCoordinator:
         turn_id: int,
         base_seq: int,
         payload: CommitPayload,
+        *,
+        turn_status: TurnStatus = "committed",
+        error: str | None = None,
     ) -> int:
         try:
             return store.commit_turn(
@@ -365,6 +379,8 @@ class ThreadCoordinator:
                 events=payload.events,
                 checkpoint=payload.checkpoint,
                 consumed_inbox_ids=payload.consumed_inbox_ids,
+                turn_status=turn_status,
+                error=error,
             )
         except ThreadConflict as exc:
             if "head 已变化" not in str(exc):
@@ -406,6 +422,8 @@ class ThreadCoordinator:
                 events=payload.events,
                 checkpoint=merged_checkpoint,
                 consumed_inbox_ids=payload.consumed_inbox_ids,
+                turn_status=turn_status,
+                error=error,
             )
 
     def _fail_turn(
@@ -494,6 +512,8 @@ class ThreadCoordinator:
                 continue
 
             self._running[thread_id] = record
+            done_event = asyncio.Event()
+            self._running_done_events[thread_id] = done_event
             turn_failed = False
             turn_committed = False
             started_max_inbox_id = (
@@ -536,14 +556,55 @@ class ThreadCoordinator:
                 )
                 self._running_tasks[thread_id] = (record.turn_id, runner_task)
                 payload = await runner_task
-                if turn_key in self._timed_out_turns:
-                    raise asyncio.CancelledError("turn timed out before commit")
-                head = self._commit_with_retry(
-                    store, thread_id, record.turn_id, base_seq, payload
-                )
-                turn_committed = True
-                if not future.done():
-                    future.set_result(head)
+                timed_out = turn_key in self._timed_out_turns
+                if payload.status == "interrupted" or timed_out:
+                    eff_reason = (
+                        "turn timeout"
+                        if timed_out
+                        else (payload.error or "turn cancelled")
+                    )
+                    if payload.events:
+                        head = self._commit_with_retry(
+                            store,
+                            thread_id,
+                            record.turn_id,
+                            base_seq,
+                            payload,
+                            turn_status="interrupted",
+                            error=eff_reason,
+                        )
+                        turn_committed = True
+                        logger.info(
+                            "thread turn partial-committed (interrupted) "
+                            "thread=%s turn=%s head_seq=%s events=%d reason=%s",
+                            thread_id,
+                            record.turn_id,
+                            head,
+                            len(payload.events),
+                            eff_reason,
+                        )
+                    else:
+                        turn_failed = True
+                        store.mark_turn(
+                            thread_id,
+                            record.turn_id,
+                            "interrupted",
+                            error=eff_reason,
+                        )
+                    if not future.done():
+                        if timed_out:
+                            future.set_exception(asyncio.TimeoutError(eff_reason))
+                        elif payload.original_error is not None:
+                            future.set_exception(payload.original_error)
+                        else:
+                            future.cancel()
+                else:
+                    head = self._commit_with_retry(
+                        store, thread_id, record.turn_id, base_seq, payload
+                    )
+                    turn_committed = True
+                    if not future.done():
+                        future.set_result(head)
             except asyncio.CancelledError:
                 turn_failed = True
                 timed_out = turn_key in self._timed_out_turns
@@ -554,7 +615,17 @@ class ThreadCoordinator:
                     thread_id,
                     record.turn_id,
                 )
-                self._fail_turn(store, thread_id, record.turn_id, reason)
+                try:
+                    store.mark_turn(
+                        thread_id, record.turn_id, "interrupted", error=reason
+                    )
+                except Exception:
+                    logger.debug(
+                        "mark_turn interrupted failed thread=%s turn=%s",
+                        thread_id,
+                        record.turn_id,
+                        exc_info=True,
+                    )
                 if not future.done():
                     if timed_out:
                         future.set_exception(asyncio.TimeoutError(reason))
@@ -583,6 +654,9 @@ class ThreadCoordinator:
                 self._ask_user_route.pop(thread_id, None)
                 self._cancelled_turns.discard(turn_key)
                 self._timed_out_turns.discard(turn_key)
+                if self._running_done_events.get(thread_id) is done_event:
+                    self._running_done_events.pop(thread_id, None)
+                done_event.set()
                 if is_wake:
                     self._wake_scheduled.discard(thread_id)
                 queue.task_done()

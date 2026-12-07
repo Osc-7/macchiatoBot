@@ -19,8 +19,8 @@ import { MbotError, abortError } from "./wire.js";
 import { requestApproval } from "./approval.js";
 import { handleAskUser } from "./ask-user.js";
 import { extractAttachToolPaths, partitionReplyAttachments } from "./deliverables.js";
+import { cancelAndSyncHead } from "./cancel.js";
 import { triggerThreadSync } from "./sync-bus.js";
-import { installSteerForwarder, runningLab, settleClaimedSteers, trackRunningLab } from "./steer.js";
 
 /** 跨 step 跟踪同一回合内成功执行的 `attach_*` 请求路径，供远程附件还原真实路径。 */
 const turnAttachState = new WeakMap();
@@ -60,21 +60,9 @@ async function stepOnce(agent, decision, rt) {
 	if (agent.phase.kind !== "running") throw new Error(`agent "${agent.id}": step outside running phase`);
 	const { turn, step, abort: { signal } } = agent.phase;
 	signal.throwIfAborted();
-	installSteerForwarder(agent);
-
-	/*
-	 * 续步（daemon 回合还在跑）时 claim 到的是插话：daemon 只认已经转过去的那些，
-	 * 被拒收的放回收件箱，等这个 daemon 回合说完再作为新回合发。
-	 */
-	let messages = decision.messages;
-	const running = runningLab(agent, turn);
-	if (running && messages.length > 0) {
-		messages = await settleClaimedSteers(agent, running, messages);
-		signal.throwIfAborted();
-	}
 
 	/* 用户输入先落库，和原生行为一致（历史里必须有这一条） */
-	for (const message of messages) {
+	for (const message of decision.messages) {
 		agent.session.append("user/message", message, { surfaceOp: "append" });
 	}
 
@@ -84,7 +72,6 @@ async function stepOnce(agent, decision, rt) {
 	} catch (error) {
 		throw asError(error);
 	}
-	trackRunningLab(agent, lab);
 
 	const makeAttempt = () =>
 		new rt.AssistantStreamAttempt(
@@ -207,6 +194,7 @@ async function stepOnce(agent, decision, rt) {
 	} catch (error) {
 		if (!started) throw asError(error);
 		if (settled) {
+			if (signal.aborted || !lab.finished) await cancelAndSyncHead(lab);
 			lab.close(String(error?.message ?? error));
 			throw asError(error);
 		}
@@ -237,10 +225,13 @@ async function stepOnce(agent, decision, rt) {
 				);
 			}
 		} catch (settlementError) {
+			if (signal.aborted || !lab.finished) await cancelAndSyncHead(lab);
+			lab.close(String(error?.message ?? error));
 			throw new AggregateError([error, settlementError], "Assistant stream failed and its durable settlement was rejected", {
 				cause: error,
 			});
 		}
+		if (signal.aborted || !lab.finished) await cancelAndSyncHead(lab);
 		lab.close(String(error?.message ?? error));
 		throw asError(error);
 	}

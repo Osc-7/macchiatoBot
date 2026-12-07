@@ -334,9 +334,9 @@ async def test_dsh_tool_exec_and_stream_disconnect_cancel(
 
         await asyncio.wait_for(cancelled_event.wait(), timeout=3.0)
         assert cancelled_event.is_set()
-        terminal.cancel.assert_awaited_once_with(
-            f"thread:{principal.principal_id}:{tid}"
-        )
+        # Coordinator cancel_thread handled the active turn (CoreGateway forwards to scheduler);
+        # IPC must not issue a redundant concurrent terminal.cancel race.
+        terminal.cancel.assert_not_awaited()
     finally:
         if writer is not None:
             writer.close()

@@ -998,7 +998,11 @@ class ThreadStore:
         checkpoint: ThreadCheckpoint,
         consumed_inbox_ids: list[int] | None = None,
         lease_owner: str | None = None,
+        turn_status: TurnStatus = "committed",
+        error: str | None = None,
     ) -> int:
+        if turn_status not in ("committed", "interrupted"):
+            raise ValueError(f"commit_turn 不支持的状态: {turn_status}")
         now = _now()
         consumed = list(consumed_inbox_ids or [])
         with self._write() as cur:
@@ -1033,10 +1037,16 @@ class ThreadStore:
             )
             cur.execute(
                 """
-                UPDATE turns SET status='committed', finished_at=?
+                UPDATE turns SET status=?, error=?, finished_at=?
                 WHERE thread_id=? AND turn_id=?
                 """,
-                (now, thread_id, turn_id),
+                (
+                    turn_status,
+                    error if turn_status == "interrupted" else None,
+                    now,
+                    thread_id,
+                    turn_id,
+                ),
             )
             if consumed:
                 marks = ",".join("?" for _ in consumed)

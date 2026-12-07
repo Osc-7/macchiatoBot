@@ -1178,7 +1178,70 @@ for (const order of ["deliv-first", "lab-first"]) {
 	await c5.agent.whenIdle();
 	assert.deepEqual(seenTurns, [49]);
 	assert.equal(c5.agent.phase.lastTurn, 49);
-	console.log("ok: ReactLoopAgent direct idle wakeup (zero transient QueueDock flash) & turn resync after mirror");
+
+	/* 8f. steer() while running triggers abort-and-wake: keeps queued followup, keeps rapid double-steer FIFO */
+	const seenSteer = [];
+	const abortedIds = [];
+	let releaseT1;
+	const t1Gate = new Promise((r) => { releaseT1 = r; });
+	const c6 = makeAgent(async (agent, decision) => {
+		const ids = Array.from(decision.messages, (m) => m.id);
+		seenSteer.push(ids);
+		if (ids[0] === "run-1") {
+			agent.phase.abort.signal.addEventListener("abort", () => {
+				abortedIds.push("run-1");
+				releaseT1();
+			});
+			await t1Gate;
+			agent.phase.abort.signal.throwIfAborted();
+		}
+		return { kind: "completed" };
+	});
+	c6.agent.followup({ id: "run-1", content: [], source: { kind: "user" } });
+	await new Promise((r) => setTimeout(r, 15));
+	c6.agent.followup({ id: "queued-1", content: [], source: { kind: "user" } });
+	c6.agent.steer({ id: "steer-1", content: [], source: { kind: "user" } });
+	c6.agent.steer({ id: "steer-2", content: [], source: { kind: "user" } });
+	await c6.agent.whenIdle();
+	assert.deepEqual(abortedIds, ["run-1"]);
+	assert.deepEqual(seenSteer, [["run-1"], ["steer-1"], ["steer-2"], ["queued-1"]]);
+	assert.equal(c6.agent.steeredCount, 0);
+
+	/* 8g. steer() while idle takes directIdleMessages fast path (zero transient inbox splice) */
+	const seenIdleSteer = [];
+	const c7 = makeAgent(async (_agent, decision) => {
+		seenIdleSteer.push(Array.from(decision.messages, (m) => m.id));
+		return { kind: "completed" };
+	});
+	c7.agent.steer({ id: "idle-s1", content: [], source: { kind: "user" } });
+	await c7.agent.whenIdle();
+	assert.deepEqual(c7.spliceCalls, []);
+	assert.deepEqual(seenIdleSteer, [["idle-s1"]]);
+
+	/* 8h. Explicit stop (keepInbox:false) after steer discards steered messages and resets steeredCount */
+	let releaseT8;
+	const t8Gate = new Promise((r) => { releaseT8 = r; });
+	const seen8 = [];
+	const c8 = makeAgent(async (agent, decision) => {
+		const ids = Array.from(decision.messages, (m) => m.id);
+		seen8.push(ids);
+		if (ids[0] === "run-8") {
+			await t8Gate;
+			agent.phase.abort.signal.throwIfAborted();
+		}
+		return { kind: "completed" };
+	});
+	c8.agent.followup({ id: "run-8", content: [], source: { kind: "user" } });
+	await new Promise((r) => setTimeout(r, 15));
+	c8.agent.steer({ id: "steer-drop", content: [], source: { kind: "user" } });
+	c8.agent.cancel({ kind: "user" }, { keepInbox: false });
+	releaseT8();
+	await c8.agent.whenIdle();
+	assert.deepEqual(seen8, [["run-8"]]);
+	assert.equal(c8.nextTurn.length, 0);
+	assert.equal(c8.agent.steeredCount, 0);
+
+	console.log("ok: ReactLoopAgent direct idle wakeup, turn resync, and abort-and-wake steer");
 }
 
 /* ── 9. Personal-bot main thread default nav, digest card view, source badges & trajectory toggle ── */

@@ -112,7 +112,7 @@ class ShuiyuanSearchTool(BaseTool):
             ],
             usage_notes=[
                 "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key（或环境变量 SHUIYUAN_USER_API_KEY）",
-                "获取 User-Api-Key：运行 python -m shuiyuan_integration.user_api_key",
+                "获取 User-Api-Key：运行 python -m frontend.shuiyuan_integration.user_api_key",
             ],
             tags=["水源", "水源社区", "搜索", "Discourse"],
         )
@@ -124,7 +124,7 @@ class ShuiyuanSearchTool(BaseTool):
                 return ToolResult(
                     success=False,
                     error="SHUIYUAN_API_KEY_MISSING",
-                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY。获取方式：运行 python -m shuiyuan_integration.user_api_key",
+                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY。获取方式：运行 python -m frontend.shuiyuan_integration.user_api_key",
                 )
             return ToolResult(
                 success=False,
@@ -463,7 +463,7 @@ class ShuiyuanPostReplyTool(BaseTool):
                 ),
             ],
             usage_notes=[
-                "发帖需 User-Api-Key 含 write scope。运行 python -m shuiyuan_integration.user_api_key 可生成（默认已含 read+write）。若仅 read，发帖会失败，需重新生成 Key。",
+                "发帖需 User-Api-Key 含 write scope。运行 python -m frontend.shuiyuan_integration.user_api_key 可生成（默认已含 read+write）。若仅 read，发帖会失败，需重新生成 Key。",
                 "限流时返回错误，请告知用户稍后再试",
             ],
             tags=["水源", "水源社区", "发帖", "Discourse"],
@@ -1168,7 +1168,7 @@ def _shuiyuan_disabled_result(config: Optional[Config]) -> ToolResult:
         return ToolResult(
             success=False,
             error="SHUIYUAN_API_KEY_MISSING",
-            message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY。获取方式：运行 python -m shuiyuan_integration.user_api_key",
+            message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY。获取方式：运行 python -m frontend.shuiyuan_integration.user_api_key",
         )
     return ToolResult(
         success=False,

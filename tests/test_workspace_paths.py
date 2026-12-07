@@ -13,7 +13,6 @@ from agent_core.agent.workspace_paths import (
     is_bash_workspace_admin,
     list_user_ids_under_workspace,
     migrate_legacy_workspace_and_memory_to_home,
-    resolve_bash_working_dir,
     resolve_workspace_owner_dir,
     resolve_workspace_tmp_dir,
     tmp_macchiato_base_dir,
@@ -61,55 +60,6 @@ def test_resolve_workspace_tmp_dir() -> None:
     cfg = CommandToolsConfig()
     p = resolve_workspace_tmp_dir(cfg, "bob", source="feishu")
     assert p == str(tmp_macchiato_base_dir() / "feishu" / "bob")
-
-
-def test_resolve_bash_working_dir_isolated(tmp_path) -> None:
-    cfg = CommandToolsConfig(
-        workspace_base_dir=str(tmp_path / "w"),
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=[],
-        base_dir=".",
-    )
-    d = resolve_bash_working_dir(cfg, "root", source="cli", profile=None)
-    assert d == str(tmp_path / "w" / "cli" / "root")
-
-
-def test_resolve_bash_working_dir_config_admin_list(tmp_path) -> None:
-    cfg = CommandToolsConfig(
-        workspace_base_dir=str(tmp_path / "w"),
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=["cli:root"],
-        base_dir="/tmp/project",
-        bash_os_user_enabled=True,
-        bash_os_user_home_base_dir=str(tmp_path / "homes"),
-    )
-    d = resolve_bash_working_dir(cfg, "root", source="cli", profile=None)
-    assert d == str(tmp_path / "homes" / "m_cli_root")
-
-
-def test_resolve_bash_working_dir_profile_admin(tmp_path) -> None:
-    cfg = CommandToolsConfig(
-        workspace_base_dir=str(tmp_path / "w"),
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=[],
-        base_dir="/srv/app",
-        bash_os_user_enabled=True,
-        bash_os_user_home_base_dir=str(tmp_path / "homes"),
-    )
-    prof = CoreProfile(bash_workspace_admin=True)
-    d = resolve_bash_working_dir(cfg, "alice", source="cli", profile=prof)
-    assert d == str(tmp_path / "homes" / "m_cli_alice")
-
-
-def test_resolve_bash_working_dir_isolation_off(tmp_path) -> None:
-    cfg = CommandToolsConfig(
-        workspace_base_dir=str(tmp_path / "w"),
-        workspace_isolation_enabled=False,
-        workspace_admin_memory_owners=[],
-        base_dir=".",
-    )
-    d = resolve_bash_working_dir(cfg, "root", source="cli")
-    assert d == "."
 
 
 def test_is_bash_workspace_admin_profile_overrides_empty_list(tmp_path) -> None:

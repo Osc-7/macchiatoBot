@@ -595,8 +595,6 @@ class CorePool:
         - None（默认）：仅在 shutdown=True（daemon/kernel 停机）时释放
         - False：TTL 空闲回收只丢本地 Core，远程绑定保持到 /remote-release 或 remote TTL
         - True：显式结束会话（expire / delete / kill）时一并释放远程
-
-        若未注入 kernel/summarizer，退化为旧版 finalize_session() + close()。
         """
         entry = self._pool.pop(session_id, None)
         if entry is None:
@@ -605,28 +603,12 @@ class CorePool:
 
         # ── Step 1: kill — 收集 CoreStats ──────────────────────────────────
         core_stats = None
-        if agent is None:
-            core_stats = None
-        elif self._kernel is not None:
+        if agent is not None and self._kernel is not None:
             try:
                 core_stats = await self._kernel.kill(agent)
             except Exception as exc:
                 logger.warning(
                     "CorePool: kernel.kill failed (session=%s): %s", session_id, exc
-                )
-        elif agent is not None:
-            # 向后兼容：无 kernel 时走旧的 finalize_session
-            try:
-                finalize = getattr(agent, "finalize_session", None)
-                if callable(finalize):
-                    result = finalize()
-                    if inspect.isawaitable(result):
-                        await result
-            except Exception as exc:
-                logger.warning(
-                    "CorePool: finalize_session failed (session=%s): %s",
-                    session_id,
-                    exc,
                 )
 
         # ── Step 2: summarize — 写入长期记忆 ───────────────────────────────
@@ -922,51 +904,17 @@ class CorePool:
             logger.debug("CorePool: principal memory_dir lookup failed", exc_info=True)
         return None
 
-    def _principal_remote_workspace(self, owner_ref: str) -> Optional[Dict[str, Any]]:
-        try:
-            from system.automation.auth.store import AuthStore, default_auth_db_path
-
-            store = AuthStore(default_auth_db_path())
-            try:
-                return store.get_remote_workspace(owner_ref)
-            finally:
-                store.close()
-        except Exception:
-            logger.debug("CorePool: principal remote workspace lookup failed", exc_info=True)
-        return None
-
     def _thread_or_migrated_remote_workspace(
         self, *, session_id: str, owner_ref: str
     ) -> Optional[Dict[str, Any]]:
-        """Read remote workspace strictly per-Thread; migrate legacy Principal global row once onto active_thread."""
+        """Read remote workspace strictly per-Thread from Thread meta_json."""
+        del owner_ref
         try:
-            from system.automation.core_gateway import (
-                _persist_thread_remote_workspace,
-                _saved_thread_remote_workspace,
-            )
-            from system.automation.thread_session import parse_thread_session_id
+            from system.automation.core_gateway import _saved_thread_remote_workspace
 
             has_saved, saved = _saved_thread_remote_workspace(session_id)
             if has_saved:
                 return saved
-            parsed = parse_thread_session_id(session_id)
-            if parsed is None:
-                return None
-            _owner, tid = parsed
-            from system.automation.auth.store import AuthStore, default_auth_db_path
-
-            auth = AuthStore(default_auth_db_path())
-            try:
-                legacy_snap = auth.get_remote_workspace(owner_ref)
-                if not legacy_snap:
-                    return None
-                active_tid = auth.get_active_thread(owner_ref)
-                if active_tid and active_tid == tid:
-                    _persist_thread_remote_workspace(session_id, legacy_snap)
-                    auth.clear_remote_workspace(owner_ref)
-                    return legacy_snap
-            finally:
-                auth.close()
         except Exception:
             logger.debug(
                 "CorePool: thread remote workspace lookup failed session=%s",
@@ -1250,7 +1198,7 @@ class CorePool:
                                 source=source,
                                 os_user=os_user,
                             )
-                            owner_dir = Path(thread_paths["checkpoint_path"]).parent
+                            owner_dir = Path(thread_paths["owner_dir"])
                     else:
                         owner_ref = f"{source}:{user_id}"
                         thread_key = session_id
@@ -1265,7 +1213,7 @@ class CorePool:
                             source=source,
                             os_user=os_user,
                         )
-                        owner_dir = Path(thread_paths["checkpoint_path"]).parent
+                        owner_dir = Path(thread_paths["owner_dir"])
                     if owner_dir is not None and (owner_dir / "threads.db").exists():
                         thread_restored = restore_agent_from_thread_db(
                             agent,

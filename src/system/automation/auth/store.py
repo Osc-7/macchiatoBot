@@ -283,7 +283,6 @@ class AuthStore:
             """
         )
         self._ensure_presence_thread_column()
-        self._ensure_remote_workspace_snapshot_column()
         self._ensure_space_os_user_column()
         self._conn.commit()
 
@@ -294,18 +293,6 @@ class AuthStore:
         }
         if "os_user" not in cols:
             self._raw_conn.execute("ALTER TABLE spaces ADD COLUMN os_user TEXT")
-        rows = self._raw_conn.execute(
-            "SELECT space_id, channel_id, external_id FROM spaces WHERE os_user IS NULL OR os_user=''"
-        ).fetchall()
-        if rows:
-            from agent_core.bash_os_user import logic_os_user_name
-
-            for row in rows:
-                name = logic_os_user_name(str(row["channel_id"]), str(row["external_id"]))
-                self._raw_conn.execute(
-                    "UPDATE spaces SET os_user=? WHERE space_id=?",
-                    (name, str(row["space_id"])),
-                )
 
     def _ensure_presence_thread_column(self) -> None:
         cols = {
@@ -619,13 +606,6 @@ class AuthStore:
                 (channel_id, _hash_secret(token)),
             )
 
-    def clear_channel_token(self, channel_id: str) -> None:
-        with self._write() as cur:
-            cur.execute(
-                "DELETE FROM channel_credentials WHERE channel_id=?",
-                (channel_id,),
-            )
-
     def has_channel_token(self, channel_id: str) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM channel_credentials WHERE channel_id=?",
@@ -806,18 +786,6 @@ class AuthStore:
             for row in rows
         ]
 
-    def latest_endpoint(self, owner_ref: str) -> tuple[str, str] | None:
-        row = self._conn.execute(
-            """
-            SELECT channel_id, endpoint_id FROM endpoint_presence
-            WHERE owner_ref=? ORDER BY last_seen_at DESC LIMIT 1
-            """,
-            (owner_ref,),
-        ).fetchone()
-        if row is None:
-            return None
-        return str(row["channel_id"]), str(row["endpoint_id"])
-
     def get_owner(self, owner_ref: str) -> Principal | Space | None:
         """Look up either a Principal or a Space by ``owner_ref``."""
         principal = self.get_principal(owner_ref)
@@ -851,72 +819,6 @@ class AuthStore:
             )
             owners.append((space.space_id, space.memory_dir, space.os_user))
         return owners
-
-    def _ensure_remote_workspace_snapshot_column(self) -> None:
-        cols = {
-            str(r[1])
-            for r in self._conn.execute(
-                "PRAGMA table_info(principal_remote_workspaces)"
-            ).fetchall()
-        }
-        if "snapshot_json" not in cols:
-            with self._write() as cur:
-                cur.execute(
-                    "ALTER TABLE principal_remote_workspaces ADD COLUMN snapshot_json TEXT"
-                )
-
-    def set_remote_workspace(
-        self, principal_id: str, snapshot: dict[str, Any]
-    ) -> None:
-        import json
-
-        login = str(snapshot.get("login") or "").strip()
-        path = str(
-            snapshot.get("resolved_path") or snapshot.get("requested_path") or ""
-        ).strip()
-        blob = json.dumps(snapshot, ensure_ascii=False, default=str)
-        with self._write() as cur:
-            cur.execute(
-                """
-                INSERT INTO principal_remote_workspaces(principal_id, login, path, snapshot_json, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(principal_id) DO UPDATE SET
-                    login=excluded.login,
-                    path=excluded.path,
-                    snapshot_json=excluded.snapshot_json,
-                    updated_at=excluded.updated_at
-                """,
-                (principal_id, login, path, blob, _now()),
-            )
-
-    def get_remote_workspace(self, principal_id: str) -> dict[str, Any] | None:
-        import json
-
-        row = self._conn.execute(
-            "SELECT login, path, snapshot_json FROM principal_remote_workspaces WHERE principal_id=?",
-            (principal_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        raw = row["snapshot_json"]
-        if raw:
-            try:
-                parsed = json.loads(str(raw))
-                if isinstance(parsed, dict):
-                    return parsed
-            except Exception:
-                pass
-        return {
-            "login": str(row["login"]),
-            "requested_path": str(row["path"]),
-        }
-
-    def clear_remote_workspace(self, principal_id: str) -> None:
-        with self._write() as cur:
-            cur.execute(
-                "DELETE FROM principal_remote_workspaces WHERE principal_id=?",
-                (principal_id,),
-            )
 
     def mark_merged(self, source_id: str, target_id: str) -> None:
         """Atomically merge source Principal metadata into target Principal."""
@@ -1009,29 +911,6 @@ class AuthStore:
                 )
                 cur.execute(
                     "DELETE FROM active_threads WHERE owner_ref=?",
-                    (source_id,),
-                )
-            src_rw = cur.execute(
-                "SELECT login, path, updated_at, snapshot_json FROM principal_remote_workspaces WHERE principal_id=?",
-                (source_id,),
-            ).fetchone()
-            if src_rw is not None:
-                cur.execute(
-                    """
-                    INSERT OR IGNORE INTO principal_remote_workspaces
-                        (principal_id, login, path, updated_at, snapshot_json)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        target_id,
-                        src_rw["login"],
-                        src_rw["path"],
-                        src_rw["updated_at"],
-                        src_rw["snapshot_json"],
-                    ),
-                )
-                cur.execute(
-                    "DELETE FROM principal_remote_workspaces WHERE principal_id=?",
                     (source_id,),
                 )
             cur.execute(

@@ -5,17 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from agent_core.kernel_interface.owner import OwnerContext, canonical_owner_namespace
 from system.automation.auth.models import AuthContext
 from system.automation.auth.store import principal_bash_identity
 
 __all__ = [
-    "OwnerContext",
     "TurnProfile",
-    "build_owner_context",
     "build_thread_core_profile",
     "build_turn_profile",
-    "needs_profile_rebuild",
     "principal_bash_identity",
 ]
 
@@ -63,76 +59,6 @@ def _resolve_is_admin(
         _, is_admin = principal_bash_identity(auth_store, auth.owner_ref, owners)
         return bool(is_admin)
     return False
-
-
-def build_owner_context(
-    auth: AuthContext,
-    config: Any = None,
-    *,
-    legacy_key: str | None = None,
-    auth_store: Any = None,
-) -> OwnerContext:
-    """Resolve immutable owner identity and local root paths from AuthContext."""
-    from pathlib import Path
-
-    from agent_core.agent.workspace_paths import (
-        resolve_workspace_owner_dir,
-        resolve_workspace_tmp_dir,
-    )
-    from agent_core.bash_os_user import resolve_owner_os_user
-    from agent_core.config import get_config
-
-    cfg = config if config is not None else get_config()
-    owner_ref = (auth.owner_ref or auth.principal_id or "").strip()
-    owner_kind = "space" if owner_ref.startswith("s_") else "principal"
-    is_admin = _resolve_is_admin(
-        auth, cfg=cfg, legacy_key=legacy_key, auth_store=auth_store
-    )
-    cmd_cfg = getattr(cfg, "command_tools", None)
-    prefix = str(getattr(cmd_cfg, "bash_os_tenant_user_prefix", "m_") or "m_")
-    os_user = (auth.os_user or "").strip() or resolve_owner_os_user(
-        owner_ref=owner_ref,
-        prefix=prefix,
-    )
-    memory_dir = (auth.memory_dir or "").strip()
-    ns_src, ns_uid = canonical_owner_namespace(owner_kind, owner_ref, owner_ref=owner_ref)
-    workspace_dir = ""
-    tmp_dir = ""
-    acl_dir = ""
-    if cmd_cfg is not None:
-        try:
-            workspace_dir = str(
-                Path(
-                    resolve_workspace_owner_dir(
-                        cmd_cfg, ns_uid, source=ns_src, os_user=os_user
-                    )
-                ).resolve()
-            )
-        except Exception:
-            workspace_dir = ""
-        try:
-            tmp_dir = str(
-                Path(
-                    resolve_workspace_tmp_dir(
-                        cmd_cfg, ns_uid, source=ns_src, owner_ref=owner_ref
-                    )
-                ).resolve()
-            )
-        except Exception:
-            tmp_dir = ""
-        acl_base = Path(str(getattr(cmd_cfg, "acl_base_dir", "./data/acl") or "./data/acl"))
-        acl_dir = str((acl_base / ns_src / ns_uid).resolve())
-    return OwnerContext(
-        owner_ref=owner_ref,
-        owner_kind=owner_kind,  # type: ignore[arg-type]
-        role=str(getattr(auth, "role", "user") or "user"),
-        is_admin=is_admin,
-        os_user=os_user,
-        memory_dir=memory_dir,
-        workspace_dir=workspace_dir,
-        acl_dir=acl_dir,
-        tmp_dir=tmp_dir,
-    )
 
 
 def build_thread_core_profile(
@@ -242,8 +168,3 @@ def build_turn_profile(auth: AuthContext, *, kind: str = "chat") -> TurnProfile:
         unattended=is_shuiyuan,
         prompt_recipe="shuiyuan" if is_shuiyuan else None,
     )
-
-
-def needs_profile_rebuild(previous: TurnProfile, current: TurnProfile) -> bool:
-    """Channel-only differences must not rebuild the tool registry."""
-    return previous.core_profile_key != current.core_profile_key

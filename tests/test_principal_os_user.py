@@ -15,14 +15,11 @@ from system.automation.endpoint import AgentEndpoint
 from system.automation.thread_coordinator import CommitPayload, ThreadCoordinator
 
 
-def test_resolve_owner_os_user_prefers_explicit_and_legacy() -> None:
+def test_resolve_owner_os_user_prefers_explicit_and_owner_ref() -> None:
     assert resolve_owner_os_user(os_user="m_feishu_alice") == "m_feishu_alice"
-    assert resolve_owner_os_user(legacy_key="feishu:ou_abc") == resolve_owner_os_user(
-        source="feishu", user_id="ou_abc"
-    )
-    assert resolve_owner_os_user(legacy_key="cli:local:1000").startswith("m_cli_")
+    assert resolve_owner_os_user(source="feishu", user_id="ou_abc").startswith("m_feishu_")
     assert resolve_owner_os_user(
-        owner_ref="p_abc", legacy_key="feishu:ou_abc"
+        owner_ref="p_abc", source="feishu", user_id="ou_abc"
     ) == canonical_principal_os_user("p_abc")
 
 

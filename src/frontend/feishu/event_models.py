@@ -10,16 +10,6 @@ from pydantic import BaseModel, ConfigDict, Field
 """
 
 
-class FeishuChallengeRequest(BaseModel):
-    """URL 验证请求体"""
-
-    model_config = ConfigDict(extra="allow")
-
-    type: str
-    token: Optional[str] = None
-    challenge: str
-
-
 class FeishuSenderId(BaseModel):
     model_config = ConfigDict(extra="allow")
 

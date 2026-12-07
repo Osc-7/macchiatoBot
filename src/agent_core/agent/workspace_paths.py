@@ -105,7 +105,7 @@ def merged_bash_write_root_paths(
                     os_user=os_user,
                     owner_dir_override=memory_owner_dir,
                 )
-                mem_paths.append(Path(mp["chat_history_db_path"]).parent.resolve())
+                mem_paths.append(Path(mp["owner_dir"]).resolve())
             except Exception:
                 pass
     seen: set[str] = set()
@@ -459,28 +459,6 @@ def is_bash_workspace_admin(
         if x and x.strip()
     }
     return mo in owners
-
-
-def resolve_bash_working_dir(
-    cmd_cfg: CommandToolsConfig,
-    user_id: str,
-    *,
-    source: str = "cli",
-    profile: Optional[Any] = None,
-    os_user: Optional[str] = None,
-) -> str:
-    """
-    解析 BashRuntime 应使用的初始 cwd。
-
-    开启隔离时，无论租户还是管理员都进入各自 canonical owner root；
-    未开启隔离时回落到 ``command_tools.base_dir``。
-    """
-    if cmd_cfg.workspace_isolation_enabled:
-        layout = ensure_workspace_owner_layout(
-            cmd_cfg, user_id, source=source, profile=profile, os_user=os_user
-        )
-        return layout["owner_dir"]
-    return (cmd_cfg.base_dir or ".").strip() or "."
 
 
 def build_bash_workspace_guard_init(

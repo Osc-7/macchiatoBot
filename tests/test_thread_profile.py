@@ -6,7 +6,6 @@ from system.automation.auth.models import AuthContext
 from system.automation.turn_profile import (
     build_thread_core_profile,
     build_turn_profile,
-    needs_profile_rebuild,
 )
 
 
@@ -26,7 +25,6 @@ def test_cli_and_feishu_share_core_profile_key():
     cli = build_turn_profile(_auth("cli"))
     feishu = build_turn_profile(_auth("feishu"))
     assert cli.core_profile_key == feishu.core_profile_key
-    assert not needs_profile_rebuild(cli, feishu)
     assert feishu.deny_tools_extra == cli.deny_tools_extra == frozenset()
     assert feishu.ask_user_route == "feishu-device"
 

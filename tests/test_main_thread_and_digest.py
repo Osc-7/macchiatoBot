@@ -283,7 +283,18 @@ async def test_thread_titler_skips_main_thread(tmp_path: Path) -> None:
         _commit_pair(store, main.thread_id, "帮我看看今天有什么重要安排？", "今天下午三点有组会。")
         fake_llm = SimpleNamespace(chat_with_tools=AsyncMock(return_value=SimpleNamespace(content="日程安排")))
         titler = ThreadTitler(
-            config=Config(llm={"api_key": "test", "model": "test"}),
+            config=Config(
+                llm={
+                    "active": "default",
+                    "providers": {
+                        "default": {
+                            "api_key": "test",
+                            "base_url": "https://api.openai.com/v1",
+                            "model": "test",
+                        }
+                    },
+                }
+            ),
             llm_client=fake_llm,
         )
         assert await titler.title_thread_now(store, main.thread_id) is None
@@ -360,7 +371,18 @@ async def test_topic_digest_worker_silent_incremental_defer_and_sweep(tmp_path: 
             content='{"worth_recording": true, "summary": "修复 KV cache 失效，吞吐升至 48 tok/s", "bullets": ["原因：动态 system prompt 破坏前缀命中", "改动：固定静态 prompt"]}'
         )
         fake_llm = SimpleNamespace(chat_with_tools=AsyncMock(return_value=llm_reply))
-        cfg = Config(llm={"api_key": "test", "model": "test"})
+        cfg = Config(
+            llm={
+                "active": "default",
+                "providers": {
+                    "default": {
+                        "api_key": "test",
+                        "base_url": "https://api.openai.com/v1",
+                        "model": "test",
+                    }
+                },
+            }
+        )
         cfg.memory.topic_digest_idle_seconds = 7200.0
         worker = TopicDigestWorker(config=cfg, llm_client=fake_llm)
 

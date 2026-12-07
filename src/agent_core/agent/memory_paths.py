@@ -73,7 +73,7 @@ def ensure_memory_owner_layout(
         os_user=os_user,
         owner_dir_override=owner_dir_override,
     )
-    owner = Path(paths["chat_history_db_path"]).parent
+    owner = Path(paths["owner_dir"])
     long_term = Path(paths["long_term_dir"])
     content = Path(paths["content_dir"])
     created_paths: List[str] = []
@@ -172,18 +172,14 @@ def resolve_memory_owner_paths(
     long_term_dir = owner_dir / "long_term"
     content_dir = owner_dir / "content"
     corpus_dir = owner_dir / "corpus"
-    chat_db_path = owner_dir / "chat_history.db"
     memory_md_path = long_term_dir / "MEMORY.md"
 
-    checkpoint_path = owner_dir / "checkpoint.json"
-
     return {
+        "owner_dir": str(owner_dir),
         "long_term_dir": str(long_term_dir),
         "content_dir": str(content_dir),
         "corpus_dir": str(corpus_dir),
-        "chat_history_db_path": str(chat_db_path),
         "memory_md_path": str(memory_md_path),
-        "checkpoint_path": str(checkpoint_path),
     }
 
 def get_kernel_shutdown_at_path(mem_cfg: MemoryConfig) -> str:

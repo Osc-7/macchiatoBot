@@ -38,20 +38,6 @@ def test_interrupted_turn_records_journal_and_drops_uncommitted_reply(tmp_path):
     ).status == "finished"
 
 
-def test_expired_worker_lease_interrupts_turn(tmp_path):
-    store = ThreadStore(str(tmp_path / "threads.db"), "owner-a")
-    thread = store.create_thread()
-    turn = store.enqueue_turn(thread.thread_id, TurnInput(text="worker"))
-    store.start_turn(thread.thread_id, turn.turn_id)
-    token = store.claim_lease(thread.thread_id, turn.turn_id, "worker-1", 30)
-    assert token.startswith(f"{turn.turn_id}:")
-
-    expired = store.expire_due_leases(now="2999-01-01T00:00:00+00:00")
-
-    assert [item.turn_id for item in expired] == [turn.turn_id]
-    assert store.events_after(thread.thread_id, 0)[-1].payload["reason"] == "lease_expired"
-
-
 def test_journal_replay_restores_tool_result_and_blocks_side_effect(tmp_path):
     from agent_core.thread.journal import finish_tool_journal, replay_finished_tool
     from agent_core.thread.turn_buffer import TurnBuffer

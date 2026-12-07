@@ -16,7 +16,6 @@ from system.automation.cron_thread_notify import resolve_principal_for_memory_ow
 from system.automation.endpoint import AgentEndpoint
 from system.automation.thread_coordinator import CommitPayload, ThreadCoordinator
 from system.automation.turn_profile import (
-    build_owner_context,
     build_thread_core_profile,
     build_turn_profile,
 )
@@ -108,10 +107,6 @@ def test_shuiyuan_users_provision_isolated_principals(
         assert cp.tool_template == "shuiyuan"
         assert cp.bash_workspace_admin is False
         assert cp.allow_workspace_switch is False
-
-        owner_ctx = build_owner_context(ctx_osc7, config=cfg, auth_store=auth)
-        assert owner_ctx.is_admin is False
-        assert owner_ctx.owner_ref == ctx_osc7.owner_ref
 
         # PermissionBroker recognizes Shuiyuan Principal turn as unattended even though source='principal'.
         assert PermissionBroker._is_unattended_source(

@@ -1,11 +1,8 @@
-"""Authoritative, immutable owner identity and path context."""
+"""Authoritative owner identity namespace normalization."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Literal, Optional, Tuple
-
-OwnerKind = Literal["principal", "space", "system"]
+from typing import Optional, Tuple
 
 
 def canonical_owner_namespace(
@@ -32,26 +29,3 @@ def canonical_owner_namespace(
     src = (source or "").strip() or "cli"
     uid = (user_id or "").strip() or "root"
     return src, uid
-
-
-@dataclass(frozen=True)
-class OwnerContext:
-    """Single source of truth for owner identity, role, and resolved local roots."""
-
-    owner_ref: str
-    owner_kind: OwnerKind = "principal"
-    role: str = "user"
-    is_admin: bool = False
-    os_user: str = ""
-    memory_dir: str = ""
-    workspace_dir: str = ""
-    acl_dir: str = ""
-    tmp_dir: str = ""
-
-    @property
-    def canonical_source(self) -> str:
-        if self.owner_kind == "space" or self.owner_ref.startswith("s_"):
-            return "space"
-        if self.owner_kind == "principal" or self.owner_ref.startswith("p_"):
-            return "principal"
-        return "system"

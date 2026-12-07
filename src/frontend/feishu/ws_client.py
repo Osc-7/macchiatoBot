@@ -19,9 +19,11 @@
 
 from __future__ import annotations
 import asyncio
+from collections import deque
 import logging
 import threading
-from typing import Any
+import time
+from typing import Any, Deque, Set, Tuple
 
 import lark_oapi as lark
 
@@ -53,9 +55,36 @@ from .ipc_bridge import (
     send_feishu_error_notice,
     try_handle_slash_command_via_ipc,
 )
-from .router import _is_duplicate_event  # 复用去重缓存
 from .reply_dispatch import send_feishu_agent_final_reply
 from .session_mapping import map_event_to_session
+
+# 简单的内存去重缓存：只保留最近若干条 event_id，带 TTL
+_DEDUP_CACHE_SIZE = 1024
+_DEDUP_TTL_SECONDS = 300  # 5 分钟
+_dedup_events: Deque[Tuple[str, float]] = deque()
+_dedup_index: Set[str] = set()
+
+
+def _is_duplicate_event(event_key: str) -> bool:
+    """基于 event_key（优先 event_id，其次 message_id）做幂等去重。"""
+    if not event_key:
+        return False
+    now = time.time()
+    while _dedup_events:
+        key, ts = _dedup_events[0]
+        if now - ts > _DEDUP_TTL_SECONDS:
+            _dedup_events.popleft()
+            _dedup_index.discard(key)
+        else:
+            break
+    if event_key in _dedup_index:
+        return True
+    _dedup_events.append((event_key, now))
+    _dedup_index.add(event_key)
+    if len(_dedup_events) > _DEDUP_CACHE_SIZE:
+        old_key, _ = _dedup_events.popleft()
+        _dedup_index.discard(old_key)
+    return False
 from .ask_user_card import (
     ASK_CUSTOM,
     ASK_PICK,

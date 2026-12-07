@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 
-from agent_core.memory.types import MemoryEntry, SessionSummary
+from agent_core.memory.types import MemoryEntry
 from agent_core.memory.working_memory import (
     WorkingMemory,
     estimate_messages_tokens,
@@ -57,27 +57,6 @@ class TestWorkingMemory:
         assert wm.context is ctx
         assert wm.running_summary is None
 
-    def test_should_compress_below(self):
-        ctx = ConversationContext()
-        wm = WorkingMemory(ctx, max_tokens=10000)
-        ctx.add_user_message("短消息")
-        assert not wm.should_compress()
-
-    def test_should_compress_above(self):
-        ctx = ConversationContext()
-        wm = WorkingMemory(ctx, max_tokens=50)
-        for i in range(10):
-            ctx.add_user_message(f"这是一条比较长的消息，用来测试阈值 {i}")
-            ctx.add_assistant_message(content=f"收到消息 {i}，让我处理一下")
-        assert wm.should_compress()
-
-    def test_should_compress_with_actual_tokens(self):
-        ctx = ConversationContext()
-        wm = WorkingMemory(ctx, max_tokens=10000)
-        ctx.add_user_message("短消息")
-        assert not wm.should_compress(actual_tokens=5000)
-        assert wm.should_compress(actual_tokens=10000)
-
     def test_get_current_tokens(self):
         ctx = ConversationContext()
         wm = WorkingMemory(ctx)
@@ -91,40 +70,6 @@ class TestWorkingMemory:
         assert wm.running_summary is None
         wm.running_summary = "测试摘要"
         assert wm.running_summary == "测试摘要"
-
-
-class TestSessionSummary:
-    def test_to_dict_and_back(self):
-        s = SessionSummary(
-            session_id="sess-123",
-            time_start="2026-02-22T10:00:00",
-            time_end="2026-02-22T11:00:00",
-            summary="讨论了明天的日程",
-            decisions=["下午3点开会"],
-            tags=["日程", "会议"],
-            turn_count=5,
-        )
-        d = s.to_dict()
-        s2 = SessionSummary.from_dict(d)
-        assert s2.session_id == s.session_id
-        assert s2.summary == s.summary
-        assert s2.decisions == s.decisions
-        assert s2.turn_count == 5
-
-    def test_to_markdown(self):
-        s = SessionSummary(
-            session_id="sess-123",
-            time_start="2026-02-22T10:00:00",
-            time_end="2026-02-22T11:00:00",
-            summary="讨论了项目计划",
-            decisions=["采用方案A"],
-            open_questions=["预算待确认"],
-        )
-        md = s.to_markdown()
-        assert "sess-123" in md
-        assert "讨论了项目计划" in md
-        assert "采用方案A" in md
-        assert "预算待确认" in md
 
 
 class TestMemoryEntry:

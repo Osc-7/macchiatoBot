@@ -44,7 +44,6 @@ from agent_core.mcp.pool import SharedMCPPool
 from agent_core.thread.maintenance import merge_principal_threads
 from agent_core.thread.store import ThreadStore
 from macchiato_bot_cli.thread_admin import main_thread_admin
-from system.automation.auth.cleanup import cleanup_principals_db
 from system.automation.auth.store import AuthStore
 from system.multi_agent.registry import memory_namespace_key
 from system.tools.subagent_tools import ReplyToMessageTool, SendMessageToAgentTool
@@ -421,100 +420,8 @@ async def test_shared_mcp_pool_release_waits_for_inflight_call_and_prunes_lock()
 
 
 # ---------------------------------------------------------------------------
-# 6. Cleanup & Importer & thread_admin hardening
+# 6. Importer & thread_admin hardening
 # ---------------------------------------------------------------------------
-
-
-def test_cleanup_hardening_backups_transitive_admin_active_threads_and_codes(
-    tmp_path: Path,
-) -> None:
-    db_path = tmp_path / "principals.db"
-    auth = AuthStore(str(db_path))
-
-    # Normal users cli:2 and feishu:u42 MUST NOT be dropped by default
-    p_cli2 = auth.ensure_principal(
-        display_name="cli:2", memory_dir=str(tmp_path / "c2"), legacy_key="cli:2"
-    )
-    p_u42 = auth.ensure_principal(
-        display_name="feishu:u42", memory_dir=str(tmp_path / "u42"), legacy_key="feishu:u42"
-    )
-
-    # Transitive admin merge chain: A(admin) -> B(merged) -> C(user)
-    p_a = auth.ensure_principal(
-        display_name="a", memory_dir=str(tmp_path / "a"), role="admin", legacy_key="cli:a"
-    )
-    p_b = auth.ensure_principal(
-        display_name="b", memory_dir=str(tmp_path / "b"), role="user", legacy_key="cli:b"
-    )
-    p_c = auth.ensure_principal(
-        display_name="c", memory_dir=str(tmp_path / "c"), role="user", legacy_key="cli:c"
-    )
-    with auth._write() as cur:
-        cur.execute(
-            "UPDATE principals SET status='merged', merged_into=? WHERE principal_id=?",
-            (p_b.principal_id, p_a.principal_id),
-        )
-        cur.execute(
-            "UPDATE principals SET status='merged', merged_into=? WHERE principal_id=?",
-            (p_c.principal_id, p_b.principal_id),
-        )
-
-    # Noise principal with a pending binding_code
-    noise = auth.ensure_principal(
-        display_name="noise", memory_dir=str(tmp_path / "n"), legacy_key="subagent:1"
-    )
-    auth.issue_binding_code(noise.principal_id, channel_id="feishu")
-
-    # Feishu group wrongly stored as Principal, AND Space already exists with active_threads row!
-    grp_mem = tmp_path / "grp_old"
-    grp_mem.mkdir()
-    space_mem = tmp_path / "grp_space"
-    space_mem.mkdir()
-    existing_space = auth.ensure_space(
-        channel_id="feishu", external_id="oc_dup", memory_dir=str(space_mem)
-    )
-    auth.set_active_thread(existing_space.space_id, "t_space_existing")
-
-    grp_p = auth.ensure_principal(
-        display_name="feishu:oc_dup",
-        memory_dir=str(grp_mem),
-        legacy_key="feishu:oc_dup",
-    )
-    auth.set_active_thread(grp_p.principal_id, "t_old_grp")
-    auth.issue_binding_code(grp_p.principal_id, channel_id="feishu")
-
-    tstore = ThreadStore(str(grp_mem / "threads.db"), grp_p.principal_id)
-    th = tstore.create_thread(title="migrated group")
-    tstore.close()
-    auth.close()
-
-    report = cleanup_principals_db(db_path, apply=True)
-    assert (p_c.principal_id, "cli:c") in report.promoted_admins
-    assert not any(pid in {p_cli2.principal_id, p_u42.principal_id} for pid, _ in report.removed_principals)
-
-    # Verify threads.db backup created and thread merged into existing Space's memory_dir
-    backups = list(grp_mem.glob("threads.db.bak.*"))
-    assert len(backups) == 1
-    sstore = ThreadStore(str(space_mem / "threads.db"), existing_space.space_id)
-    assert sstore.get_thread(th.thread_id) is not None
-    sstore.close()
-
-    check = AuthStore(str(db_path))
-    try:
-        assert check.get_principal(p_cli2.principal_id) is not None
-        assert check.get_principal(p_u42.principal_id) is not None
-        c_row = check.get_principal(p_c.principal_id)
-        assert c_row is not None and c_row.role == "admin"
-        assert check.get_active_thread(existing_space.space_id) == "t_space_existing"
-        assert check.get_active_thread(grp_p.principal_id) is None
-        # No dangling binding_codes left for noise or converted group principal
-        leftover_codes = check._conn.execute(
-            "SELECT COUNT(*) FROM binding_codes WHERE principal_id IN (?, ?)",
-            (noise.principal_id, grp_p.principal_id),
-        ).fetchone()[0]
-        assert leftover_codes == 0
-    finally:
-        check.close()
 
 
 def test_merge_principal_threads_same_db_collision_and_cli_merge_guards(

@@ -1,11 +1,8 @@
 """Agent Core 抽象接口导出。"""
 
 from .commands import (
-    ExpireSessionCommand,
     InjectMessageCommand,
     RESERVED_METADATA_KEYS,
-    RunTurnCommand,
-    merge_run_metadata,
 )
 from .events import CoreEvent
 from .models import AgentHooks, AgentRunInput, AgentRunResult, AgentSessionState
@@ -18,9 +15,6 @@ __all__ = [
     "AgentRunInput",
     "AgentRunResult",
     "AgentSessionState",
-    "RunTurnCommand",
     "InjectMessageCommand",
-    "ExpireSessionCommand",
     "RESERVED_METADATA_KEYS",
-    "merge_run_metadata",
 ]

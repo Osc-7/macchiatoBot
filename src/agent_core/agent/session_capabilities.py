@@ -135,7 +135,7 @@ def resolve_session_capabilities(
                 os_user=os_user,
                 owner_dir_override=memory_owner_dir,
             )
-            memory_root = Path(mem_paths["chat_history_db_path"]).parent.resolve()
+            memory_root = Path(mem_paths["owner_dir"]).resolve()
             readable_roots.append(memory_root)
             writable_roots.append(memory_root)
         except Exception:

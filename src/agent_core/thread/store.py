@@ -333,52 +333,6 @@ class ThreadStore:
                 )
         return self.get_thread(thread_id)  # type: ignore[return-value]
 
-    def open_child_thread(
-        self,
-        *,
-        parent_thread_id: str,
-        kind: str = "job",
-        legacy_key: str,
-        title: str | None = None,
-        meta: dict[str, Any] | None = None,
-    ) -> ThreadMeta:
-        """Idempotently open a child Thread (subagent/job/cron) under ``parent_thread_id``."""
-        legacy = str(legacy_key or "").strip()
-        now = _now()
-        meta_blob = _json(dict(meta or {}))
-        with self._write() as cur:
-            if legacy:
-                row = cur.execute(
-                    "SELECT * FROM threads WHERE legacy_session_id=? AND owner_ref=?",
-                    (legacy, self.owner_ref),
-                ).fetchone()
-                if row is not None:
-                    return self._thread(row)
-            thread_id = f"t_{uuid.uuid4().hex}"
-            cur.execute(
-                """
-                INSERT INTO threads(
-                    thread_id, owner_ref, kind, title, status, head_seq,
-                    meta_json, created_at, updated_at, parent_thread_id, legacy_session_id
-                ) VALUES (?, ?, ?, ?, 'open', 0, ?, ?, ?, ?, ?)
-                """,
-                (
-                    thread_id,
-                    self.owner_ref,
-                    kind,
-                    (title or legacy or kind).strip() or kind,
-                    meta_blob,
-                    now,
-                    now,
-                    parent_thread_id,
-                    legacy or None,
-                ),
-            )
-            created_row = cur.execute(
-                "SELECT * FROM threads WHERE thread_id=?", (thread_id,)
-            ).fetchone()
-            return self._thread(created_row)
-
     def update_thread_meta(
         self,
         thread_id: str,
@@ -1251,19 +1205,6 @@ class ThreadStore:
                 pass
             cur.close()
 
-    def latest_checkpoint(self, thread_id: str) -> ThreadCheckpoint | None:
-        if self.get_thread(thread_id) is None:
-            raise KeyError(f"thread 不存在: {thread_id}")
-        with self._read() as cur:
-            cur.execute(
-                "SELECT payload FROM checkpoints WHERE thread_id=? ORDER BY upto_seq DESC LIMIT 1",
-                (thread_id,),
-            )
-            row = cur.fetchone()
-        if row is None:
-            return None
-        return self._checkpoint(json.loads(row["payload"]))
-
     def events_after(self, thread_id: str, seq: int) -> list[ThreadEvent]:
         if self.get_thread(thread_id) is None:
             raise KeyError(f"thread 不存在: {thread_id}")
@@ -1811,129 +1752,6 @@ class ThreadStore:
             )
             events = [self._event(row) for row in cur.fetchall()]
         return list(reversed(events)) if direction == "before" else events
-
-    def list_journal(self, thread_id: str, turn_id: int) -> list[JournalEntry]:
-        if self.get_thread(thread_id) is None:
-            raise KeyError(f"thread 不存在: {thread_id}")
-        with self._read() as cur:
-            cur.execute(
-                "SELECT * FROM tool_journal WHERE thread_id=? AND turn_id=? ORDER BY call_index",
-                (thread_id, int(turn_id)),
-            )
-            return [self._journal(row) for row in cur.fetchall()]
-
-    def claim_lease(
-        self, thread_id: str, turn_id: int, owner: str, ttl_seconds: float
-    ) -> str:
-        lease_owner = str(owner or "").strip()
-        if not lease_owner:
-            raise ValueError("lease owner 不能为空")
-        expires = (
-            datetime.now(timezone.utc) + timedelta(seconds=float(ttl_seconds))
-        ).isoformat()
-        with self._write() as cur:
-            thread = self._thread_for_cursor(cur, thread_id)
-            row = cur.execute(
-                "SELECT status, base_seq FROM turns WHERE thread_id=? AND turn_id=?",
-                (thread_id, int(turn_id)),
-            ).fetchone()
-            if row is None or row["status"] != "running":
-                raise ThreadConflict("只有 running turn 可以获取 lease")
-            cur.execute(
-                "UPDATE turns SET lease_owner=?, lease_expires_at=? WHERE thread_id=? AND turn_id=?",
-                (lease_owner, expires, thread_id, int(turn_id)),
-            )
-            base_seq = int(row["base_seq"] or thread.head_seq)
-        return f"{int(turn_id)}:{base_seq}"
-
-    def renew_lease(
-        self, thread_id: str, turn_id: int, owner: str, ttl_seconds: float
-    ) -> str:
-        expires = (
-            datetime.now(timezone.utc) + timedelta(seconds=float(ttl_seconds))
-        ).isoformat()
-        with self._write() as cur:
-            self._thread_for_cursor(cur, thread_id)
-            row = cur.execute(
-                "SELECT status, base_seq, lease_owner FROM turns WHERE thread_id=? AND turn_id=?",
-                (thread_id, int(turn_id)),
-            ).fetchone()
-            if row is None or row["lease_owner"] != owner or row["status"] != "running":
-                raise ThreadConflict("lease 不属于该 worker 或 turn 已结束")
-            cur.execute(
-                "UPDATE turns SET lease_expires_at=? WHERE thread_id=? AND turn_id=?",
-                (expires, thread_id, int(turn_id)),
-            )
-            return f"{int(turn_id)}:{int(row['base_seq'] or 0)}"
-
-    def expire_due_leases(self, *, now: str | None = None) -> list[TurnRecord]:
-        current = now or _now()
-        expired: list[TurnRecord] = []
-        with self._write() as cur:
-            cur.execute(
-                """
-                SELECT * FROM turns
-                WHERE status='running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
-                  AND thread_id IN (SELECT thread_id FROM threads WHERE owner_ref=?)
-                """,
-                (current, self.owner_ref),
-            )
-            rows = cur.fetchall()
-            for row in rows:
-                record = self._turn(row)
-                thread = self._thread_for_cursor(cur, record.thread_id)
-                head = thread.head_seq + 1
-                self._insert_event(
-                    cur,
-                    record.thread_id,
-                    head,
-                    record.turn_id,
-                    NewEvent(
-                        kind="user_input",
-                        role="user",
-                        text=record.input.text,
-                        payload={
-                            "text": record.input.text,
-                            "content_refs": record.input.content_refs,
-                        },
-                        channel_id=record.channel_id,
-                        endpoint_id=record.endpoint_id,
-                        author_ref=record.author_ref,
-                    ),
-                    current,
-                )
-                head += 1
-                finished_tools, unknown_tools = self._journal_names(
-                    cur, record.thread_id, record.turn_id
-                )
-                self._insert_event(
-                    cur,
-                    record.thread_id,
-                    head,
-                    record.turn_id,
-                    NewEvent(
-                        kind="turn_interrupted",
-                        role="system",
-                        text="worker lease 已过期",
-                        payload={
-                            "turn_id": record.turn_id,
-                            "reason": "lease_expired",
-                            "finished_tools": finished_tools,
-                            "unknown_tools": unknown_tools,
-                        },
-                    ),
-                    current,
-                )
-                cur.execute(
-                    "UPDATE turns SET status='interrupted', error=?, finished_at=? WHERE thread_id=? AND turn_id=?",
-                    ("lease expired", current, record.thread_id, record.turn_id),
-                )
-                cur.execute(
-                    "UPDATE threads SET head_seq=?, updated_at=? WHERE thread_id=?",
-                    (head, current, record.thread_id),
-                )
-                expired.append(replace(record, status="interrupted", error="lease expired"))
-        return expired
 
     @staticmethod
     def _journal_names(

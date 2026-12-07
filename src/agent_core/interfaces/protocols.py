@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from agent_core.memory import SessionSummary
-
 from .models import AgentHooks, AgentRunInput, AgentRunResult, AgentSessionState
 
 
@@ -17,10 +15,6 @@ class CoreSession(Protocol):
         agent_input: AgentRunInput,
         hooks: AgentHooks | None = None,
     ) -> AgentRunResult: ...
-
-    async def finalize_session(self) -> SessionSummary | None: ...
-
-    def reset_session(self) -> None: ...
 
     async def close(self) -> None: ...
 

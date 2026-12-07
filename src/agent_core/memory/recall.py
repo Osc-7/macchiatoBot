@@ -124,16 +124,6 @@ class RecallResult:
     def is_empty(self) -> bool:
         return not self.hits
 
-    @property
-    def long_term(self) -> list:
-        """兼容旧测试/调用方。"""
-        return []
-
-    @property
-    def content(self) -> list:
-        """兼容旧测试/调用方。"""
-        return [(h.get("path", ""), h.get("snippet", "")) for h in self.hits]
-
     def filter_unseen(self, seen_keys: Iterable[str]) -> "RecallResult":
         """Return a new ``RecallResult`` keeping only hits not yet in ``seen_keys``."""
         seen = set(seen_keys)

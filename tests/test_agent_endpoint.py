@@ -52,7 +52,8 @@ def _world(tmp_path):
 
 def test_feishu_hello_allows_missing_channel_token(tmp_path):
     auth, endpoint, _calls, _stores = _world(tmp_path)
-    auth.clear_channel_token("feishu")
+    with auth._write() as cur:
+        cur.execute("DELETE FROM channel_credentials WHERE channel_id=?", ("feishu",))
     session = endpoint.hello(ChannelHello(channel_id="feishu", channel_token=None))
     assert session.channel_id == "feishu"
     with pytest.raises(Exception, match="channel token"):

@@ -955,23 +955,6 @@ class AutomationCoreGateway:
         await self.expire_session(reason=reason, session_id=sid)
         return True
 
-    async def finalize_session(self):
-        entry = self._kernel_scheduler.core_pool.get_entry(self._active_session_id)
-        if entry is not None:
-            fn = getattr(entry.agent, "finalize_session", None)
-            if callable(fn):
-                maybe = fn()
-                return await maybe if inspect.isawaitable(maybe) else maybe
-        return None
-
-    async def reset_session(self) -> None:
-        entry = self._kernel_scheduler.core_pool.get_entry(self._active_session_id)
-        if entry is not None:
-            fn = getattr(entry.agent, "reset_session", None)
-            if callable(fn):
-                fn()
-        await self.mark_activity(self._active_session_id)
-
     async def clear_context_for_session(self, session_id: str) -> None:
         entry = self._kernel_scheduler.core_pool.get_entry(session_id)
         if entry is not None:

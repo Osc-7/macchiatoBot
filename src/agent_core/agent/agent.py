@@ -30,7 +30,6 @@ from agent_core.memory import (
     MemoryCorpus,
     RecallPolicy,
     RecallResult,
-    SessionSummary,
     WorkingMemory,
 )
 from agent_core.orchestrator import ToolSnapshot, ToolWorkingSetManager
@@ -261,10 +260,8 @@ class AgentCore:
         self._current_turn_id = 0
         # 会话起始时间
         self._session_start_time = datetime.now(dt_timezone.utc).isoformat()
-        # 会话 ID（用于 ChatHistoryDB 写入分组）
+        # 会话 ID
         self._session_id = new_session_id()
-        # ChatHistoryDB 最后同步到的消息 ID（用于跨终端增量同步）
-        self._last_history_id: int = 0
         # CoreProfile — Kernel 注入的权限配置；None 表示无限制（向后兼容）
         self._core_profile: Optional[Any] = core_profile
         # 会话内 Agent 工作目标（复杂多步骤任务的结构化计划）
@@ -2837,50 +2834,6 @@ class AgentCore:
             turn_id=self._current_turn_id,
         )
 
-    async def finalize_session(self) -> Optional[SessionSummary]:
-        """
-        会话结束时调用：总结会话并写入 recent_topic，不再使用 ShortTermMemory。
-
-        Returns:
-            生成的 SessionSummary，若记忆系统未启用或会话为空则返回 None
-        """
-        if not self._memory_enabled or self._current_turn_id == 0:
-            return None
-
-        summary_data = await self._working_memory.summarize_session(
-            self._summary_llm_client
-        )
-        now_str = datetime.now(dt_timezone.utc).isoformat()
-
-        session_summary = SessionSummary(
-            session_id=self._session_id,
-            time_start=self._session_start_time,
-            time_end=now_str,
-            summary=summary_data.get("summary", ""),
-            decisions=summary_data.get("decisions", []),
-            open_questions=summary_data.get("open_questions", []),
-            referenced_files=summary_data.get("referenced_files", []),
-            tags=summary_data.get("tags", []),
-            turn_count=self._current_turn_id,
-            token_usage=dict(self._token_usage),
-        )
-
-        # 将本次会话摘要写入 recent_topic（替代旧的 ShortTermMemory → distill 流程）
-        owner_id: Optional[str] = None
-        if self._source == "shuiyuan":
-            owner_id = self._user_id
-        ltm = self._require_long_term_memory()
-        ltm.add_recent_topic(
-            summary=session_summary.summary,
-            session_id=self._session_id,
-            tags=session_summary.tags,
-            owner_id=owner_id,
-            defer_qmd=True,
-        )
-        ltm.embed_async()
-
-        return session_summary
-
     async def run_loop_kill(self):  # type: ignore[return]
         """
         Kill 专用 async generator。
@@ -2924,26 +2877,7 @@ class AgentCore:
         self._last_recall_result = RecallResult()
         self._seen_recall_keys.clear()
         self._pending_multimodal_items.clear()
-        self._last_history_id = 0
         self.reset_token_usage()
-        self._working_memory = WorkingMemory(
-            context=self._context,
-            max_tokens=self._config.memory.max_working_tokens,
-        )
-
-    def reset_session(self) -> None:
-        """
-        重置会话状态（用于 session 切分）：清空对话上下文，生成新的 session_id。
-        调用方应先调用 finalize_session()，再调用此方法。
-        """
-        self._context.clear()
-        self._session_id = new_session_id()
-        self._last_history_id = 0
-        self._session_start_time = datetime.now(dt_timezone.utc).isoformat()
-        self._current_turn_id = 0
-        self._seen_recall_keys.clear()
-        self.reset_token_usage()
-        # 清空工作记忆
         self._working_memory = WorkingMemory(
             context=self._context,
             max_tokens=self._config.memory.max_working_tokens,
@@ -3105,7 +3039,7 @@ class AgentCore:
                             owner_dir_override=self._memory_owner_dir,
                         )
                         ch_paths.append(
-                            Path(mp0["chat_history_db_path"]).parent.resolve()
+                            Path(mp0["owner_dir"]).resolve()
                         )
                     chown_tree_to_user(ch_paths, posix_run_as)
 
@@ -3122,7 +3056,7 @@ class AgentCore:
                     owner_dir_override=self._memory_owner_dir,
                 )
                 mem_lt = mp["long_term_dir"]
-                mem_owner_dir = str(Path(mp["chat_history_db_path"]).parent)
+                mem_owner_dir = str(Path(mp["owner_dir"]))
             if ws_restricted:
                 guard_init = build_bash_workspace_guard_init(
                     str(Path(bash_cwd).resolve()),

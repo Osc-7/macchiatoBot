@@ -278,9 +278,12 @@ def test_journal_large_result_offloads_to_blob_and_replays(tmp_path):
         agent,
         ToolResult(success=True, message="done", data={"content": big_text}),
     )
-    entries = store.list_journal(thread.thread_id, 1)
-    assert len(entries) == 1
-    assert str(entries[0].result_ref or "").startswith("file:journal_blobs/")
+    rows = store._get_conn().execute(
+        "SELECT result_ref FROM tool_journal WHERE thread_id=? AND turn_id=1 ORDER BY call_index",
+        (thread.thread_id,),
+    ).fetchall()
+    assert len(rows) == 1
+    assert str(rows[0]["result_ref"] or "").startswith("file:journal_blobs/")
 
     # 重放同一个 call_index=0 应完整还原大结果
     agent._thread_tool_seq = 0
@@ -289,28 +292,6 @@ def test_journal_large_result_offloads_to_blob_and_replays(tmp_path):
     assert replayed.success is True
     assert replayed.data["content"] == big_text
     assert replayed.metadata.get("journal_replay") is True
-    store.close()
-
-
-def test_commit_rejects_expired_lease(tmp_path):
-    store = ThreadStore(str(tmp_path / "threads.db"), "owner-a")
-    thread = store.create_thread()
-    turn = store.enqueue_turn(thread.thread_id, TurnInput(text="work"))
-    base_seq = store.start_turn(thread.thread_id, turn.turn_id)
-    store.claim_lease(thread.thread_id, turn.turn_id, "worker-1", ttl_seconds=-10)
-    with pytest.raises(ThreadConflict, match="lease"):
-        store.commit_turn(
-            thread.thread_id,
-            turn.turn_id,
-            base_seq=base_seq,
-            events=[NewEvent(kind="user_input", role="user", text="work")],
-            checkpoint=ThreadCheckpoint(thread_id=thread.thread_id),
-            lease_owner="worker-1",
-        )
-    expired = store.expire_due_leases()
-    assert len(expired) == 1
-    tail = store.events_after(thread.thread_id, 0)
-    assert [e.kind for e in tail] == ["user_input", "turn_interrupted"]
     store.close()
 
 

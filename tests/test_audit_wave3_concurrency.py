@@ -101,31 +101,24 @@ def test_wave3_thread_store_search_lease_mark_turn_and_archived_pending(
         th = s1.create_thread(title="t")
         turn = s1.enqueue_turn(th.thread_id, TurnInput(text="hello"))
         base = s1.start_turn(th.thread_id, turn.turn_id)
-        s1.claim_lease(th.thread_id, turn.turn_id, "worker-A", ttl_seconds=60)
 
-        # Wrong owner cannot renew lease
+        # Wrong owner cannot commit another owner's thread
         with pytest.raises(KeyError):
-            s2.renew_lease(th.thread_id, turn.turn_id, "worker-A", ttl_seconds=60)
-
-        # Unleased caller (lease_owner=None) cannot commit a leased turn
-        with pytest.raises(ThreadConflict, match="lease"):
-            s1.commit_turn(
+            s2.commit_turn(
                 th.thread_id,
                 turn.turn_id,
                 base_seq=base,
                 events=[NewEvent(kind="user_input", role="user", text="hello")],
                 checkpoint=ThreadCheckpoint(thread_id=th.thread_id),
-                lease_owner=None,
             )
 
-        # Correct lease_owner commits
+        # Owner commits cleanly
         head = s1.commit_turn(
             th.thread_id,
             turn.turn_id,
             base_seq=base,
             events=[NewEvent(kind="user_input", role="user", text="hello world")],
             checkpoint=ThreadCheckpoint(thread_id=th.thread_id),
-            lease_owner="worker-A",
         )
         assert head == 1
 

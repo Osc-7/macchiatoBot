@@ -12,7 +12,6 @@ from agent_core.bash_os_user import (
     reconcile_admin_linux_users,
     reconcile_admin_sudo_group,
     resolve_os_user_home,
-    resolve_bash_run_as_user,
 )
 from agent_core.config import CommandToolsConfig, ProviderEntry
 from agent_core.kernel_interface.profile import CoreProfile
@@ -45,97 +44,6 @@ def test_resolve_os_user_home_uses_configured_base(tmp_path) -> None:
     )
     home = resolve_os_user_home(cfg, "m_cli_alice")
     assert home == (tmp_path / "homes" / "m_cli_alice").resolve()
-
-
-def test_resolve_bash_run_as_user_disabled() -> None:
-    cfg = CommandToolsConfig(bash_os_user_enabled=False)
-    u, reason = resolve_bash_run_as_user(
-        cfg, source="cli", user_id="x", ws_restricted=True, profile=None
-    )
-    assert u is None
-    assert reason == "os_user_disabled"
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="runuser path Linux-only")
-def test_resolve_bash_run_as_user_tenant_when_enabled() -> None:
-    cfg = CommandToolsConfig(
-        bash_os_user_enabled=True,
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=[],
-    )
-    u, reason = resolve_bash_run_as_user(
-        cfg, source="cli", user_id="bob", ws_restricted=True, profile=None
-    )
-    if reason == "runuser_missing":
-        pytest.skip("no /sbin/runuser in environment")
-    assert reason == "ok"
-    assert u is not None
-    assert u.startswith("m_")
-
-
-def test_resolve_bash_run_as_user_admin_uses_logic_user() -> None:
-    cfg = CommandToolsConfig(
-        bash_os_user_enabled=True,
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=["cli:root"],
-    )
-    u, reason = resolve_bash_run_as_user(
-        cfg,
-        source="cli",
-        user_id="root",
-        ws_restricted=False,
-        profile=None,
-    )
-    if not sys.platform.startswith("linux"):
-        assert u is None
-        return
-    if reason == "runuser_missing":
-        pytest.skip("no /sbin/runuser in environment")
-    assert reason == "ok"
-    assert u == "m_cli_root"
-
-
-def test_resolve_bash_run_as_user_admin_needs_no_legacy_mapping() -> None:
-    from agent_core.bash_os_user import runuser_available
-
-    if not sys.platform.startswith("linux") or not runuser_available("/sbin/runuser"):
-        pytest.skip("need Linux with runuser")
-    cfg = CommandToolsConfig(
-        bash_os_user_enabled=True,
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=["cli:root"],
-    )
-    u, reason = resolve_bash_run_as_user(
-        cfg,
-        source="cli",
-        user_id="root",
-        ws_restricted=False,
-        profile=None,
-    )
-    assert u == "m_cli_root"
-    assert reason == "ok"
-
-
-def test_resolve_bash_run_as_user_profile_admin() -> None:
-    cfg = CommandToolsConfig(
-        bash_os_user_enabled=True,
-        workspace_isolation_enabled=True,
-        workspace_admin_memory_owners=[],
-    )
-    u, reason = resolve_bash_run_as_user(
-        cfg,
-        source="cli",
-        user_id="alice",
-        ws_restricted=True,
-        profile=CoreProfile(bash_workspace_admin=True),
-    )
-    if not sys.platform.startswith("linux"):
-        assert u is None
-        return
-    if reason == "runuser_missing":
-        pytest.skip("no /sbin/runuser in environment")
-    assert reason == "ok"
-    assert u == "m_cli_alice"
 
 
 def test_reconcile_admin_sudo_group(monkeypatch) -> None:
@@ -279,111 +187,6 @@ def test_reconcile_admin_sudo_follows_principal_os_user(tmp_path, monkeypatch) -
     )
 
 
-def test_migrate_principal_os_user_renames_channel_account(tmp_path, monkeypatch) -> None:
-    from agent_core.bash_os_user import (
-        canonical_principal_os_user,
-        migrate_principal_os_identities,
-    )
-    from system.automation.auth.store import AuthStore
-
-    auth_db = tmp_path / "principals.db"
-    store = AuthStore(str(auth_db))
-    principal = store.ensure_principal(
-        display_name="owner",
-        memory_dir=str(tmp_path / "mem"),
-        os_user="m_feishu_old",
-        legacy_key="feishu:ou_old",
-    )
-    store.close()
-    canonical = canonical_principal_os_user(principal.principal_id)
-    monkeypatch.setenv("MACCHIATO_AUTH_DB", str(auth_db))
-    monkeypatch.setenv("MACCHIATO_MIGRATE_PRINCIPAL_OS", "1")
-    monkeypatch.setattr("agent_core.bash_os_user.os.geteuid", lambda: 0)
-
-    users = {"m_feishu_old"}
-
-    def getpwnam(name: str):
-        if name not in users:
-            raise KeyError(name)
-        return SimpleNamespace(pw_uid=4, pw_gid=4, pw_dir=f"/home/{name}", pw_name=name)
-
-    calls: list[list[str]] = []
-
-    def run(args, capture_output, text, timeout):
-        calls.append(list(args))
-        if list(args[:2]) == ["usermod", "-l"]:
-            users.discard(args[3])
-            users.add(args[2])
-        return SimpleNamespace(returncode=0, stderr="", stdout="")
-
-    monkeypatch.setattr("agent_core.bash_os_user.pwd.getpwnam", getpwnam)
-    monkeypatch.setattr(
-        "agent_core.bash_os_user.grp.getgrgid",
-        lambda gid: SimpleNamespace(gr_name="m_feishu_old", gr_gid=gid),
-    )
-    monkeypatch.setattr("agent_core.bash_os_user.subprocess.run", run)
-
-    migrate_principal_os_identities(
-        CommandToolsConfig(
-            bash_os_user_enabled=True,
-            bash_os_user_home_base_dir=str(tmp_path / "homes"),
-        )
-    )
-
-    assert ["usermod", "-l", canonical, "m_feishu_old"] in calls
-    checked = AuthStore(str(auth_db))
-    saved = checked.get_principal(principal.principal_id)
-    checked.close()
-    assert saved is not None
-    assert saved.os_user == canonical
-
-
-def test_migrate_keeps_os_user_when_rename_fails(tmp_path, monkeypatch) -> None:
-    from agent_core.bash_os_user import migrate_principal_os_identities
-    from system.automation.auth.store import AuthStore
-
-    auth_db = tmp_path / "principals.db"
-    store = AuthStore(str(auth_db))
-    principal = store.ensure_principal(
-        display_name="owner",
-        memory_dir=str(tmp_path / "mem"),
-        os_user="m_feishu_old",
-        legacy_key="feishu:ou_old",
-    )
-    store.close()
-    monkeypatch.setenv("MACCHIATO_AUTH_DB", str(auth_db))
-    monkeypatch.setenv("MACCHIATO_MIGRATE_PRINCIPAL_OS", "1")
-    monkeypatch.setattr("agent_core.bash_os_user.os.geteuid", lambda: 0)
-
-    def getpwnam(name: str):
-        if name != "m_feishu_old":
-            raise KeyError(name)
-        return SimpleNamespace(pw_uid=4, pw_gid=4, pw_dir=f"/home/{name}", pw_name=name)
-
-    def run(args, capture_output, text, timeout):
-        return SimpleNamespace(returncode=1, stderr="busy", stdout="")
-
-    monkeypatch.setattr("agent_core.bash_os_user.pwd.getpwnam", getpwnam)
-    monkeypatch.setattr(
-        "agent_core.bash_os_user.grp.getgrgid",
-        lambda gid: SimpleNamespace(gr_name="m_feishu_old", gr_gid=gid),
-    )
-    monkeypatch.setattr("agent_core.bash_os_user.subprocess.run", run)
-
-    migrate_principal_os_identities(
-        CommandToolsConfig(
-            bash_os_user_enabled=True,
-            bash_os_user_home_base_dir=str(tmp_path / "homes"),
-        )
-    )
-
-    checked = AuthStore(str(auth_db))
-    saved = checked.get_principal(principal.principal_id)
-    checked.close()
-    assert saved is not None
-    assert saved.os_user == "m_feishu_old"
-
-
 def test_demoted_admin_principal_retires_sudo(tmp_path, monkeypatch) -> None:
     from agent_core.bash_os_user import _admin_sudo_subjects
     from system.automation.auth.store import AuthStore
@@ -469,4 +272,4 @@ def test_memory_and_workspace_paths_align_for_explicit_os_user(tmp_path) -> None
         cfg.memory, "p_abc", config=cfg, source="thread", os_user="m_p_custom"
     )
     assert ws_dir == str((tmp_path / "homes" / "m_p_custom").resolve())
-    assert mem_paths["chat_history_db_path"].startswith(ws_dir)
+    assert mem_paths["owner_dir"].startswith(ws_dir)

@@ -225,20 +225,11 @@ def append_workspace_switch_notice(
         except Exception:
             pass
     if persist and getattr(agent, "_memory_enabled", False):
-        _note_history_id(agent, _persist_workspace_notice(agent, notice))
+        _persist_workspace_notice(agent, notice)
     return True
 
 
-def _note_history_id(agent: Any, msg_id: Optional[int]) -> None:
-    if msg_id is None or not hasattr(agent, "_last_history_id"):
-        return
-    agent._last_history_id = max(
-        int(getattr(agent, "_last_history_id", 0) or 0),
-        int(msg_id),
-    )
-
-
-def _persist_workspace_notice(agent: Any, notice: str) -> Optional[int]:
+def _persist_workspace_notice(agent: Any, notice: str) -> None:
     """Persist workspace switch notice into active Thread TurnBuffer when inside a turn."""
     turn_buffer = getattr(agent, "_turn_buffer", None)
     if turn_buffer is not None:
@@ -246,7 +237,6 @@ def _persist_workspace_notice(agent: Any, notice: str) -> Optional[int]:
             turn_buffer.add_user_message(notice)
         except Exception:
             pass
-    return None
 
 
 async def append_workspace_switch_notice_async(
@@ -263,8 +253,7 @@ async def append_workspace_switch_notice_async(
     if not appended:
         return False
     if persist and getattr(agent, "_memory_enabled", False):
-        msg_id = await asyncio.to_thread(_persist_workspace_notice, agent, notice)
-        _note_history_id(agent, msg_id)
+        await asyncio.to_thread(_persist_workspace_notice, agent, notice)
     return True
 
 

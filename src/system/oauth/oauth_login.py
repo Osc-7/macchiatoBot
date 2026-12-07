@@ -95,10 +95,8 @@ async def main() -> None:
     project_root = Path.cwd()
     # 确认我们在 macchiatoBot 项目根（有 config/config.yaml）
     if not (project_root / "config" / "config.yaml").exists():
-        print("  ⚠ 未找到 config/config.yaml，将 token 保存在当前目录")
-        auth_dir = project_root / "data" / "oauth"
-    else:
-        auth_dir = project_root / "data" / "oauth"
+        print("  ⚠ 未找到 config/config.yaml，将 token 保存在当前目录 data/oauth 下")
+    auth_dir = project_root / "data" / "oauth"
 
     file_path = auth_dir / f"{args.provider}.json"
     save_token_state(file_path, state_obj)

@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
-from .types import MemoryEntry, SessionSummary
+from .types import MemoryEntry
 from .write_lock import atomic_write_text, memory_write_lock, owner_lock_path
 
 _QMD_COLLECTION_NAME = "agent_memory"
@@ -55,29 +55,6 @@ def _write_to_qmd_collection(
         return True
     except (FileNotFoundError, subprocess.TimeoutExpired, Exception):
         return False
-
-
-_DISTILL_SYSTEM_PROMPT = """\
-你是一个知识提炼引擎。给定若干条过期的会话摘要，请提取其中值得长期保留的核心信息。
-
-输出一个 JSON 对象：
-{
-  "entries": [
-    {
-      "content": "提炼后的知识点（1-3 句话）",
-      "category": "preference|decision|lesson|constraint|workflow",
-      "tags": ["标签1", "标签2"],
-      "confidence": 0.9
-    }
-  ]
-}
-
-规则：
-- 只保留有长期价值的信息（偏好、约束、流程、教训、决策依据）
-- 丢弃临时性、一次性信息
-- confidence 范围 0-1
-- 使用中文
-- 只输出合法 JSON，不要包含 markdown 代码块标记"""
 
 
 class LongTermMemory:
@@ -185,64 +162,6 @@ class LongTermMemory:
     def entries(self) -> List[MemoryEntry]:
         self._refresh_entries_if_needed()
         return list(self._entries)
-
-    async def distill(
-        self,
-        evicted_summaries: List[SessionSummary],
-        llm_client,
-    ) -> List[MemoryEntry]:
-        """
-        将出队的短期记忆提炼为长期记忆条目。
-
-        Args:
-            evicted_summaries: 被出队的会话摘要列表
-            llm_client: LLMClient 实例
-
-        Returns:
-            新创建的长期记忆条目列表
-        """
-        if not evicted_summaries:
-            return []
-
-        input_text = "\n\n---\n\n".join(s.to_markdown() for s in evicted_summaries)
-        source_ids = [s.session_id for s in evicted_summaries]
-
-        response = await llm_client.chat(
-            messages=[{"role": "user", "content": input_text}],
-            system_message=_DISTILL_SYSTEM_PROMPT,
-        )
-
-        raw = (response.content or "").strip()
-        if raw.startswith("```"):
-            lines = raw.split("\n")
-            raw = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-
-        try:
-            result = json.loads(raw)
-        except json.JSONDecodeError:
-            return []
-
-        now_str = datetime.now(timezone.utc).isoformat()
-        new_entries: List[MemoryEntry] = []
-
-        for item in result.get("entries", []):
-            entry = MemoryEntry(
-                id=f"mem-{uuid.uuid4().hex[:8]}",
-                created_at=now_str,
-                source_session_ids=source_ids,
-                content=item.get("content", ""),
-                category=item.get("category", "general"),
-                tags=item.get("tags", []),
-                confidence=item.get("confidence", 0.5),
-            )
-            self._entries.append(entry)
-            self._append_entry(entry)
-            new_entries.append(entry)
-
-        if new_entries:
-            self._write_entries_as_markdown(new_entries)
-
-        return new_entries
 
     def _write_entries_as_markdown(
         self, entries: List[MemoryEntry], *, defer_qmd: bool = False

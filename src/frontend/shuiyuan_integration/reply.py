@@ -106,7 +106,7 @@ def post_reply(
         if status_code == 403:
             return False, (
                 "发帖失败：User-Api-Key 需含 write 权限。"
-                "请运行 python -m shuiyuan_integration.user_api_key 并传入 scopes=['read','write'] 重新生成 Key。"
+                "请运行 python -m frontend.shuiyuan_integration.user_api_key 并传入 scopes=['read','write'] 重新生成 Key。"
             ), None
 
         if status_code in _TRANSIENT_HTTP and attempt < _POST_REPLY_MAX_ATTEMPTS - 1:
@@ -185,7 +185,7 @@ def update_post_reply(
         if status_code == 403:
             return False, (
                 "更新帖子失败：User-Api-Key 需含 write 权限。"
-                "请运行 python -m shuiyuan_integration.user_api_key 并传入 scopes=['read','write'] 重新生成 Key。"
+                "请运行 python -m frontend.shuiyuan_integration.user_api_key 并传入 scopes=['read','write'] 重新生成 Key。"
             )
 
         if status_code in _TRANSIENT_HTTP and attempt < _POST_REPLY_MAX_ATTEMPTS - 1:

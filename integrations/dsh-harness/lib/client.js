@@ -2388,7 +2388,7 @@ header[class*="_header"]:has(> [role="tablist"]) {
 				candidate.startsWith("//") ||
 				candidate.startsWith("-") ||
 				candidate.startsWith("@") ||
-				candidate.startsWith("~") ||
+				(candidate.startsWith("~") && !candidate.startsWith("~/")) ||
 				URI_SCHEME_RE.test(candidate)
 			) {
 				return null;
@@ -2397,7 +2397,7 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			if (normalized.endsWith("/")) return null;
 			const segments = normalized.split("/");
 			if (segments.some((seg) => seg === "..")) return null;
-			if (!normalized.startsWith("/")) {
+			if (!normalized.startsWith("/") && !normalized.startsWith("~/")) {
 				const first = segments[0];
 				if (first && first !== "." && HOSTNAME_TLD_RE.test(first)) return null;
 			}
@@ -2409,7 +2409,16 @@ header[class*="_header"]:has(> [role="tablist"]) {
 				const ext = base.slice(dot + 1).toLowerCase();
 				if (!KNOWN_FILE_EXTENSIONS.has(ext)) return null;
 			}
-			const openPath = normalized.startsWith("/") ? normalized : stripDotSlash(normalized);
+			let openPath;
+			if (normalized.startsWith("/")) {
+				openPath = normalized;
+			} else if (normalized.startsWith("~/")) {
+				const homeRel = stripDotSlash(normalized.slice(2));
+				if (!homeRel) return null;
+				openPath = `~/${homeRel}`;
+			} else {
+				openPath = stripDotSlash(normalized);
+			}
 			if (!openPath) return null;
 			return { path: openPath, line };
 		}
@@ -2544,7 +2553,7 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			return paths.filter((p) => {
 				const norm = p.replace(/\\/g, "/");
 				if (norm.startsWith("/")) return true;
-				const rel = stripDotSlash(norm);
+				const rel = stripDotSlash(norm.replace(/^~\/+/, ""));
 				if (!rel) return false;
 				const suffix = `/${rel}`;
 				return absolutes.filter((abs) => abs.endsWith(suffix)).length !== 1;
@@ -2554,9 +2563,11 @@ header[class*="_header"]:has(> [role="tablist"]) {
 		function matchKnownPath(knownPaths, rawCandidate) {
 			if (!rawCandidate || knownPaths.length === 0) return undefined;
 			if (knownPaths.includes(rawCandidate)) return rawCandidate;
-			const clean = stripDotSlash(rawCandidate);
+			const normalizedCandidate = rawCandidate.replace(/\\/g, "/");
+			const isHomeRel = normalizedCandidate.startsWith("~/");
+			const clean = stripDotSlash(isHomeRel ? normalizedCandidate.slice(2) : normalizedCandidate);
 			if (!clean) return undefined;
-			const exactNorm = knownPaths.filter((item) => stripDotSlash(item) === clean);
+			const exactNorm = knownPaths.filter((item) => stripDotSlash(item.replace(/\\/g, "/").replace(/^~\/+/, "")) === clean);
 			if (exactNorm.length === 1) return exactNorm[0];
 			if (clean.includes("/") && !clean.startsWith("/")) {
 				const suffix = `/${clean}`;

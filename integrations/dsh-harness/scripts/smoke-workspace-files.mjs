@@ -20,8 +20,12 @@ import {
 	resolveWorkspaceTargetPath,
 } from "../lib/lab/workspace-fs-scripts.js";
 
-function runBash(script) {
-	return execFileSync("bash", ["-c", script], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+function runBash(script, extraEnv = null) {
+	return execFileSync("bash", ["-c", script], {
+		encoding: "utf8",
+		maxBuffer: 16 * 1024 * 1024,
+		env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+	});
 }
 
 /* 1. Path mapping: dummy /home/ubuntu prefix → remote macOS & local Principal home */
@@ -92,6 +96,59 @@ assert.throws(
 		}),
 	(err) => err?.code === "PATH_ESCAPE",
 );
+assert.equal(
+	resolveWorkspaceTargetPath({
+		requestedPath: "~/.macchiato/scratch/intern_horizon_email.md",
+		workspaceRoot: "/home/ubuntu",
+		targetRoot: "/Users/osc7/projects/app",
+	}),
+	"~/.macchiato/scratch/intern_horizon_email.md",
+);
+assert.equal(
+	resolveWorkspaceTargetPath({
+		requestedPath: "/home/ubuntu/~/.macchiato/scratch/intern_horizon_email.md",
+		workspaceRoot: "/home/ubuntu",
+		targetRoot: "/Users/osc7/projects/app",
+	}),
+	"~/.macchiato/scratch/intern_horizon_email.md",
+);
+assert.equal(
+	resolveRelatedTargetPath({
+		baseFilePath: "/home/ubuntu/~/.macchiato/docs/readme.md",
+		relativePath: "./img/pic.png",
+		workspaceRoot: "/home/ubuntu",
+		targetRoot: "/Users/osc7/projects/app",
+	}),
+	"~/.macchiato/docs/img/pic.png",
+);
+assert.throws(
+	() =>
+		resolveWorkspaceTargetPath({
+			requestedPath: "~/../etc/passwd",
+			workspaceRoot: "/home/ubuntu",
+			targetRoot: "/Users/osc7",
+		}),
+	(err) => err?.code === "PATH_ESCAPE",
+);
+assert.throws(
+	() =>
+		resolveWorkspaceTargetPath({
+			requestedPath: "/home/ubuntu/~/../etc/passwd",
+			workspaceRoot: "/home/ubuntu",
+			targetRoot: "/Users/osc7",
+		}),
+	(err) => err?.code === "PATH_ESCAPE",
+);
+assert.throws(
+	() =>
+		resolveRelatedTargetPath({
+			baseFilePath: "~/.macchiato/docs/readme.md",
+			relativePath: "../../../etc/passwd",
+			workspaceRoot: "/home/ubuntu",
+			targetRoot: "/Users/osc7",
+		}),
+	(err) => err?.code === "PATH_ESCAPE",
+);
 
 /* 2. Real python3 script execution against temp fixture */
 const root = mkdtempSync(join(tmpdir(), "dsh-ws-fs-"));
@@ -147,6 +204,16 @@ try {
 	const stBroken = parseJsonResult(runBash(buildStatScript(join(root, "broken-link"))));
 	assert.equal(stBroken.ok, false);
 	assert.equal(stBroken.code, "missing");
+
+	/* Home-relative ~/ path expands against target HOME */
+	mkdirSync(join(root, ".macchiato", "scratch"), { recursive: true });
+	writeFileSync(join(root, ".macchiato", "scratch", "note.md"), "hello from home\n", "utf8");
+	const homeRead = parseJsonResult(
+		runBash(buildReadScript("~/.macchiato/scratch/note.md", 1, 10, 1024 * 1024), { HOME: root }),
+	);
+	assert.equal(homeRead.ok, true);
+	assert.equal(homeRead.absolutePath, join(root, ".macchiato", "scratch", "note.md"));
+	assert.equal(Buffer.from(homeRead.textB64, "base64").toString("utf8"), "hello from home");
 
 	/* Preamble noise tolerance */
 	assert.deepEqual(parseJsonResult("Welcome banner\n{\"ok\":true,\"x\":1}\n"), { ok: true, x: 1 });

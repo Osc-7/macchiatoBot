@@ -27,14 +27,39 @@ function isWithinRoot(candidate, root) {
 	return normCand === normRoot || normCand.startsWith(`${normRoot}/`);
 }
 
+function isHomeRelative(value) {
+	return value === "~" || value.startsWith("~/");
+}
+
+function resolveHomeRelativePath(rawHomePath) {
+	const text = String(rawHomePath ?? "").trim().replace(/\\/g, "/");
+	if (text === "~" || text === "~/") return "~";
+	const tail = text.slice(2);
+	const parts = [];
+	for (const seg of tail.split("/")) {
+		if (!seg || seg === ".") continue;
+		if (seg === "..") {
+			if (parts.length === 0) {
+				const err = new Error(`路径越界：${rawHomePath}`);
+				err.code = "PATH_ESCAPE";
+				throw err;
+			}
+			parts.pop();
+		} else {
+			parts.push(seg);
+		}
+	}
+	return parts.length === 0 ? "~" : `~/${parts.join("/")}`;
+}
+
 /**
- * Map a DSH frontend path (which may be empty, relative, prefixed with the DSH
- * session's dummy local `workspaceRoot` like `/home/ubuntu/...`, or already an
- * explicit absolute target path like `/Users/osc7/...`) to the real path on the
- * target workspace (local Principal home or remote worker root).
+ * Map a DSH frontend path (which may be empty, relative, `~/...`, prefixed with
+ * the DSH session's dummy local `workspaceRoot` like `/home/ubuntu/...`, or
+ * already an explicit absolute target path like `/Users/osc7/...`) to the real
+ * path on the target workspace (local Principal home or remote worker root).
  *
- * Throws an `Error` with `code = "PATH_ESCAPE"` when a relative or
- * `workspaceRoot`-prefixed path tries to escape above `targetRoot` via `..`.
+ * Throws an `Error` with `code = "PATH_ESCAPE"` when a relative, `~/...`, or
+ * `workspaceRoot`-prefixed path tries to escape above its root via `..`.
  */
 export function resolveWorkspaceTargetPath({ requestedPath, workspaceRoot = "", targetRoot }) {
 	const root = stripTrailingSlashes(targetRoot);
@@ -44,6 +69,11 @@ export function resolveWorkspaceTargetPath({ requestedPath, workspaceRoot = "", 
 	const localRoot = stripTrailingSlashes(workspaceRoot);
 	const raw = String(requestedPath ?? "").trim();
 	if (!raw || raw === ".") return root;
+
+	/* Home-relative path (`~` / `~/...`) → expanded on target host via `os.path.expanduser`. */
+	if (isHomeRelative(raw)) {
+		return resolveHomeRelativePath(raw);
+	}
 
 	/* Relative path → strictly confined inside `targetRoot`. */
 	if (!raw.startsWith("/")) {
@@ -62,9 +92,12 @@ export function resolveWorkspaceTargetPath({ requestedPath, workspaceRoot = "", 
 		return stripTrailingSlashes(normalized);
 	}
 
-	/* Prefixed with DSH's dummy local workspace root (e.g. `/home/ubuntu/sub/a.py`). */
+	/* Prefixed with DSH's dummy local workspace root (e.g. `/home/ubuntu/sub/a.py` or `/home/ubuntu/~/.macchiato/a.md`). */
 	if (localRoot && localRoot !== "/" && isWithinRoot(raw, localRoot)) {
 		const suffix = raw.slice(localRoot.length).replace(/^\/+/, "");
+		if (isHomeRelative(suffix)) {
+			return resolveHomeRelativePath(suffix);
+		}
 		const joined = suffix ? posix.resolve(root, suffix) : root;
 		if (!isWithinRoot(joined, root)) {
 			const err = new Error(`路径越界：${raw}`);
@@ -99,9 +132,17 @@ export function resolveRelatedTargetPath({ baseFilePath, relativePath, workspace
 		workspaceRoot,
 		targetRoot,
 	});
-	const dir = posix.dirname(resolvedBase);
 	const rel = String(relativePath ?? "").trim();
 	if (!rel) return resolvedBase;
+	if (isHomeRelative(rel)) return resolveHomeRelativePath(rel);
+	if (isHomeRelative(resolvedBase)) {
+		if (rel.startsWith("/")) return stripTrailingSlashes(posix.normalize(rel));
+		const baseSub = resolvedBase === "~" ? "" : resolvedBase.slice(2);
+		const baseDir = baseSub ? posix.dirname(baseSub) : "";
+		const prefix = baseDir && baseDir !== "." ? `${baseDir}/` : "";
+		return resolveHomeRelativePath(`~/${prefix}${rel}`);
+	}
+	const dir = posix.dirname(resolvedBase);
 	return posix.resolve(dir, rel);
 }
 

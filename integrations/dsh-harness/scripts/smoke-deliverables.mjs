@@ -415,10 +415,13 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.ok(resolver, `${order}: expected resolver`);
 	assert.equal(origCalls, 0, `${order}: must bypass desktop opener wrapper`);
 
-	/* Relative prose path dedupes to the exact absolute presented path (reuses sidebar tab!) */
+	/* Relative prose path & home-relative prose path both dedupe to the exact absolute presented path (reuses sidebar tab!) */
 	const r1 = resolver.resolve(".macchiato/scratch/bicycle-riding-pelican.svg");
 	assert.ok(r1);
 	r1.open();
+	const r1Home = resolver.resolve("~/.macchiato/scratch/bicycle-riding-pelican.svg");
+	assert.ok(r1Home);
+	r1Home.open();
 	/* Unique basename works even though both write_file (relative) & presented (absolute) ran */
 	const r2 = resolver.resolve("bicycle-riding-pelican.svg");
 	assert.ok(r2);
@@ -441,6 +444,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 		[
 			{ path: "/home/m_principal_bf3212b1/.macchiato/scratch/bicycle-riding-pelican.svg", line: undefined },
 			{ path: "/home/m_principal_bf3212b1/.macchiato/scratch/bicycle-riding-pelican.svg", line: undefined },
+			{ path: "/home/m_principal_bf3212b1/.macchiato/scratch/bicycle-riding-pelican.svg", line: undefined },
 			{ path: "src/attendance.py", line: 42 },
 			{ path: "my docs/final report.pdf", line: undefined },
 		],
@@ -454,6 +458,9 @@ for (const order of ["deliv-first", "lab-first"]) {
 	);
 	const mustMatch = [
 		[".macchiato/scratch/bicycle-riding-pelican.svg", ".macchiato/scratch/bicycle-riding-pelican.svg", undefined],
+		["~/.macchiato/scratch/intern_horizon_email.md", "~/.macchiato/scratch/intern_horizon_email.md", undefined],
+		["~/Documents/report.pdf#L12", "~/Documents/report.pdf", 12],
+		["~/./notes/todo.md:7", "~/notes/todo.md", 7],
 		["/home/m_principal_bf3212b1/.macchiato/scratch/pelican_shot.png", "/home/m_principal_bf3212b1/.macchiato/scratch/pelican_shot.png", undefined],
 		["/Users/osc7/Codes/app/main.py:88:4", "/Users/osc7/Codes/app/main.py", 88],
 		["src/system/automation/endpoint.py#L120-L140", "src/system/automation/endpoint.py", 120],
@@ -494,7 +501,10 @@ for (const order of ["deliv-first", "lab-first"]) {
 		"src/*.py",
 		"../secret/keys.env",
 		"src/utils/",
-		"~/Documents/report.pdf",
+		"~",
+		"~/",
+		"~/../secret/keys.env",
+		"~otheruser/Documents/report.pdf",
 		"//cdn.example.com/a.js",
 		"--config=a/b.yaml",
 	];

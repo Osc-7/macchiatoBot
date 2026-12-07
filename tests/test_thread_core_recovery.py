@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 from agent_core.agent.agent import AgentCore
-from agent_core.config import AgentConfig, Config, LLMConfig
+from agent_core.config import AgentConfig, Config, LLMConfig, ProviderEntry
 from agent_core.llm import LLMResponse
 from agent_core.thread import ThreadCheckpoint
 from agent_core.thread.snapshot import strip_reasoning
@@ -11,7 +11,7 @@ from agent_core.thread.snapshot import strip_reasoning
 
 def _agent(tmp_path):
     config = Config(
-        llm=LLMConfig(api_key="test", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test-model")}, active="default"),
         agent=AgentConfig(max_iterations=2),
     )
     return AgentCore(config=config, tools=[], memory_enabled=False)

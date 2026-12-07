@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_core.interfaces import AgentRunResult
-from agent_core.config import CommandToolsConfig, Config, LLMConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, ProviderEntry
 from agent_core.context import ConversationContext
 from agent_core.kernel_interface import CoreProfile, CoreStatsAction, KernelRequest
 from agent_core.orchestrator import ToolWorkingSetManager
@@ -1230,7 +1230,7 @@ async def test_kernel_run_injects_configured_workspace_admin(tmp_path) -> None:
     from agent_core.tools.base import ToolResult
 
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(
             base_dir=str(tmp_path),
             workspace_base_dir=str(tmp_path / "workspace_parent"),

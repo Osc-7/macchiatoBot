@@ -142,18 +142,6 @@ def memory_owner_key(source: str, user_id: str) -> str:
     return f"{fe}:{uid}"
 
 
-def resolve_admin_system_user(
-    cmd_cfg: "CommandToolsConfig",
-    *,
-    source: str,
-    user_id: str,
-) -> Optional[str]:
-    key = memory_owner_key(source, user_id)
-    mapping: Dict[str, str] = getattr(cmd_cfg, "bash_os_admin_system_users", {}) or {}
-    name = (mapping.get(key) or "").strip()
-    return name or None
-
-
 def runuser_available(runuser_path: str) -> bool:
     p = shutil.which(runuser_path) if not os.path.isabs(runuser_path) else runuser_path
     if not p:
@@ -734,17 +722,12 @@ def _admin_sudo_subjects(cmd_cfg: "CommandToolsConfig") -> tuple[set[str], set[s
     """
     principal_names = _admin_principal_os_users(cmd_cfg)
     logic_names = set(_admin_logic_usernames(cmd_cfg).values())
-    legacy_names = {
-        user.strip()
-        for user in (getattr(cmd_cfg, "bash_os_admin_system_users", {}) or {}).values()
-        if user and user.strip()
-    }
     stored = _all_principal_os_users()
     managed = _existing_managed_sudo_accounts(cmd_cfg)
     if principal_names or _auth_db_exists():
-        retire = (logic_names | legacy_names | stored | managed) - principal_names
+        retire = (logic_names | stored | managed) - principal_names
         return principal_names, retire
-    retire = (legacy_names | stored | managed) - logic_names
+    retire = (stored | managed) - logic_names
     return logic_names, retire
 
 

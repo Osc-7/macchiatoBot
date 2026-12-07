@@ -6,14 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.config import CommandToolsConfig, Config, LLMConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, ProviderEntry
 from agent_core.tools.permission_path_infer import infer_writable_prefix_from_details
 
 
 @pytest.fixture
 def cfg(tmp_path):
     return Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(acl_base_dir=str(tmp_path / "acl")),
     )
 

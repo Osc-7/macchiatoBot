@@ -4,6 +4,7 @@ from agent_core.agent.tool_path_resolution import (
     apply_workspace_path_resolution_to_tool_args,
 )
 from agent_core.config import (
+    ProviderEntry,
     CommandToolsConfig,
     Config,
     FileToolsConfig,
@@ -19,7 +20,7 @@ from agent_core.remote.workspace_state import (
 def _ws_config(tmp_path):
     ws_parent = tmp_path / "workspace_parent"
     return Config(
-        llm=LLMConfig(api_key="t", model="t"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="t", model="t")}, active="default"),
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "mem")),
         file_tools=FileToolsConfig(
             enabled=True,

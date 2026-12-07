@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agent_core.config import AgentConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import AgentConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 from agent_core.kernel_interface import CoreProfile
 from system.tools import VersionedToolRegistry, build_tool_registry
 
@@ -12,7 +12,7 @@ from system.tools import VersionedToolRegistry, build_tool_registry
 def _isolated_registry_config(tmp_path: Path) -> Config:
     """避免单测依赖进程全局 ``get_config()`` 中的磁盘路径（CI 上可能不可写）。"""
     return Config(
-        llm=LLMConfig(api_key="k", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default"),
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "memory")),
         agent=AgentConfig(),
     )

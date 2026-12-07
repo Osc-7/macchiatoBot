@@ -17,7 +17,7 @@ from agent_core.llm.providers.openai_compat import (
     _split_inline_thinking,
     inject_gemini_dummy_thought_signatures_in_messages,
 )
-from agent_core.config import Config, LLMConfig
+from agent_core.config import Config, LLMConfig, ProviderEntry, CapabilitiesModel
 from agent_core.context import ConversationContext
 
 
@@ -110,14 +110,7 @@ class TestStripThinkingContent:
 def mock_config():
     """创建模拟配置"""
     return Config(
-        llm=LLMConfig(
-            provider="doubao",
-            api_key="test-api-key",
-            base_url="https://ark.cn-beijing.volces.com/api/v3",
-            model="ep-test-model",
-            temperature=0.7,
-            max_tokens=4096,
-        )
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://ark.cn-beijing.volces.com/api/v3", api_key="test-api-key", model="ep-test-model")}, active="default", temperature=0.7, max_tokens=4096)
     )
 
 
@@ -486,15 +479,7 @@ class TestLLMClient:
             },
         }
         config = Config(
-            llm=LLMConfig(
-                provider="qwen",
-                api_key="test-api-key",
-                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-                model="qwen-plus",
-                temperature=0.7,
-                max_tokens=4096,
-                vendor_params=vp,
-            )
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", api_key="test-api-key", model="qwen-plus", vendor_params=vp)}, active="default", temperature=0.7, max_tokens=4096)
         )
 
         with patch(_OPENAI_PATCH) as mock_openai:
@@ -526,15 +511,7 @@ class TestLLMClient:
     async def test_vendor_params_empty_no_extra_body(self):
         """vendor_params 为空时不传 extra_body"""
         config = Config(
-            llm=LLMConfig(
-                provider="qwen",
-                api_key="test-api-key",
-                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-                model="qwen-plus",
-                temperature=0.7,
-                max_tokens=4096,
-                vendor_params={},
-            )
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", api_key="test-api-key", model="qwen-plus", vendor_params={})}, active="default", temperature=0.7, max_tokens=4096)
         )
 
         with patch(_OPENAI_PATCH) as mock_openai:
@@ -566,11 +543,7 @@ class TestLLMClient:
     async def test_parallel_tool_calls_respects_config(self):
         """parallel_tool_calls=false 时不传该参数"""
         config = Config(
-            llm=LLMConfig(
-                api_key="k",
-                model="m",
-                parallel_tool_calls=False,
-            )
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m", capabilities=CapabilitiesModel(parallel_tool_calls=False))}, active="default")
         )
         tools = [{"type": "function", "function": {"name": "x", "parameters": {}}}]
 
@@ -600,10 +573,10 @@ class TestLLMClient:
     def test_context_window_property(self):
         """context_window 配置优先于模型名推断"""
         c1 = Config(
-            llm=LLMConfig(api_key="k", model="gpt-4o-mini", context_window=50000)
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="gpt-4o-mini", capabilities=CapabilitiesModel(context_window=50000))}, active="default")
         )
         assert LLMClient(config=c1).context_window == 50000
-        c2 = Config(llm=LLMConfig(api_key="k", model="qwen3.5-plus"))
+        c2 = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="qwen3.5-plus")}, active="default"))
         assert LLMClient(config=c2).context_window == 1_000_000
 
     @pytest.mark.asyncio
@@ -628,7 +601,7 @@ class TestLLMClient:
             yield chunk1
             yield chunk2
 
-        config = Config(llm=LLMConfig(api_key="k", model="m", stream=True))
+        config = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default", stream=True))
         with patch(_OPENAI_PATCH) as mock_openai:
             mock_client = AsyncMock()
             mock_client.chat.completions.create = AsyncMock(return_value=fake_stream())
@@ -649,7 +622,7 @@ class TestLLMClient:
     async def test_reasoning_content_non_stream(self):
         """非流式响应解析 reasoning_content"""
         config = Config(
-            llm=LLMConfig(api_key="k", model="m", stream=False),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default", stream=False),
         )
         with patch(_OPENAI_PATCH) as mock_openai:
             mock_client = AsyncMock()
@@ -679,19 +652,11 @@ class TestLLMClient:
     async def test_web_extractor_search_strategy_not_agent_max_in_vendor_params(self):
         """vendor_params 中若含 search_options，不应默认写成 agent_max（与工具冲突）"""
         config = Config(
-            llm=LLMConfig(
-                provider="qwen",
-                api_key="test-api-key",
-                base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
-                model="qwen-plus",
-                temperature=0.7,
-                max_tokens=4096,
-                vendor_params={
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://dashscope.aliyuncs.com/compatible-mode/v1", api_key="test-api-key", model="qwen-plus", vendor_params={
                     "enable_search": True,
                     "enable_web_extractor": True,
                     "search_options": {"search_strategy": "turbo"},
-                },
-            )
+                })}, active="default", temperature=0.7, max_tokens=4096)
         )
 
         with patch(_OPENAI_PATCH) as mock_openai:

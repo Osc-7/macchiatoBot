@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.config import AgentConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import AgentConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 from system.tools.parse_time import ParseTimeTool
 from frontend.mcp_server import ScheduleToolsMCPServer
 
 
 def _mcp_test_config(tmp_path: Path) -> Config:
     return Config(
-        llm=LLMConfig(api_key="k", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default"),
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "memory")),
         agent=AgentConfig(),
     )

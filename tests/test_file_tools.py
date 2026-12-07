@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_core.config import (
+    ProviderEntry,
     Config,
     LLMConfig,
     FileToolsConfig,
@@ -44,7 +45,7 @@ def _make_config(
     base_dir: str = ".",
 ) -> Config:
     return Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         file_tools=FileToolsConfig(
             enabled=True,
             allow_read=allow_read,
@@ -71,7 +72,7 @@ def _make_workspace_sandbox_config(
     ws_parent = tmp_path / "workspace_parent"
     mem_base = tmp_path / "memory_parent"
     return Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         memory=MemoryConfig(memory_base_dir=str(mem_base)),
         file_tools=FileToolsConfig(
             enabled=True,
@@ -180,7 +181,7 @@ class TestReadFileTool:
             owner, project_root=pr, source="feishu", user_id=uid
         )
         config = Config(
-            llm=LLMConfig(api_key="t", model="t"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="t", model="t")}, active="default"),
             memory=MemoryConfig(memory_base_dir=str(pr / "data" / "memory")),
             file_tools=FileToolsConfig(
                 enabled=True,
@@ -211,7 +212,7 @@ class TestReadFileTool:
         mem_lt.mkdir(parents=True)
         (mem_lt / "MEMORY.md").write_text("home-memory", encoding="utf-8")
         config = Config(
-            llm=LLMConfig(api_key="t", model="t"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="t", model="t")}, active="default"),
             memory=MemoryConfig(memory_base_dir=str(tmp_path / "legacy-memory")),
             file_tools=FileToolsConfig(
                 enabled=True,
@@ -335,7 +336,7 @@ class TestReadFileTool:
     async def test_read_file_admin_can_read_project_root(self, tmp_path):
         project_file = Path(__file__).resolve().parents[1] / "AGENTS.md"
         config = Config(
-            llm=LLMConfig(api_key="test", model="test"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
             memory=MemoryConfig(memory_base_dir=str(tmp_path / "memory_parent")),
             file_tools=FileToolsConfig(
                 enabled=True,
@@ -965,7 +966,7 @@ def test_principal_home_stays_inside_when_channel_label_differs(tmp_path) -> Non
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("# demo\n", encoding="utf-8")
     config = Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         memory=MemoryConfig(enabled=False, memory_base_dir=str(tmp_path / "memory")),
         file_tools=FileToolsConfig(enabled=True, allow_read=True, base_dir=str(tmp_path)),
         command_tools=CommandToolsConfig(

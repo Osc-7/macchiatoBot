@@ -11,11 +11,10 @@ from agent_core.bash_os_user import (
     memory_owner_key,
     reconcile_admin_linux_users,
     reconcile_admin_sudo_group,
-    resolve_admin_system_user,
     resolve_os_user_home,
     resolve_bash_run_as_user,
 )
-from agent_core.config import CommandToolsConfig
+from agent_core.config import CommandToolsConfig, ProviderEntry
 from agent_core.kernel_interface.profile import CoreProfile
 
 
@@ -105,7 +104,6 @@ def test_resolve_bash_run_as_user_admin_needs_no_legacy_mapping() -> None:
         bash_os_user_enabled=True,
         workspace_isolation_enabled=True,
         workspace_admin_memory_owners=["cli:root"],
-        bash_os_admin_system_users={},
     )
     u, reason = resolve_bash_run_as_user(
         cfg,
@@ -140,24 +138,12 @@ def test_resolve_bash_run_as_user_profile_admin() -> None:
     assert u == "m_cli_alice"
 
 
-def test_resolve_admin_system_user() -> None:
-    cfg = CommandToolsConfig(
-        bash_os_admin_system_users={"cli:root": "mac_admin"},
-    )
-    assert resolve_admin_system_user(cfg, source="cli", user_id="root") == "mac_admin"
-    assert resolve_admin_system_user(cfg, source="cli", user_id="alice") is None
-
-
 def test_reconcile_admin_sudo_group(monkeypatch) -> None:
     cfg = CommandToolsConfig(
         bash_os_user_enabled=True,
         bash_os_admin_manage_sudo_group=True,
         bash_os_admin_sudo_group="sudo",
         workspace_admin_memory_owners=["cli:root"],
-        bash_os_admin_system_users={
-            "cli:root": "mac_admin",
-            "cli:old": "old_admin",
-        },
     )
 
     called: list[list[str]] = []
@@ -172,7 +158,7 @@ def test_reconcile_admin_sudo_group(monkeypatch) -> None:
         "agent_core.bash_os_user.grp.getgrnam",
         lambda group: SimpleNamespace(
             gr_gid=999,
-            gr_mem=["mac_admin", "old_admin"],
+            gr_mem=["m_old_admin"],
         ),
     )
 
@@ -185,8 +171,7 @@ def test_reconcile_admin_sudo_group(monkeypatch) -> None:
     reconcile_admin_sudo_group(cfg)
 
     assert ["usermod", "-aG", "sudo", "m_cli_root"] in called
-    assert ["gpasswd", "-d", "mac_admin", "sudo"] in called
-    assert ["gpasswd", "-d", "old_admin", "sudo"] in called
+    assert ["gpasswd", "-d", "m_old_admin", "sudo"] in called
 
 
 def test_reconcile_admin_linux_users_repairs_home_and_sudoers(tmp_path, monkeypatch) -> None:
@@ -197,7 +182,6 @@ def test_reconcile_admin_linux_users_repairs_home_and_sudoers(tmp_path, monkeypa
         bash_os_admin_manage_sudo_nopasswd=True,
         bash_os_admin_sudoers_dir=str(tmp_path / "sudoers.d"),
         workspace_admin_memory_owners=["cli:root"],
-        bash_os_admin_system_users={"cli:root": "mac_admin"},
     )
 
     home = tmp_path / "homes" / "m_cli_root"
@@ -241,9 +225,8 @@ def test_reconcile_admin_linux_users_removes_stale_sudoers(tmp_path, monkeypatch
         bash_os_admin_manage_sudo_nopasswd=True,
         bash_os_admin_sudoers_dir=str(tmp_path / "sudoers.d"),
         workspace_admin_memory_owners=[],
-        bash_os_admin_system_users={"cli:root": "mac_admin"},
     )
-    sudoers = tmp_path / "sudoers.d" / "macchiato-mac_admin"
+    sudoers = tmp_path / "sudoers.d" / "macchiato-m_stale_admin"
     sudoers.parent.mkdir(parents=True, exist_ok=True)
     sudoers.write_text("stale\n", encoding="utf-8")
 
@@ -276,7 +259,6 @@ def test_reconcile_admin_sudo_follows_principal_os_user(tmp_path, monkeypatch) -
         bash_os_admin_manage_sudo_nopasswd=True,
         bash_os_admin_sudoers_dir=str(tmp_path / "sudoers.d"),
         workspace_admin_memory_owners=["feishu:ou_owner"],
-        bash_os_admin_system_users={},
     )
     home = tmp_path / "homes" / "m_principal_owner"
     monkeypatch.setattr("agent_core.bash_os_user.os.geteuid", lambda: 0)
@@ -428,7 +410,6 @@ def test_demoted_admin_principal_retires_sudo(tmp_path, monkeypatch) -> None:
     cfg = CommandToolsConfig(
         bash_os_user_enabled=True,
         workspace_admin_memory_owners=["feishu:ou_admin"],
-        bash_os_admin_system_users={},
     )
     keep, retire = _admin_sudo_subjects(cfg)
     assert keep == {"m_p_admin"}
@@ -473,7 +454,7 @@ def test_memory_and_workspace_paths_align_for_explicit_os_user(tmp_path) -> None
     from agent_core.config import Config, LLMConfig, MemoryConfig
 
     cfg = Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         command_tools=CommandToolsConfig(
             workspace_isolation_enabled=True,
             bash_os_user_enabled=True,

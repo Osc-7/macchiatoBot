@@ -1,6 +1,7 @@
 """switch_workspace 的 Kernel 准入、默认路径，以及动态运行环境提示。"""
 
 from __future__ import annotations
+from agent_core.config import ProviderEntry
 
 import platform
 from pathlib import Path
@@ -460,7 +461,7 @@ def test_compute_pinned_tools_includes_switch_workspace_for_main_thread():
     from agent_core.agent.working_set_pins import compute_pinned_tool_names_for_core
     from agent_core.config import Config, LLMConfig
 
-    cfg = Config(llm=LLMConfig(api_key="test-key", model="test-model"))
+    cfg = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test-key", model="test-model")}, active="default"))
     # Even if an existing config.yaml overrides pinned_tools without switch_workspace,
     # an authorized main thread (exposure=pinned) still gets it pinned by default.
     cfg.tools.pinned_tools = ["read_file", "write_file"]

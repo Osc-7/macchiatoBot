@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_core.agent.media_helpers import collect_outgoing_attachment
-from agent_core.config import CommandToolsConfig, Config, FileToolsConfig, LLMConfig
+from agent_core.config import CommandToolsConfig, Config, FileToolsConfig, LLMConfig, ProviderEntry
 from agent_core.remote.worker_registry import BlobPullOutcome
 from agent_core.remote.workspace_state import (
     activate_remote_workspace,
@@ -64,7 +64,7 @@ class _FakeBlobRegistry:
 
 def _workspace_config(tmp_path):
     return Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         file_tools=FileToolsConfig(base_dir=str(tmp_path)),
         command_tools=CommandToolsConfig(
             base_dir=str(tmp_path),

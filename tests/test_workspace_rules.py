@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent_core.agent.prompt_builder import build_agent_system_prompt
-from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 from agent_core.kernel_interface import CoreProfile
 from agent_core.prompts.workspace_rules import (
     discover_workspace_rules,
@@ -103,7 +103,7 @@ class _StubRegistry:
 
 def _make_stub_agent(tmp_path: Path, *, mode: str = "full", has_tools: bool = True):
     cfg = Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         command_tools=CommandToolsConfig(
             workspace_isolation_enabled=True,
             workspace_base_dir=str(tmp_path / "ws"),

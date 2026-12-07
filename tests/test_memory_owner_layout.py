@@ -11,7 +11,7 @@ from agent_core.agent.memory_paths import (
     resolve_memory_owner_paths,
     validate_logic_namespace_segment,
 )
-from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 
 
 def test_validate_rejects_path_and_colon() -> None:
@@ -65,7 +65,7 @@ def test_list_user_ids_under_frontend(tmp_path) -> None:
 
 def test_resolve_memory_owner_paths_uses_linux_home_for_tenant(tmp_path) -> None:
     cfg = Config(
-        llm=LLMConfig(api_key="t", model="t"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="t", model="t")}, active="default"),
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "legacy-mem")),
         command_tools=CommandToolsConfig(
             bash_os_user_enabled=True,

@@ -403,9 +403,6 @@ async def _consume_loop(
                 raw_owner = str(task.metadata.get("memory_owner") or "").strip()
 
             mode = (raw_mode or "").lower()
-            # 兼容老配置：cron / heartbeat 都视为 background
-            if mode in ("cron", "heartbeat"):
-                mode = "background"
 
             frontend_id, dialog_id = _workspace_frontend_user_for_automation_task(
                 raw_owner=raw_owner,

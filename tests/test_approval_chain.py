@@ -9,6 +9,7 @@ import pytest
 from agent_core.bash_runtime import BashRuntime, BashRuntimeConfig
 from agent_core.bash_security import BashSecurity
 from agent_core.config import (
+    ProviderEntry,
     CommandToolsConfig,
     Config,
     LLMConfig,
@@ -33,7 +34,7 @@ pytestmark = pytest.mark.asyncio
 
 def _config(tmp_path) -> Config:
     return Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(acl_base_dir=str(tmp_path / "acl")),
         permissions=PermissionsConfig(
             approvals_reviewer="auto_review",

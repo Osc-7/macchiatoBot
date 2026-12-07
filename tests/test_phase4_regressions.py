@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_core.agent.agent import AgentCore
-from agent_core.config import AgentConfig, CommandToolsConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import AgentConfig, CommandToolsConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 from agent_core.interfaces import AgentRunInput, AgentRunResult
 from agent_core.kernel_interface import CoreProfile
 from agent_core.llm import LLMResponse, ToolCall
@@ -39,7 +39,7 @@ from system.kernel.kernel import AgentKernel
 
 def _test_config(tmp_path: Path) -> Config:
     return Config(
-        llm=LLMConfig(api_key="test", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test-model")}, active="default"),
         agent=AgentConfig(max_iterations=3),
         command_tools=CommandToolsConfig(
             enabled=False,

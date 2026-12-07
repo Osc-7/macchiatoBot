@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_core.agent import AgentCore
-from agent_core.config import AgentConfig, Config, LLMConfig
+from agent_core.config import AgentConfig, Config, LLMConfig, ProviderEntry
 from agent_core.kernel_interface.profile import CoreProfile
 from agent_core.llm import LLMResponse, ToolCall
 from agent_core.mcp.proxy_tool import MCPProxyTool
@@ -314,7 +314,7 @@ class TestAgentKernelMode:
     @pytest.mark.asyncio
     async def test_agent_kernel_flow_search_then_call(self):
         config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
             agent=AgentConfig(
                 working_set_size=2,
                 max_iterations=6,

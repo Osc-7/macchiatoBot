@@ -16,6 +16,7 @@ import pytest
 
 from agent_core.agent.agent import AgentCore
 from agent_core.config import (
+    ProviderEntry,
     ACPAgentConfig,
     CommandToolsConfig,
     Config,
@@ -86,7 +87,7 @@ def _commit_dialogue_turn(
 
 def _minimal_agent_config(tmp_path: Path) -> Config:
     return Config(
-        llm=LLMConfig(api_key="test-key", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test-key", model="test-model")}, active="default"),
         memory=MemoryConfig(
             enabled=True,
             memory_base_dir=str(tmp_path / "mem"),
@@ -558,12 +559,12 @@ async def test_acp_runner_defaults_home_to_principal_os_user_dir(
     )
 
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         multi_agent=MultiAgentConfig(
             acp_agents={
                 "home-check": ACPAgentConfig(
                     command=[sys.executable, "-u", str(acp_script)],
-                    cwd=str(fake_home),
+                    default_cwd=str(fake_home),
                     allowed_roles=["admin"],
                 )
             }

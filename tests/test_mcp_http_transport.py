@@ -25,16 +25,17 @@ from agent_core.mcp.pool import (
 )
 
 
-def test_http_server_auto_infers_streamable_http_and_merges_mcp_servers() -> None:
+def test_http_server_auto_infers_streamable_http_and_forbids_legacy_mcp_servers() -> None:
     cfg = MCPConfig.model_validate(
         {
             "enabled": True,
-            "mcpServers": {
-                "overleaf": {
+            "servers": [
+                {
+                    "name": "overleaf",
                     "url": "https://latexpro.sjtu.edu.cn/project/demo/mcp",
                     "headers": {"Authorization": "Bearer ${env:OVERLEAF_TOKEN}"},
                 }
-            },
+            ],
         }
     )
     assert len(cfg.servers) == 1
@@ -44,6 +45,9 @@ def test_http_server_auto_infers_streamable_http_and_merges_mcp_servers() -> Non
     assert srv.url == "https://latexpro.sjtu.edu.cn/project/demo/mcp"
     assert srv.headers["Authorization"] == "Bearer ${env:OVERLEAF_TOKEN}"
     assert should_pool_mcp_server(srv) is True
+
+    with pytest.raises(ValidationError):
+        MCPConfig.model_validate({"enabled": True, "mcpServers": {"overleaf": {"url": "https://x"}}})
 
 
 def test_http_server_requires_url() -> None:

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from agent_core.config import (
+    ProviderEntry,
     AgentConfig,
     CommandToolsConfig,
     Config,
@@ -81,15 +82,9 @@ class MockTool(BaseTool):
 def mock_config():
     """创建 Mock 配置。使用 sub 模式使传入工具直接可见，便于单测。"""
     return Config(
-        llm=LLMConfig(
-            api_key="test-api-key",
-            model="test-model",
-            temperature=0.7,
-            max_tokens=4096,
-        ),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test-api-key", model="test-model")}, active="default", temperature=0.7, max_tokens=4096),
         agent=AgentConfig(
             max_iterations=5,
-            enable_debug=False,
         ),
     )
 
@@ -434,7 +429,7 @@ class TestToolCallExecution:
     async def test_execute_tool_call_injects_configured_workspace_admin(self, tmp_path):
         """config 中的 workspace admin owner 也要进入工具执行上下文。"""
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
                 workspace_base_dir=str(tmp_path / "workspace_parent"),
@@ -479,7 +474,7 @@ class TestToolCallExecution:
     async def test_execute_tool_call_applies_workspace_path_resolution(self, tmp_path):
         """非 Kernel 直接工具调用也要把文件类参数解析到会话工作区。"""
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             file_tools=FileToolsConfig(base_dir=str(tmp_path)),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
@@ -1089,7 +1084,7 @@ class TestCompressThreshold:
     ):
         """构造最小可用 AgentCore，避开真实 LLM 与磁盘 IO。"""
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="test-model"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default"),
             agent=AgentConfig(max_iterations=1),
         )
         cfg.memory.enabled = False
@@ -1193,7 +1188,7 @@ class TestManualCompressContext:
     @staticmethod
     def _make_agent(*, with_summary_llm: bool, max_working_tokens: int = 200_000):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="test-model"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default"),
             agent=AgentConfig(max_iterations=1),
         )
         cfg.memory.enabled = False
@@ -1300,7 +1295,7 @@ class TestEffectiveMaxTokens:
     @staticmethod
     def _make_agent(*, configured_max: int = 65536):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="test-model", max_tokens=configured_max),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default", max_tokens=configured_max),
             agent=AgentConfig(max_iterations=1),
         )
         cfg.memory.enabled = False
@@ -1412,7 +1407,7 @@ class TestRunLoopToolResultOverflow:
         )
 
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="test-model"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default"),
             agent=AgentConfig(max_iterations=3),
             command_tools=CommandToolsConfig(
                 enabled=False,
@@ -1510,7 +1505,7 @@ class TestRunLoopToolResultOverflow:
             execute_result=ToolResult(success=True, message="done", data={"x": "tiny"}),
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="test-model"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="test-model")}, active="default"),
             agent=AgentConfig(max_iterations=3),
             command_tools=CommandToolsConfig(
                 enabled=False,
@@ -1591,7 +1586,7 @@ class TestMissingToolReasoningCompat:
     @staticmethod
     def _agent_with_provider(provider) -> AgentCore:
         config = Config(
-            llm=LLMConfig(api_key="test", model="test"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
             agent=AgentConfig(max_iterations=5),
         )
         agent = AgentCore(config=config, tools=[])

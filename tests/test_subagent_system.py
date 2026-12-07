@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent_core.config import Config, LLMConfig
+from agent_core.config import Config, LLMConfig, ProviderEntry
 from agent_core.kernel_interface import CoreProfile
 from agent_core.thread.store import ThreadStore
 from system.automation.thread_session import make_thread_session_id, set_thread_runtime
@@ -34,7 +34,7 @@ from system.multi_agent.runners.native_runner import (
 
 
 def _make_pool():
-    pool = CorePool(config=Config(llm=LLMConfig(api_key="k", model="m")))
+    pool = CorePool(config=Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default")))
     scheduler = MagicMock()
     scheduler.inject_turn = MagicMock()
     scheduler.cancel_session_tasks = MagicMock(return_value=True)
@@ -57,12 +57,11 @@ def _registry_config(tmp_path: Path):
     )
 
     return Config(
-        llm=LLMConfig(api_key="test", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test-model")}, active="default"),
         time=TimeConfig(timezone="Asia/Shanghai"),
         memory=MemoryConfig(
             enabled=False,
             memory_base_dir=str(tmp_path / "mem"),
-            long_term_enabled=False,
         ),
         file_tools=FileToolsConfig(enabled=False),
         command_tools=CommandToolsConfig(enabled=False),

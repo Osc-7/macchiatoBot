@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.config import Config, LLMConfig, MemoryConfig
+from agent_core.config import Config, LLMConfig, MemoryConfig, ProviderEntry
 from agent_core.memory.memory_corpus import MemoryCorpus
 from agent_core.memory.memory_docs import (
     normalize_memory_doc_name,
@@ -44,7 +44,7 @@ async def test_memory_store_then_search():
 @pytest.fixture
 def minimal_config():
     return Config(
-        llm=LLMConfig(api_key="t", model="t"), memory=MemoryConfig(enabled=True)
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="t", model="t")}, active="default"), memory=MemoryConfig(enabled=True)
     )
 
 

@@ -51,7 +51,7 @@ def _config(**perms) -> Config:
     fields = {"approvals_reviewer": "auto_review"}
     fields.update(perms)
     return Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(workspace_isolation_enabled=False),
         permissions=PermissionsConfig(**fields),
     )
@@ -95,7 +95,7 @@ def test_review_provider_must_be_an_explicit_fast_model() -> None:
     assert stripped["enable_thinking"] is False
     assert stripped["trust_env"] is False
     missing = Config(
-        llm=LLMConfig(api_key="k", model="slow-thinker"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="slow-thinker")}, active="default"),
         permissions=PermissionsConfig(approvals_reviewer="auto_review"),
     )
     with pytest.raises(RuntimeError, match="auto_review_provider"):
@@ -103,8 +103,6 @@ def test_review_provider_must_be_an_explicit_fast_model() -> None:
 
     configured = Config(
         llm=LLMConfig(
-            api_key="k",
-            model="slow-thinker",
             stream=True,
             max_tokens=8192,
             providers={
@@ -420,7 +418,7 @@ async def test_unattended_source_uses_reviewer_instead_of_hard_deny(
         reviewed = await PermissionBroker(_config()).request(request)
         denied = await PermissionBroker(
             Config(
-                llm=LLMConfig(api_key="k", model="m"),
+                llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
                 permissions=PermissionsConfig(approvals_reviewer="user"),
             )
         ).request(request)

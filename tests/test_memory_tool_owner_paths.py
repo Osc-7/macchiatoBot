@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 from agent_core.kernel_interface import CoreProfile
 from agent_core.memory.memory_docs import resolve_memory_doc_path
 from system.kernel.core_pool import CorePool
@@ -23,7 +23,7 @@ from system.tools.file_tools import _redirect_memory_md_if_needed
 
 def _isolated_config(tmp_path: Path) -> Config:
     return Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         memory=MemoryConfig(
             enabled=True,
             memory_base_dir=str(tmp_path / "memory"),
@@ -113,7 +113,7 @@ def test_memory_docs_and_file_redirect_honor_owner_dir_and_os_user(
 
     # 3. Non-isolated MEMORY.md redirect honors memory_owner_dir too
     cfg_non_iso = Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         memory=MemoryConfig(
             enabled=True,
             memory_base_dir=str(tmp_path / "memory"),

@@ -205,9 +205,7 @@ class LLMClient:
         providers_map = getattr(llm_cfg, "providers", {}) or {}
         if not providers_map:
             raise RuntimeError(
-                "LLMConfig.providers 为空：请在 config.yaml 中配置至少一个 provider，"
-                "或使用老字段 (model/base_url/api_key)，config.py 会自动迁移到 "
-                "providers['default']。"
+                "LLMConfig.providers 为空：请在 config/config.yaml 或 providers.d/*.yaml 中配置至少一个 provider。"
             )
 
         # provider 名 -> 构造该实例时的目录条目指纹（sync_from_catalog 判断是否需重建）

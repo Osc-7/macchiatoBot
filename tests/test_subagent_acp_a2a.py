@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from agent_core.config import (
+    ProviderEntry,
     A2AAgentConfig,
     ACPAgentConfig,
     Config,
@@ -319,7 +320,7 @@ async def test_native_subagent_persists_child_thread_and_delivers_parent_inbox(
     thread_env, tmp_path: Path
 ):
     owner_ref, store, parent_tid, parent_sid = thread_env
-    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    cfg = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"))
     sched = _make_mock_native_scheduler()
     pool = CorePool(config=cfg)
     pool.set_scheduler(sched)
@@ -360,7 +361,7 @@ async def test_wait_subagent_suppresses_duplicate_parent_inbox_notification(
     thread_env,
 ):
     owner_ref, store, parent_tid, parent_sid = thread_env
-    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    cfg = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"))
 
     async def _slow_reply(req):
         await asyncio.sleep(0.08)
@@ -405,7 +406,7 @@ async def test_recover_orphaned_runs_marks_stale_running_subagents_failed(
         title="crashed-sub",
         meta={"runner": "acp", "run_status": "running"},
     )
-    mgr = SubagentManager(config=Config(llm=LLMConfig(api_key="k", model="m")))
+    mgr = SubagentManager(config=Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default")))
     count = mgr.recover_orphaned_runs(store)
     assert count == 1
     meta = store.get_thread(orphan.thread_id)
@@ -433,7 +434,7 @@ async def test_acp_runner_handshake_multiturn_fs_jail_permissions_and_cancel(
     (tmp_path / "escape.txt").write_text("TOP_SECRET", encoding="utf-8")
 
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         multi_agent=MultiAgentConfig(
             acp_agents={
                 "mock-coder": ACPAgentConfig(
@@ -733,7 +734,7 @@ async def test_a2a_runner_discovery_sse_input_required_followup_and_cancel(
 
     transport = httpx.MockTransport(_handler)
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         multi_agent=MultiAgentConfig(
             a2a_agents={
                 "research-bot": A2AAgentConfig(
@@ -819,7 +820,7 @@ async def test_subagent_tools_end_to_end_and_cross_principal_blocked(
     thread_env,
 ):
     owner_ref, store, parent_tid, parent_sid = thread_env
-    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    cfg = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"))
     sched = _make_mock_native_scheduler()
     pool = CorePool(config=cfg)
     pool.set_scheduler(sched)
@@ -950,13 +951,12 @@ async def test_a2a_runner_cancel_sends_tasks_cancel_rpc(thread_env):
         return httpx.Response(404)
 
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         multi_agent=MultiAgentConfig(
             a2a_agents={
                 "slow-bot": A2AAgentConfig(
                     url="https://a2a.example.test",
                     streaming=False,
-                    poll_interval_seconds=0.05,
                     allowed_roles=["admin"],
                 )
             }
@@ -1023,12 +1023,12 @@ async def test_create_subagent_infers_runner_and_enforces_sub_mode_anti_recursio
         )
 
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         multi_agent=MultiAgentConfig(
             acp_agents={
                 "mock-coder": ACPAgentConfig(
                     command=[sys.executable, "-u", str(script_path)],
-                    cwd=str(work_dir),
+                    default_cwd=str(work_dir),
                     allowed_roles=["admin"],
                 )
             },
@@ -1160,7 +1160,7 @@ async def test_wait_for_agent_message_live_wake_prequeued_inbox_and_timeout_clea
     sid_a = parent_sid
     sid_b = make_thread_session_id(owner_ref, t_b.thread_id)
 
-    cfg = Config(llm=LLMConfig(api_key="k", model="m"))
+    cfg = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"))
     pool = CorePool(config=cfg)
     sched = KernelScheduler(kernel=MagicMock(), core_pool=pool)
     pool.set_scheduler(sched)

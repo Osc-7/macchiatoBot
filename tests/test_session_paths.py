@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.config import CommandToolsConfig, Config, LLMConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, ProviderEntry
 from agent_core.agent.session_paths import (
     expand_user_path_str_for_session,
     session_home_path,
@@ -15,7 +15,7 @@ from agent_core.kernel_interface.profile import CoreProfile
 @pytest.fixture
 def isolated_config(tmp_path) -> Config:
     return Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(
             base_dir=str(tmp_path),
             workspace_base_dir=str(tmp_path / "ws"),
@@ -35,7 +35,7 @@ def test_tilde_maps_to_user_cell_when_isolated(isolated_config: Config, tmp_path
 
 def test_tilde_uses_os_home_when_no_isolation(tmp_path) -> None:
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(
             base_dir=str(tmp_path),
             workspace_isolation_enabled=False,
@@ -47,7 +47,7 @@ def test_tilde_uses_os_home_when_no_isolation(tmp_path) -> None:
 
 def test_admin_session_home_uses_own_logic_linux_home(tmp_path) -> None:
     cfg = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(
             base_dir=str(tmp_path),
             workspace_base_dir=str(tmp_path / "ws"),

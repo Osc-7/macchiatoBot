@@ -11,6 +11,7 @@ from agent_core.agent.path_grants import (
     list_ephemeral_path_prefixes,
 )
 from agent_core.config import (
+    ProviderEntry,
     CommandToolsConfig,
     Config,
     FileToolsConfig,
@@ -48,7 +49,7 @@ def clean_permissions():
 
 def config(tmp_path):
     return Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         permissions=PermissionsConfig(approvals_reviewer="auto_review"),
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "memory")),
         command_tools=CommandToolsConfig(

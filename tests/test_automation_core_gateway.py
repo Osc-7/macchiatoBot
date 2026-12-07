@@ -256,8 +256,6 @@ def test_switch_model_without_live_core_stores_preference_in_pool(tmp_path, monk
 
     minimal = Config(
         llm=LLMConfig(
-            api_key="k",
-            model="m",
             providers={
                 "p_a": ProviderEntry(
                     base_url="https://a/v1",
@@ -296,8 +294,6 @@ def test_list_models_fallback_reflects_pool_preferred_without_live_core(
 
     minimal = Config(
         llm=LLMConfig(
-            api_key="k",
-            model="m",
             providers={
                 "p_a": ProviderEntry(
                     base_url="https://a/v1",
@@ -334,8 +330,6 @@ def test_list_models_fallback_when_core_not_in_pool(tmp_path, monkeypatch):
 
     minimal = Config(
         llm=LLMConfig(
-            api_key="k",
-            model="m",
             providers={
                 "only_p": ProviderEntry(
                     base_url="https://example.com/v1",
@@ -371,8 +365,6 @@ def test_register_model_updates_global_config_and_list(tmp_path, monkeypatch):
 
     minimal = Config(
         llm=LLMConfig(
-            api_key="k",
-            model="m",
             providers={
                 "p_a": ProviderEntry(
                     base_url="https://a/v1",

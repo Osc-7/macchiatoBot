@@ -2,7 +2,7 @@
 # Put secrets in repo-root .env; use ${ENV_VAR} in values where noted.
 # LLM providers live in llm/providers.d/*.yaml. Set llm.active to one of those keys.
 # CLI /model lists providers; switch using the same label or key shown in the list.
-# Optional provider_include merges YAML after providers_dir; duplicate keys use the later file.
+# Optional provider_include merges YAML BEFORE providers_dir; duplicate keys use the later file (providers_dir wins).
 # Daemon polls config.yaml / providers_dir / provider_include mtimes and hot-reloads llm.providers.
 # /model add persists to providers_dir/_runtime.yaml. catalog_watch_seconds: 0 disables the watcher.
 
@@ -16,13 +16,45 @@ llm:
   stream: true
   providers_dir: llm/providers.d
   catalog_watch_seconds: 30
+  # frontend_providers:
+  #   shuiyuan: deepseek_flash
 
 # Multimodal: use attach_media so images attach on the next LLM turn.
 multimodal:
   enabled: true
-  model: qwen-vl-max-latest   # null uses the active provider model id
-  max_image_size_mb: 8
-  request_timeout_seconds: 120
+
+# Optional Canvas LMS integration (CANVAS_API_KEY / CANVAS_BASE_URL env vars override).
+canvas:
+  enabled: false
+  api_key: null
+  base_url: "https://oc.sjtu.edu.cn/api/v1"
+  default_days_ahead: 7
+  include_submitted: false
+
+# Optional SJTU 教务课表同步配置.
+sjtu_jw:
+  cookies_path: "./data/sjtu_jw_cookies.json"
+
+# Optional Shuiyuan (Discourse) community integration (SHUIYUAN_USER_API_KEY overrides).
+shuiyuan:
+  enabled: false
+  site_url: "https://shuiyuan.sjtu.edu.cn"
+  db_base_dir: "./data/shuiyuan"
+  owner_username: ""
+  allowed_topic_ids: []
+  invocation_trigger: ""
+  rate_limit:
+    replies_per_minute: 5
+  memory:
+    thread_posts_count: 20
+    chat_limit_per_user: 50
+
+# Optional MCP client servers (supports ${ENV_VAR} and ${env:ENV_VAR} expansion).
+mcp:
+  enabled: false
+  inject_builtin_schedule_mcp: false
+  call_timeout_seconds: 30
+  servers: []
 
 # Declarative jobs; automation_daemon maps them to JobDefinition entries.
 # memory_owner selects whose memory the job runs under: "cli:root" or "feishu:ou_xxx".
@@ -50,8 +82,6 @@ automation:
 
 time:
   timezone: Asia/Shanghai
-  sleep_start: "02:00"   # 按自己的作息改
-  sleep_end: "11:00"
 
 # Required for plan_tasks. Weekday hours below are a real uneven schedule; edit them.
 planning:
@@ -88,12 +118,6 @@ planning:
     difficulty: 0.3
     importance: 0.3
     overdue_bonus: 0.2
-
-storage:
-  type: json
-  data_dir: ./data
-  events_file: events.json
-  tasks_file: tasks.json
 
 file_tools:
   enabled: true
@@ -145,7 +169,10 @@ command_tools:
   # bash_os_tenant_user_prefix: "m_"
   # bash_os_user_home_base_dir: "/home"
   # bash_os_auto_provision_users: true
-  # bash_os_admin_system_users is legacy and is not how bash users are chosen anymore.
+  # bash_os_admin_manage_sudo_group: false
+  # bash_os_admin_manage_sudo_nopasswd: false
+  # bash_os_admin_sudo_group: "sudo"
+  # bash_os_admin_sudoers_dir: "/etc/sudoers.d"
   # 后台 bash job 主动通知配置
   # bash_job_notify_poll_seconds: 3
   # bash_job_status_min_interval_seconds: 5
@@ -170,14 +197,15 @@ agent:
   subagent_max_tokens: null          # null = no cumulative token cap
   subagent_max_context_tokens: null
   subagent_max_iterations: 200
-  enable_debug: true
   working_set_size: 30
+  # turn_timeout_seconds: 3600
 
 tools:
   core_tools:
     - search_tools
     - call_tool
     - bash
+    - ask_user
     - request_permission
   pinned_tools:
     - load_skill
@@ -217,6 +245,9 @@ tools:
     default:
       exposure: pinned
       extra: []
+    shuiyuan:
+      exposure: empty
+      extra: []
     cron:
       exposure: empty
       extra:
@@ -251,19 +282,18 @@ error_reporting:
   notify_chat_id: null          # 为空时回退到 feishu.automation_activity_chat_id
   dedupe_seconds: 300
   public_fallback_enabled: true
-  fallback_reply_enabled: true
 
 feishu:
   enabled: false
-  app_id: "${FEISHU_APP_ID}"
-  app_secret: "${FEISHU_APP_SECRET}"
-  verification_token: ""
-  encrypt_key: ""         # required when payload encryption is on; card buttons need matching setup
+  app_id: ""              # 可通过环境变量 FEISHU_APP_ID 覆盖
+  app_secret: ""          # 可通过环境变量 FEISHU_APP_SECRET 覆盖
+  verification_token: ""  # 可通过环境变量 FEISHU_VERIFICATION_TOKEN 覆盖
+  encrypt_key: ""         # 可通过环境变量 FEISHU_ENCRYPT_KEY 覆盖
   base_url: "https://open.feishu.cn"  # Lark international: https://open.larksuite.com
-  domain: feishu          # feishu or lark
+  timeout_seconds: 15
   automation_ipc_timeout_seconds: 1800
   automation_activity_enabled: true
-  automation_activity_chat_id: ""  # or FEISHU_AUTOMATION_CHAT_ID, e.g. oc_xxx
+  automation_activity_chat_id: ""  # 可通过环境变量 FEISHU_AUTOMATION_CHAT_ID 覆盖，如 oc_xxx
   tool_trace_cards_enabled: true
   reply_format: markdown_card
   assistant_reply_stream: true
@@ -272,17 +302,11 @@ feishu:
   # MACCHIATO_REMOTE_LOGIN_APPROVER_OPEN_IDS / MACCHIATO_REMOTE_LOGIN_APPROVER_USER_IDS）
   remote_login_approver_open_ids: []   # ou_xxx
   remote_login_approver_user_ids: []
-  dangerous_mode_allowed_usernames: []  # dashboard login names allowed to use /dangerously
-  dangerous_mode_allowed_open_ids: []   # ou_xxx
-  # dangerous_mode_allowed_user_ids: []
 
 memory:
   enabled: true
   # 工作记忆上限；8000 会在长会话里过早压缩，丢掉关键上下文
   max_working_tokens: 500000
-  working_summary_threshold: 0.8
-  working_summary_hard_ratio: 2.5
-  working_keep_recent: 3
   context_window_ratio: 0.65
   max_tool_result_tokens: 15000
   tool_result_overflow_dir: .tool_results
@@ -295,8 +319,14 @@ memory:
   force_recall: false
   recent_topic_max_chapters_per_base: 8
   recent_topic_merge_batch: 4
-  cron_write_recent_topic: false
   recent_topic_write_on_compress: true
+  # clear_stale_tool_results: true
+  # keep_recent_tool_results: 6
+  # clear_tool_result_min_tokens: 800
+  # topic_digest_enabled: true
+  # topic_digest_idle_seconds: 7200
+  # topic_digest_scan_interval_seconds: 300
+  # topic_main_seed_max_chars: 6000
   qmd_enabled: true   # requires the qmd binary on PATH; set false if it is not installed
   qmd_command: qmd
   # 跨 Thread 共享实时状态 (LIVE_STATE)
@@ -317,14 +347,8 @@ memory:
 
 logging:
   session_log_dir: ./logs/sessions
-  enable_session_log: true
   enable_detailed_log: true
   max_system_prompt_log_len: 500  # max chars stored per system prompt when detailed log is on
-
-ui:
-  show_draft: summary  # off | summary | full
-  draft_max_chars: 500
-  dim_draft: true
 
 # ==============================================================================
 # 多 Agent 编排与外部 ACP / A2A 出站 Agent 配置（可选）

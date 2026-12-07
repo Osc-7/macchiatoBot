@@ -1,6 +1,6 @@
 """PromptRecipe 与 build_system_prompt 渠道配方测试。"""
 
-from agent_core.config import Config, LLMConfig, SkillsConfig
+from agent_core.config import Config, LLMConfig, SkillsConfig, ProviderEntry
 from agent_core.prompts.loader import (
     PromptRecipe,
     build_system_prompt,
@@ -10,7 +10,7 @@ from agent_core.prompts.loader import (
 
 def _minimal_config() -> Config:
     return Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         skills=SkillsConfig(enabled=[], cli_dir=None),
     )
 

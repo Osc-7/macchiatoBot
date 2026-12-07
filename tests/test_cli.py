@@ -12,6 +12,7 @@ import pytest
 
 import main as cli_module
 from agent_core.config import (
+    ProviderEntry,
     CanvasIntegrationConfig,
     CommandToolsConfig,
     Config,
@@ -33,7 +34,7 @@ class TestBuildToolRegistry:
     """测试 build_tool_registry 构造默认工具集"""
 
     def _tools(self, config: Config | None = None) -> list[BaseTool]:
-        cfg = config or Config(llm=LLMConfig(api_key="x", model="x"))
+        cfg = config or Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"))
         profile = CoreProfile.full_from_config(cfg)
         reg = build_tool_registry(profile=profile, config=cfg)
         return list(reg._tools.values())
@@ -70,7 +71,7 @@ class TestBuildToolRegistry:
     def test_build_tool_registry_includes_file_tools_when_enabled(self):
         """当 file_tools.enabled 时，应包含 read_file, write_file, modify_file"""
         config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
             file_tools=FileToolsConfig(enabled=True, allow_read=True),
         )
         tool_names = [t.name for t in self._tools(config)]
@@ -81,7 +82,7 @@ class TestBuildToolRegistry:
     def test_build_tool_registry_no_bash_in_registry(self):
         """BashTool 由 AgentCore 自注册，不在 build_tool_registry 返回中"""
         config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
             command_tools=CommandToolsConfig(enabled=True, allow_run=True),
         )
         tool_names = [t.name for t in self._tools(config)]
@@ -91,7 +92,7 @@ class TestBuildToolRegistry:
     def test_build_tool_registry_includes_attach_media_when_enabled(self):
         """当 multimodal.enabled 时，应包含 attach_media"""
         config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
             multimodal=MultimodalConfig(enabled=True),
         )
         tool_names = [t.name for t in self._tools(config)]
@@ -102,7 +103,7 @@ class TestBuildToolRegistry:
     ):
         """当 multimodal.enabled 时，应包含 attach_image_to_reply"""
         config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
             multimodal=MultimodalConfig(enabled=True),
         )
         tool_names = [t.name for t in self._tools(config)]
@@ -111,7 +112,7 @@ class TestBuildToolRegistry:
     def test_build_tool_registry_includes_canvas_tool_when_enabled(self):
         """当 canvas.enabled 时，应包含 sync_canvas"""
         config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
             canvas=CanvasIntegrationConfig(
                 enabled=True, api_key="dummy_canvas_key_12345"
             ),
@@ -418,7 +419,7 @@ class TestMainAsync:
     @pytest.mark.asyncio
     async def test_main_async_daemon_not_running(self):
         """测试 daemon 未运行时报错退出"""
-        mock_config = Config(llm=LLMConfig(api_key="x", model="x"))
+        mock_config = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"))
         with patch("main.get_config", return_value=mock_config):
             with patch("main.AutomationIPCClient") as MockIPC:
                 mock_ipc = MagicMock()
@@ -432,7 +433,7 @@ class TestMainAsync:
     @pytest.mark.asyncio
     async def test_main_async_interactive_mode(self):
         """测试交互模式（IPC）"""
-        mock_config = Config(llm=LLMConfig(api_key="x", model="x"))
+        mock_config = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"))
         with patch("main.get_config", return_value=mock_config):
             with patch("main.AutomationIPCClient") as MockIPC:
                 mock_ipc = MagicMock()
@@ -455,7 +456,7 @@ class TestMainAsync:
     @pytest.mark.asyncio
     async def test_main_async_single_command(self):
         """测试单条命令模式（IPC）"""
-        mock_config = Config(llm=LLMConfig(api_key="x", model="x"))
+        mock_config = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"))
         with patch("main.get_config", return_value=mock_config):
             with patch("main.AutomationIPCClient") as MockIPC:
                 mock_ipc = MagicMock()
@@ -477,7 +478,7 @@ class TestMainAsync:
     @pytest.mark.asyncio
     async def test_main_async_close_on_exception(self):
         """测试异常时也能正确关闭 IPC 连接"""
-        mock_config = Config(llm=LLMConfig(api_key="x", model="x"))
+        mock_config = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"))
         with patch("main.get_config", return_value=mock_config):
             with patch("main.AutomationIPCClient") as MockIPC:
                 mock_ipc = MagicMock()

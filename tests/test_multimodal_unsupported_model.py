@@ -1,3 +1,4 @@
+from agent_core.config import ProviderEntry
 """
 非多模态模型 + image_url：OpenAI 等平台通常返回 400（本文件用 mock 固定行为，便于回归）。
 真实探测见 devtools/probe_openai_text_model_with_image.py（需 OPENAI_API_KEY）。
@@ -17,12 +18,7 @@ async def test_openai_style_400_when_text_model_gets_image_url():
     from agent_core.config import Config, LLMConfig
 
     cfg = Config(
-        llm=LLMConfig(
-            api_key="k",
-            model="gpt-3.5-turbo",
-            base_url="https://api.openai.com/v1",
-            stream=False,
-        )
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="gpt-3.5-turbo")}, active="default", stream=False)
     )
 
     req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")

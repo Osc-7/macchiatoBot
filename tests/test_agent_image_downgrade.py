@@ -43,13 +43,11 @@ def _make_config(*, vision_provider: str | None = "qwen3vl") -> Config:
         )
     return Config(
         llm=LLMConfig(
-            api_key="legacy",
-            model="legacy",
             providers=providers,
             active="deepseek",
             vision_provider=vision_provider,
         ),
-        agent=AgentConfig(max_iterations=2, enable_debug=False),
+        agent=AgentConfig(max_iterations=2),
     )
 
 
@@ -144,8 +142,6 @@ async def test_prepare_turn_keeps_pdf_as_path_ref_not_file_block():
     agent = AgentCore(
         config=Config(
             llm=LLMConfig(
-                api_key="legacy",
-                model="legacy",
                 providers={
                     "kimi_like": ProviderEntry(
                         base_url="https://api.kimi.com/coding/v1",
@@ -160,7 +156,7 @@ async def test_prepare_turn_keeps_pdf_as_path_ref_not_file_block():
                 },
                 active="kimi_like",
             ),
-            agent=AgentConfig(max_iterations=2, enable_debug=False),
+            agent=AgentConfig(max_iterations=2),
         )
     )
     await agent.prepare_turn(

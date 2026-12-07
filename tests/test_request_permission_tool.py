@@ -11,7 +11,7 @@ from agent_core.agent.path_grants import (
     clear_ephemeral_path_grants_for_tests,
     load_user_path_prefixes,
 )
-from agent_core.config import CommandToolsConfig, Config, LLMConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, ProviderEntry
 from agent_core.permissions.bash_danger_approvals import (
     clear_bash_danger_grant_for_tests,
     consume_bash_danger_grant,
@@ -39,7 +39,7 @@ def cleanup_permission_hooks():
 @pytest.fixture
 def patched_get_config(monkeypatch, tmp_path):
     c = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(acl_base_dir=str(tmp_path / "acl")),
     )
     import agent_core.config as cfg_mod
@@ -141,7 +141,7 @@ async def test_request_permission_bash_dangerous_registers_grant(
 
 async def test_request_permission_timeout(monkeypatch, tmp_path):
     c = Config(
-        llm=LLMConfig(api_key="k", model="m"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
         command_tools=CommandToolsConfig(acl_base_dir=str(tmp_path / "acl")),
     )
     import agent_core.config as cfg_mod

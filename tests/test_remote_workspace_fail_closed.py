@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_core.config import Config, FileToolsConfig, LLMConfig
+from agent_core.config import Config, FileToolsConfig, LLMConfig, ProviderEntry
 from agent_core.permissions.auto_review import REVIEW_POLICY, build_review_messages
 from agent_core.permissions.broker import PathGrant, PermissionRequest
 from agent_core.remote.worker_registry import (
@@ -39,7 +39,7 @@ def _reset_remote():
 
 def _make_config(tmp_path: Path, *, isolated: bool = True) -> Config:
     return Config(
-        llm=LLMConfig(api_key="test-key", model="test-model"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test-key", model="test-model")}, active="default"),
         file_tools=FileToolsConfig(
             enabled=True,
             allow_read=True,

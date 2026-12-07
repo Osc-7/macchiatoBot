@@ -1,14 +1,14 @@
-"""
-配置加载模块测试
-"""
+"""严格配置包（agent_core.config）单元测试。"""
 
 from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from agent_core.config import (
     AgentConfig,
+    AutomationJobConfig,
     CanvasIntegrationConfig,
     CommandToolsConfig,
     Config,
@@ -20,77 +20,100 @@ from agent_core.config import (
     MultimodalConfig,
     PlanningConfig,
     PlanningWeightsConfig,
+    ProviderEntry,
     ShuiyuanConfig,
-    StorageConfig,
     TimeConfig,
     ToolsConfig,
-    UIConfig,
     find_config_file,
     get_config,
     load_config,
+    persist_runtime_provider,
     reset_config,
+    resolve_runtime_providers_path,
 )
 from agent_core.kernel_interface.profile import CoreProfile
 
 
+def _llm(
+    *,
+    api_key: str = "test-key",
+    model: str = "test-model",
+    base_url: str = "https://api.openai.com/v1",
+    **extra,
+) -> LLMConfig:
+    return LLMConfig(
+        providers={
+            "default": ProviderEntry(
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+            )
+        },
+        active="default",
+        **extra,
+    )
+
+
+_MINIMAL_YAML = """
+llm:
+  active: default
+  providers:
+    default:
+      base_url: "https://api.openai.com/v1"
+      api_key: "minimal-key"
+      model: "minimal-model"
+"""
+
+
 @pytest.fixture(autouse=True)
 def reset_global_config():
-    """每个测试前重置全局配置"""
     reset_config()
     yield
     reset_config()
 
 
 class TestConfigModels:
-    """测试配置模型"""
-
     def test_llm_config_defaults(self):
-        """测试 LLM 配置默认值"""
-        config = LLMConfig(api_key="test-key", model="test-model")
-        assert config.provider == "openai_compatible"
-        assert config.api_key == "test-key"
-        assert config.model == "test-model"
-        assert config.base_url == "https://api.openai.com/v1"
-        assert config.temperature == 0.7
-        assert config.max_tokens == 4096
-        assert config.request_timeout_seconds == 120.0
-        assert config.stream is False
-        assert config.vendor_params == {}
-        assert config.parallel_tool_calls is True
-        assert config.context_window is None
+        cfg = _llm()
+        entry = cfg.providers["default"]
+        assert entry.api_key == "test-key"
+        assert entry.model == "test-model"
+        assert entry.base_url == "https://api.openai.com/v1"
+        assert entry.vendor_params == {}
+        assert entry.capabilities.parallel_tool_calls is True
+        assert entry.capabilities.context_window is None
+        assert cfg.temperature == 0.7
+        assert cfg.max_tokens == 4096
+        assert cfg.request_timeout_seconds == 120.0
+        assert cfg.stream is False
+
+    def test_llm_config_requires_non_empty_providers(self):
+        with pytest.raises(ValidationError):
+            LLMConfig()
+        with pytest.raises(ValidationError):
+            LLMConfig(providers={})
+
+    def test_llm_config_forbids_legacy_top_level_fields(self):
+        with pytest.raises(ValidationError):
+            LLMConfig(api_key="test-key", model="test-model")  # type: ignore[call-arg]
 
     def test_time_config_defaults(self):
-        """测试时间配置默认值"""
-        config = TimeConfig()
-        assert config.timezone == "Asia/Shanghai"
-        assert config.sleep_start == "23:00"
-        assert config.sleep_end == "08:00"
+        cfg = TimeConfig()
+        assert cfg.timezone == "Asia/Shanghai"
+        with pytest.raises(ValidationError):
+            TimeConfig(sleep_start="23:00")  # type: ignore[call-arg]
 
-    def test_feishu_automation_ipc_timeout_default(self):
-        """飞书 automation IPC 读超时与 LLM HTTP 超时解耦，默认应足够长。"""
-        fei = FeishuConfig()
-        assert fei.automation_ipc_timeout_seconds == 1800.0
-
-    def test_shuiyuan_automation_ipc_timeout_default(self):
-        """水源 connector 与飞书一样使用长 IPC 读超时，避免长工具静默时断开。"""
-        sy = ShuiyuanConfig()
-        assert sy.automation_ipc_timeout_seconds == 1800.0
+    def test_feishu_and_shuiyuan_ipc_timeout_defaults(self):
+        assert FeishuConfig().automation_ipc_timeout_seconds == 1800.0
+        assert ShuiyuanConfig().automation_ipc_timeout_seconds == 1800.0
 
     def test_multimodal_config_defaults(self):
-        """测试多模态配置默认值"""
         mm = MultimodalConfig()
         assert mm.enabled is False
-        assert mm.model is None
-        assert mm.max_image_size_mb == 8.0
-
-    def test_storage_config_defaults(self):
-        """测试存储配置默认值"""
-        config = StorageConfig()
-        assert config.type == "json"
-        assert config.data_dir == "./data"
+        with pytest.raises(ValidationError):
+            MultimodalConfig(model="qwen-vl")  # type: ignore[call-arg]
 
     def test_planning_config_defaults(self):
-        """测试规划配置默认值"""
         planning = PlanningConfig()
         assert planning.timezone == "Asia/Shanghai"
         assert planning.lookahead_days == 7
@@ -99,7 +122,6 @@ class TestConfigModels:
         assert isinstance(planning.weights, PlanningWeightsConfig)
 
     def test_canvas_config_defaults(self):
-        """测试 Canvas 配置默认值"""
         canvas = CanvasIntegrationConfig()
         assert canvas.enabled is False
         assert canvas.api_key is None
@@ -107,32 +129,31 @@ class TestConfigModels:
         assert canvas.default_days_ahead == 60
         assert canvas.include_submitted is False
 
-    def test_agent_config_defaults(self):
-        """测试 Agent 配置默认值"""
-        config = AgentConfig()
-        assert config.max_iterations == 300  # 2026-11-12 默认值从 10 提到 300
-        assert config.enable_debug is False
-        assert config.working_set_size == 6
+    def test_agent_config_defaults_and_turn_timeout(self):
+        cfg = AgentConfig()
+        assert cfg.max_iterations == 300
+        assert cfg.working_set_size == 6
+        assert cfg.turn_timeout_seconds == 3600.0
+        with pytest.raises(ValidationError):
+            AgentConfig(enable_debug=True)  # type: ignore[call-arg]
 
     def test_tools_config_defaults(self):
-        """测试工具模板配置默认值"""
-        config = ToolsConfig()
-        assert config.core_tools == [
+        cfg = ToolsConfig()
+        assert cfg.core_tools == [
             "search_tools",
             "call_tool",
             "bash",
             "request_permission",
             "ask_user",
         ]
-        assert "read_file" in config.pinned_tools
-        assert "list_scheduled_jobs" in config.pinned_tools
-        assert "delete_scheduled_job" in config.pinned_tools
-        assert "switch_workspace" in config.pinned_tools
-        assert config.templates["default"].exposure == "pinned"
-        assert "shuiyuan_browse_topic" in config.templates["shuiyuan"].extra
+        assert "read_file" in cfg.pinned_tools
+        assert "list_scheduled_jobs" in cfg.pinned_tools
+        assert "delete_scheduled_job" in cfg.pinned_tools
+        assert "switch_workspace" in cfg.pinned_tools
+        assert cfg.templates["default"].exposure == "pinned"
+        assert "shuiyuan_browse_topic" in cfg.templates["shuiyuan"].extra
 
     def test_shuiyuan_profile_is_full_mode(self):
-        """水源前端默认走 full profile，而不是受限 sub。"""
         profile = CoreProfile.for_shuiyuan(dialog_window_id="alice")
         assert profile.mode == "full"
         assert profile.allowed_tools is None
@@ -141,44 +162,23 @@ class TestConfigModels:
         assert profile.is_tool_allowed("switch_workspace") is False
         assert profile.dialog_window_id == "alice"
 
-    def test_full_config(self):
-        """测试完整配置"""
-        config = Config(
-            llm=LLMConfig(api_key="test-key", model="test-model"),
-            time=TimeConfig(),
-            storage=StorageConfig(),
-            agent=AgentConfig(),
-        )
-        assert config.llm.api_key == "test-key"
-        assert config.time.timezone == "Asia/Shanghai"
-        assert config.storage.type == "json"
-        assert config.agent.max_iterations == 300  # 同上
-        assert config.multimodal.enabled is False
-        assert config.canvas.enabled is False
-
-    def test_file_tools_config_defaults(self):
-        """测试文件工具配置默认值"""
-        ft = FileToolsConfig()
-        assert ft.enabled is True
-        assert ft.allow_read is True
-        assert ft.allow_write is False
-        assert ft.allow_modify is False
-        assert ft.base_dir == "."
-
-    def test_config_has_file_tools_default(self):
-        """测试 Config 未指定 file_tools 时使用默认值"""
-        config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
-        )
-        assert config.file_tools is not None
-        assert config.file_tools.enabled is True
-        assert config.file_tools.allow_write is False
+    def test_full_config_and_defaults(self):
+        cfg = Config(llm=_llm(), time=TimeConfig(), agent=AgentConfig())
+        assert cfg.llm.providers["default"].api_key == "test-key"
+        assert cfg.time.timezone == "Asia/Shanghai"
+        assert cfg.agent.max_iterations == 300
+        assert cfg.multimodal.enabled is False
+        assert cfg.canvas.enabled is False
+        assert cfg.file_tools.enabled is True
+        assert cfg.file_tools.allow_write is False
+        assert cfg.command_tools.enabled is True
+        assert cfg.command_tools.allow_run is True
+        assert cfg.command_tools.agent_wake_inject_enabled is True
+        assert cfg.mcp.enabled is False
+        assert cfg.planning.working_hours == []
 
     def test_command_tools_config_defaults(self):
-        """测试命令工具（bash 会话）配置默认值"""
         ct = CommandToolsConfig()
-        assert ct.enabled is True
-        assert ct.allow_run is True
         assert ct.base_dir == "."
         assert ct.default_timeout_seconds == 30.0
         assert ct.max_timeout_seconds == 300.0
@@ -190,88 +190,62 @@ class TestConfigModels:
         assert ct.bash_extra_write_roots == []
         assert ct.bash_real_home_path_suffixes == []
         assert ct.acl_base_dir == "./data/acl"
+        assert ct.agent_wake_inject_enabled is True
+        with pytest.raises(ValidationError):
+            CommandToolsConfig(bash_os_admin_system_users={"cli:root": "u"})  # type: ignore[call-arg]
 
-    def test_config_has_command_tools_default(self):
-        """测试 Config 未指定 command_tools 时使用默认值"""
-        config = Config(
-            llm=LLMConfig(api_key="x", model="x"),
-        )
-        assert config.command_tools is not None
-        assert config.command_tools.enabled is True
-        assert config.command_tools.allow_run is True
-
-    def test_mcp_config_defaults(self):
-        """测试 MCP 配置默认值"""
+    def test_mcp_server_and_config(self):
         mcp = MCPConfig()
         assert mcp.enabled is False
         assert mcp.inject_builtin_schedule_mcp is False
         assert mcp.call_timeout_seconds == 30
         assert mcp.servers == []
 
-    def test_mcp_server_config(self):
-        """测试 MCP Server 配置"""
         server = MCPServerConfig(
             name="demo",
             command="python",
             args=["-m", "demo_server"],
         )
-        assert server.name == "demo"
         assert server.transport == "stdio"
         assert server.enabled is True
-        assert server.args == ["-m", "demo_server"]
 
-    def test_config_has_mcp_default(self):
-        """测试 Config 未指定 mcp 时使用默认值"""
-        config = Config(llm=LLMConfig(api_key="x", model="x"))
-        assert config.mcp is not None
-        assert config.mcp.enabled is False
+        with pytest.raises(ValidationError):
+            MCPServerConfig(name="bad", transport="streamable-http", url="https://x")  # type: ignore[arg-type]
 
-    def test_ui_config_defaults(self):
-        """测试 UI 配置默认值"""
-        ui = UIConfig()
-        assert ui.show_draft == "summary"
-        assert ui.draft_max_chars == 500
-        assert ui.dim_draft is True
+    def test_automation_job_strict_core_mode_and_run_at_one_shot(self):
+        job = AutomationJobConfig(
+            name="once_job",
+            description="ping",
+            run_at="2026-12-31T23:59:00",
+            core_mode="background",
+        )
+        assert job.one_shot is True
 
-    def test_config_has_ui_default(self):
-        """测试 Config 未指定 ui 时使用默认值"""
-        config = Config(llm=LLMConfig(api_key="x", model="x"))
-        assert config.ui is not None
-        assert config.ui.show_draft == "summary"
-
-    def test_config_has_planning_default(self):
-        """测试 Config 未指定 planning 时使用默认值"""
-        config = Config(llm=LLMConfig(api_key="x", model="x"))
-        assert config.planning is not None
-        assert config.planning.working_hours == []
+        with pytest.raises(ValidationError):
+            AutomationJobConfig(name="bad_mode", description="x", core_mode="cron")  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            AutomationJobConfig(name="bad_alias", description="x", interval_time=10)  # type: ignore[call-arg]
 
 
 class TestLoadConfig:
-    """测试配置加载"""
-
-    def test_load_valid_config(self, tmp_path):
-        """测试加载有效配置文件"""
+    def test_load_valid_config_preserves_default_tool_templates(self, tmp_path):
         config_content = """
 llm:
-  provider: "doubao"
-  api_key: "test-api-key"
-  base_url: "https://ark.cn-beijing.volces.com/api/v3"
-  model: "ep-20250117123456"
+  active: doubao
   temperature: 0.5
   max_tokens: 2048
+  providers:
+    doubao:
+      base_url: "https://ark.cn-beijing.volces.com/api/v3"
+      api_key: "test-api-key"
+      model: "ep-20250117123456"
 
 time:
   timezone: "Asia/Shanghai"
-  sleep_start: "23:00"
-  sleep_end: "08:00"
-
-storage:
-  type: "json"
-  data_dir: "./data"
 
 agent:
   max_iterations: 5
-  enable_debug: true
+  turn_timeout_seconds: 1200
 
 planning:
   timezone: "Asia/Shanghai"
@@ -285,214 +259,102 @@ planning:
         config_file = tmp_path / "config.yaml"
         config_file.write_text(config_content, encoding="utf-8")
 
-        config = load_config(config_file)
+        cfg = load_config(config_file)
+        assert cfg.llm.providers["doubao"].api_key == "test-api-key"
+        assert cfg.llm.providers["doubao"].model == "ep-20250117123456"
+        assert cfg.llm.temperature == 0.5
+        assert cfg.agent.max_iterations == 5
+        assert cfg.agent.turn_timeout_seconds == 1200
+        assert cfg.planning.working_hours[0].start == "09:00"
+        # Regression: omitting tools.templates in YAML must keep default templates
+        assert {"default", "shuiyuan", "cron"} <= set(cfg.tools.templates.keys())
 
-        assert config.llm.api_key == "test-api-key"
-        assert config.llm.model == "ep-20250117123456"
-        assert config.llm.temperature == 0.5
-        assert config.time.timezone == "Asia/Shanghai"
-        assert config.agent.max_iterations == 5
-        assert config.agent.enable_debug is True
-        assert config.planning.working_hours[0].weekday == 1
-        assert config.planning.working_hours[0].start == "09:00"
-
-    def test_load_minimal_config(self, tmp_path):
-        """测试加载最小配置（只包含必需字段）"""
-        config_content = """
-llm:
-  api_key: "minimal-key"
-  model: "minimal-model"
-"""
+    @pytest.mark.parametrize(
+        "extra_yaml",
+        [
+            "storage:\n  type: json\n",
+            "ui:\n  show_draft: summary\n",
+            "user:\n  name: alice\n",
+            "agent:\n  tool_mode: kernel\n",
+            "agent:\n  enable_debug: true\n",
+            "feishu:\n  domain: feishu\n",
+            "shuiyuan:\n  db_path: ./data/x.db\n",
+            "memory:\n  short_term_k: 5\n",
+            "logging:\n  enable_session_log: true\n",
+            "error_reporting:\n  fallback_reply_enabled: true\n",
+        ],
+    )
+    def test_load_rejects_removed_or_unknown_keys(self, tmp_path, extra_yaml):
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
+        config_file.write_text(_MINIMAL_YAML + "\n" + extra_yaml, encoding="utf-8")
+        with pytest.raises(ValidationError):
+            load_config(config_file)
 
-        config = load_config(config_file)
-
-        assert config.llm.api_key == "minimal-key"
-        assert config.llm.model == "minimal-model"
-        # 验证默认值
-        assert config.llm.provider == "openai_compatible"
-        assert config.llm.base_url == "https://api.openai.com/v1"
-        assert config.llm.temperature == 0.7
-        assert config.time.timezone == "Asia/Shanghai"
-        assert config.storage.type == "json"
-
-    def test_load_legacy_tool_mode_migrates_to_tools(self, tmp_path):
-        """旧 agent.tool_mode/source_overrides/pinned_tools 应迁移为 tools 配置。"""
-        config_content = """
-llm:
-  api_key: "legacy-key"
-  model: "legacy-model"
-agent:
-  tool_mode: "kernel"
-  source_overrides:
-    shuiyuan: "sub"
-  pinned_tools:
-    - "read_file"
-    - "write_file"
-"""
+    def test_load_ignores_legacy_openai_env_vars_without_crashing(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "should-not-inject-top-level")
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-4o")
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
+        config_file.write_text(_MINIMAL_YAML, encoding="utf-8")
 
-        config = load_config(config_file)
+        cfg = load_config(config_file)
+        assert cfg.llm.providers["default"].api_key == "minimal-key"
+        assert cfg.llm.providers["default"].model == "minimal-model"
 
-        assert config.tools.pinned_tools == ["read_file", "write_file"]
-        assert config.tools.templates["default"].exposure == "pinned"
-        assert config.tools.templates["shuiyuan"].exposure == "empty"
-
-    def test_load_nonexistent_file(self):
-        """测试加载不存在的文件"""
+    def test_load_nonexistent_and_empty_file(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             load_config(Path("/nonexistent/config.yaml"))
 
-    def test_load_empty_file(self, tmp_path):
-        """测试加载空文件"""
-        config_file = tmp_path / "empty.yaml"
-        config_file.write_text("", encoding="utf-8")
-
+        empty = tmp_path / "empty.yaml"
+        empty.write_text("", encoding="utf-8")
         with pytest.raises(ValueError, match="配置文件为空"):
-            load_config(config_file)
+            load_config(empty)
 
-
-class TestLegacyLlmMigration:
-    """旧版 llm 段字段迁入 vendor_params"""
-
-    def test_legacy_fields_migrate_to_vendor_params(self, tmp_path):
-        config_content = """
-llm:
-  api_key: "k"
-  model: "m"
-  enable_thinking: true
-  thinking_budget: 128
-  enable_search: false
-  search_options:
-    forced_search: true
-    search_strategy: "max"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        vp = config.llm.vendor_params
-        assert vp.get("enable_thinking") is True
-        assert vp.get("thinking_budget") == 128
-        assert vp.get("enable_search") is False
-        assert isinstance(vp.get("search_options"), dict)
-        assert vp["search_options"]["forced_search"] is True
-
-
-class TestEnvOverride:
-    """测试环境变量覆盖"""
-
-    def test_api_key_override(self, tmp_path, monkeypatch):
-        """测试环境变量覆盖 API Key"""
-        monkeypatch.setenv("DOUBAO_API_KEY", "env-api-key")
-
-        config_content = """
-llm:
-  provider: "doubao"
-  api_key: "file-api-key"
-  model: "test-model"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        assert config.llm.api_key == "env-api-key"
-
-    def test_model_override(self, tmp_path, monkeypatch):
-        """测试环境变量覆盖模型"""
-        monkeypatch.setenv("DOUBAO_MODEL", "env-model")
-
-        config_content = """
-llm:
-  provider: "doubao"
-  api_key: "test-key"
-  model: "file-model"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        assert config.llm.model == "env-model"
-
-    def test_openai_compatible_env_override(self, tmp_path, monkeypatch):
-        """OPENAI_* 环境变量覆盖通用 OpenAI 兼容端点"""
-        monkeypatch.setenv("OPENAI_API_KEY", "oai-key")
-        monkeypatch.setenv("OPENAI_BASE_URL", "https://example.com/v1")
-        monkeypatch.setenv("OPENAI_MODEL", "gpt-4o")
-        monkeypatch.setenv("OPENAI_SUMMARY_MODEL", "gpt-4o-mini")
-
-        config_content = """
-llm:
-  api_key: "file-key"
-  model: "file-model"
-  summary_model: null
-  base_url: "https://api.openai.com/v1"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        assert config.llm.provider == "openai_compatible"
-        assert config.llm.api_key == "oai-key"
-        assert config.llm.base_url == "https://example.com/v1"
-        assert config.llm.model == "gpt-4o"
-        assert config.llm.summary_model == "gpt-4o-mini"
-
-    def test_canvas_api_key_override(self, tmp_path, monkeypatch):
-        """测试环境变量覆盖 Canvas API Key"""
+    def test_canvas_and_mcp_env_overrides(self, tmp_path, monkeypatch):
         monkeypatch.setenv("CANVAS_API_KEY", "env-canvas-key")
-
-        config_content = """
-llm:
-  api_key: "test-key"
-  model: "test-model"
+        monkeypatch.setenv("DEMO_MCP_TOKEN", "secret-tok")
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            _MINIMAL_YAML
+            + """
 canvas:
   enabled: true
   api_key: "file-canvas-key"
-"""
+mcp:
+  enabled: true
+  servers:
+    - name: demo
+      url: "https://example.test/mcp"
+      headers:
+        Authorization: "Bearer ${env:DEMO_MCP_TOKEN}"
+""",
+            encoding="utf-8",
+        )
+        cfg = load_config(config_file)
+        assert cfg.canvas.api_key == "env-canvas-key"
+        assert cfg.mcp.servers[0].headers["Authorization"] == "Bearer secret-tok"
+
+    def test_config_example_yaml_strict_schema_sync(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        example_path = repo_root / "config" / "config.example.yaml"
+        raw = yaml.safe_load(example_path.read_text(encoding="utf-8"))
+        assert isinstance(raw, dict)
+        expected_sections = set(Config.model_fields.keys())
+        missing = expected_sections - set(raw.keys())
+        extra = set(raw.keys()) - expected_sections
+        assert not missing, f"config.example.yaml missing top-level sections: {missing}"
+        assert not extra, f"config.example.yaml has unknown top-level sections: {extra}"
+        cfg = load_config(example_path)
+        assert cfg.llm.providers
+
+
+class TestProvidersMapAndFragments:
+    def test_providers_map_and_active(self, tmp_path):
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-        assert config.canvas.api_key == "env-canvas-key"
-
-
-class TestProvidersMapMigration:
-    """LLMConfig 旧字段 → providers map 的迁移"""
-
-    def test_legacy_top_level_llm_migrates_to_default_provider(self, tmp_path):
-        """老 config（仅有顶层 api_key / model）应被迁移到 providers['default']。"""
-        config_content = """
+        config_file.write_text(
+            """
 llm:
-  api_key: "legacy-k"
-  base_url: "https://legacy.example/v1"
-  model: "legacy-model"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        assert "default" in config.llm.providers
-        default = config.llm.providers["default"]
-        assert default.api_key == "legacy-k"
-        assert default.base_url == "https://legacy.example/v1"
-        assert default.model == "legacy-model"
-        # active 未显式指定时应指向 default
-        assert config.llm.active == "default"
-
-    def test_new_providers_map_and_active(self, tmp_path):
-        """新风格 providers map 应原样解析，active 指向期望的 provider。"""
-        config_content = """
-llm:
-  api_key: "k"
-  model: "m"
   active: "deepseek"
   vision_provider: "qwen3vl"
   providers:
@@ -508,21 +370,19 @@ llm:
       model: "qwen"
       capabilities:
         vision: true
-"""
+""",
+            encoding="utf-8",
+        )
+        cfg = load_config(config_file)
+        assert set(cfg.llm.providers.keys()) == {"deepseek", "qwen3vl"}
+        assert cfg.llm.providers["qwen3vl"].capabilities.vision is True
+        assert cfg.llm.active == "deepseek"
+        assert cfg.llm.vision_provider == "qwen3vl"
+
+    def test_provider_pricing_table_keeps_currency_metadata(self, tmp_path):
         config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        assert set(config.llm.providers.keys()) == {"deepseek", "qwen3vl"}
-        assert config.llm.providers["qwen3vl"].capabilities.vision is True
-        assert config.llm.providers["deepseek"].capabilities.vision is False
-        assert config.llm.active == "deepseek"
-        assert config.llm.vision_provider == "qwen3vl"
-
-    def test_provider_pricing_table(self, tmp_path):
-        """provider.pricing 应随具体模型配置解析。"""
-        config_content = """
+        config_file.write_text(
+            """
 llm:
   active: "deepseek"
   providers:
@@ -546,296 +406,117 @@ llm:
           - input_token_limit: 128000
             input_per_million: 0.8
             output_per_million: 4.8
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config = load_config(config_file)
-
-        ds = config.llm.providers["deepseek"].pricing
+""",
+            encoding="utf-8",
+        )
+        cfg = load_config(config_file)
+        ds = cfg.llm.providers["deepseek"].pricing
         assert ds is not None
         assert ds.currency == "USD"
         assert ds.cny_per_currency_unit == 7.25
-        assert ds.input_cache_hit_per_million == 0.028
-        qwen = config.llm.providers["qwen"].pricing
+        qwen = cfg.llm.providers["qwen"].pricing
         assert qwen is not None
         assert qwen.tiers[0].input_token_limit == 128000
 
     def test_provider_env_var_expansion(self, tmp_path, monkeypatch):
-        """providers 下 ${ENV_VAR} 语法应由加载器就地展开。"""
         monkeypatch.setenv("SJTU_API_KEY", "env-sjtu-key")
-        config_content = """
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text(
+            """
 llm:
-  api_key: "k"
-  model: "m"
   providers:
     sjtu:
       base_url: "https://models.sjtu.edu.cn/v1"
       api_key: "${SJTU_API_KEY}"
       model: "deepseek-chat"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-        config = load_config(config_file)
-        assert config.llm.providers["sjtu"].api_key == "env-sjtu-key"
-
-    def test_provider_include_merges_fragments(self, tmp_path):
-        """llm.provider_include 应将 YAML 片段合并进 providers。"""
-        frag = tmp_path / "extra.yaml"
-        frag.write_text(
-            """
-moonshot_a:
-  label: "Kimi A"
-  base_url: "https://api.moonshot.cn/v1"
-  api_key: "k-a"
-  model: "kimi-k2.5"
-  capabilities:
-    vision: true
 """,
+            encoding="utf-8",
+        )
+        cfg = load_config(config_file)
+        assert cfg.llm.providers["sjtu"].api_key == "env-sjtu-key"
+
+    def test_provider_include_merges_before_providers_dir(self, tmp_path):
+        (tmp_path / "inc.yaml").write_text(
+            "dup:\n  base_url: https://inc/v1\n  api_key: i\n  model: m-inc\n",
+            encoding="utf-8",
+        )
+        prov_dir = tmp_path / "prov.d"
+        prov_dir.mkdir()
+        (prov_dir / "01.yaml").write_text(
+            "dup:\n  base_url: https://dir/v1\n  api_key: d\n  model: m-dir\n",
             encoding="utf-8",
         )
         main = tmp_path / "config.yaml"
         main.write_text(
-            f"""
-llm:
-  api_key: "k"
-  model: "m"
-  provider_include:
-    - extra.yaml
-  providers:
-    local:
-      base_url: "https://example.com/v1"
-      api_key: "k-local"
-      model: "local-m"
-      capabilities:
-        vision: false
-""",
+            "llm:\n  provider_include:\n    - inc.yaml\n  providers_dir: prov.d\n",
             encoding="utf-8",
         )
-        config = load_config(main)
-        assert set(config.llm.providers.keys()) == {"local", "moonshot_a"}
-        assert config.llm.providers["moonshot_a"].label == "Kimi A"
-        assert config.llm.providers["moonshot_a"].model == "kimi-k2.5"
-
-    def test_provider_include_override_order(self, tmp_path):
-        """同名 provider：后加载的 provider_include 覆盖前者。"""
-        (tmp_path / "first.yaml").write_text(
-            """
-dup:
-  base_url: "https://a/v1"
-  api_key: "a"
-  model: "m1"
-""",
-            encoding="utf-8",
-        )
-        (tmp_path / "second.yaml").write_text(
-            """
-dup:
-  base_url: "https://b/v1"
-  api_key: "b"
-  model: "m2"
-""",
-            encoding="utf-8",
-        )
-        main = tmp_path / "config.yaml"
-        main.write_text(
-            """
-llm:
-  api_key: "k"
-  model: "m"
-  provider_include:
-    - first.yaml
-    - second.yaml
-  providers: {}
-""",
-            encoding="utf-8",
-        )
-        config = load_config(main)
-        assert config.llm.providers["dup"].model == "m2"
-        assert config.llm.providers["dup"].base_url == "https://b/v1"
-
-    def test_providers_dir_merges_yaml_files(self, tmp_path):
-        """llm.providers_dir 合并目录内全部 *.yaml。"""
-        d = tmp_path / "prov.d"
-        d.mkdir()
-        (d / "01_x.yaml").write_text(
-            """
-from_dir:
-  base_url: "https://x/v1"
-  api_key: "x"
-  model: "mx"
-""",
-            encoding="utf-8",
-        )
-        main = tmp_path / "config.yaml"
-        main.write_text(
-            """
-llm:
-  api_key: "k"
-  model: "m"
-  providers_dir: prov.d
-  providers: {}
-""",
-            encoding="utf-8",
-        )
-        config = load_config(main)
-        assert "from_dir" in config.llm.providers
-        assert config.llm.providers["from_dir"].model == "mx"
-
-    def test_providers_dir_resolves_from_repo_root_config(self, tmp_path):
-        """主配置在仓库根 config.yaml 时，providers_dir: llm/providers.d 可落到 config/llm/providers.d。"""
-        repo = tmp_path / "repo"
-        nested = repo / "config" / "llm" / "providers.d"
-        nested.mkdir(parents=True)
-        (nested / "z.yaml").write_text(
-            "remote:\n"
-            "  base_url: https://example.com/v1\n"
-            "  api_key: rk\n"
-            "  model: rm\n",
-            encoding="utf-8",
-        )
-        main = repo / "config.yaml"
-        main.write_text(
-            "llm:\n  api_key: k\n  model: m\n  providers_dir: llm/providers.d\n",
-            encoding="utf-8",
-        )
-        config = load_config(main)
-        assert "remote" in config.llm.providers
-        assert config.llm.providers["remote"].model == "rm"
+        cfg = load_config(main)
+        assert cfg.llm.providers["dup"].model == "m-dir"
 
     def test_provider_fragment_with_top_level_providers_key(self, tmp_path):
-        """片段文件可写 providers: {{ ... }} 包裹。"""
         (tmp_path / "wrap.yaml").write_text(
-            """
-providers:
-  wrapped:
-    base_url: "https://w/v1"
-    api_key: "w"
-    model: "mw"
-""",
+            "providers:\n  wrapped:\n    base_url: https://w/v1\n    api_key: w\n    model: mw\n",
             encoding="utf-8",
         )
         main = tmp_path / "config.yaml"
         main.write_text(
-            """
-llm:
-  api_key: "k"
-  model: "m"
-  provider_include:
-    - wrap.yaml
-  providers: {}
-""",
+            "llm:\n  provider_include:\n    - wrap.yaml\n",
             encoding="utf-8",
         )
-        config = load_config(main)
-        assert config.llm.providers["wrapped"].model == "mw"
+        cfg = load_config(main)
+        assert cfg.llm.providers["wrapped"].model == "mw"
 
 
-class TestGlobalConfig:
-    """测试全局配置"""
-
-    def test_get_config_singleton(self, tmp_path, monkeypatch):
-        """测试全局配置单例"""
-        # 修改工作目录到临时目录
+class TestGlobalAndFindConfig:
+    def test_get_and_reset_config_singleton(self, tmp_path, monkeypatch):
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir()
+        (cfg_dir / "config.yaml").write_text(_MINIMAL_YAML, encoding="utf-8")
         monkeypatch.chdir(tmp_path)
 
-        config_content = """
-llm:
-  api_key: "singleton-key"
-  model: "singleton-model"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config1 = get_config()
-        config2 = get_config()
-
-        assert config1 is config2
-        assert config1.llm.api_key == "singleton-key"
-
-    def test_reset_config(self, tmp_path, monkeypatch):
-        """测试重置全局配置"""
-        monkeypatch.chdir(tmp_path)
-
-        config_content = """
-llm:
-  api_key: "reset-key"
-  model: "reset-model"
-"""
-        config_file = tmp_path / "config.yaml"
-        config_file.write_text(config_content, encoding="utf-8")
-
-        config1 = get_config()
+        c1 = get_config()
+        c2 = get_config()
+        assert c1 is c2
         reset_config()
-        config2 = get_config()
+        c3 = get_config()
+        assert c3 is not c1
+        assert c3.llm.providers["default"].api_key == "minimal-key"
 
-        # 重置后应该是新实例
-        assert config1 is not config2
-        # 但值应该相同
-        assert config1.llm.api_key == config2.llm.api_key
-
-
-class TestFindConfigFile:
-    """测试配置文件查找"""
-
-    def test_find_in_cwd(self, tmp_path, monkeypatch):
-        """测试在当前工作目录下查找 config/config.yaml"""
-        nested = tmp_path / "config"
-        nested.mkdir()
-        config_file = nested / "config.yaml"
-        config_file.write_text("llm:\n  api_key: key\n  model: model", encoding="utf-8")
-
-        monkeypatch.chdir(tmp_path)
-        found = find_config_file()
-
-        assert found == config_file
-
-    def test_find_not_found(self, tmp_path, monkeypatch):
-        """测试未找到配置文件"""
-        # 创建一个完全隔离的临时目录
-        isolated_dir = tmp_path / "isolated"
-        isolated_dir.mkdir()
-
-        # 修改工作目录
-        monkeypatch.chdir(isolated_dir)
-
-        # 由于 find_config_file 会回退到项目根目录下的 config/config.yaml，
-        # 而真实仓库可能带有该文件，所以这个测试验证的是
-        # 当配置文件不在当前目录时能正确回退到项目根目录
-        # 我们需要 mock 一个场景让两个位置都没有配置文件
+    def test_find_config_ignores_legacy_root_config_yaml(self, tmp_path, monkeypatch):
         import agent_core.config as config_module
 
-        # Mock __file__ 使项目根目录指向一个没有配置文件的位置
+        (tmp_path / "config.yaml").write_text(_MINIMAL_YAML, encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
         fake_file = str(tmp_path / "fake_location" / "config.py")
         monkeypatch.setattr(config_module, "__file__", fake_file)
 
         with pytest.raises(FileNotFoundError, match="未找到主配置文件"):
             find_config_file()
 
+    def test_find_in_cwd_config_dir(self, tmp_path, monkeypatch):
+        nested = tmp_path / "config"
+        nested.mkdir()
+        cfg_file = nested / "config.yaml"
+        cfg_file.write_text(_MINIMAL_YAML, encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        assert find_config_file() == cfg_file
+
 
 class TestRuntimeProviderRegistration:
-    """运行时 provider 注册与持久化。"""
-
     def test_persist_runtime_provider_merges_entries(self, tmp_path, monkeypatch):
-        from agent_core.config import (
-            persist_runtime_provider,
-            resolve_runtime_providers_path,
-        )
-
         cfg_dir = tmp_path / "config"
         prov_dir = cfg_dir / "llm" / "providers.d"
         prov_dir.mkdir(parents=True)
-        main = cfg_dir / "config.yaml"
-        main.write_text(
-            "llm:\n  api_key: k\n  model: m\n  providers_dir: llm/providers.d\n",
+        (prov_dir / "base.yaml").write_text(
+            "base:\n  base_url: https://base/v1\n  api_key: kb\n  model: mb\n",
             encoding="utf-8",
         )
+        main = cfg_dir / "config.yaml"
+        main.write_text("llm:\n  providers_dir: llm/providers.d\n", encoding="utf-8")
         monkeypatch.chdir(tmp_path)
-        config = load_config(main)
-        monkeypatch.setattr(
-            "agent_core.config.get_config",
-            lambda: config,
-        )
+        cfg = load_config(main)
+        monkeypatch.setattr("agent_core.config.get_config", lambda: cfg)
 
         path = resolve_runtime_providers_path(main)
         assert path.name == "_runtime.yaml"
@@ -851,7 +532,6 @@ class TestRuntimeProviderRegistration:
             {"base_url": "https://b/v1", "api_key": "k", "model": "mb"},
             config_path=main,
         )
-        assert path.is_file()
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert set(loaded.keys()) == {"first", "second"}
         assert loaded["second"]["model"] == "mb"

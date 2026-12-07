@@ -22,7 +22,7 @@ from agent_core.bash_runtime import BashRuntime, BashRuntimeConfig
 from agent_core.bash_security import (
     BashSecurity,
 )
-from agent_core.config import CommandToolsConfig, Config, LLMConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, ProviderEntry
 from agent_core.kernel_interface.profile import CoreProfile
 from agent_core.permissions.bash_danger_approvals import (
     clear_bash_danger_grant_for_tests,
@@ -48,7 +48,7 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture
 def permission_config(monkeypatch, tmp_path):
     cfg = Config(
-        llm=LLMConfig(api_key="test", model="test"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         command_tools=CommandToolsConfig(acl_base_dir=str(tmp_path / "acl")),
     )
     import agent_core.config as cfg_mod

@@ -42,7 +42,7 @@ def build_provider_entry(name: str, raw: Dict[str, Any]) -> ProviderEntry:
     if not isinstance(raw, dict):
         raise ValueError(f"provider {name!r} 条目必须是 dict")
     holder: Dict[str, Any] = {name: dict(raw)}
-    config_mod._expand_env_vars_in_providers(holder)
+    config_mod.expand_env_vars_in_providers(holder)
     return ProviderEntry(**holder[name])
 
 
@@ -284,13 +284,13 @@ def catalog_watch_paths(config_path: Optional[Path] = None) -> List[Path]:
         rel_s = str(rel or "").strip()
         if not rel_s:
             continue
-        p = config_mod._resolve_llm_provider_file(rel_s, cfg_path)
+        p = config_mod.resolve_llm_provider_file(rel_s, cfg_path)
         if p is not None:
             out.append(p)
 
     pd = str(llm_raw.get("providers_dir") or "").strip()
     if pd:
-        d = config_mod._resolve_llm_providers_dir(pd, cfg_path)
+        d = config_mod.resolve_llm_providers_dir(pd, cfg_path)
         if d is not None:
             out.append(d)
             out.extend(sorted(d.glob("*.yaml")) + sorted(d.glob("*.yml")))

@@ -11,8 +11,6 @@ from agent_core.llm.provider_resolve import resolve_llm_provider_key
 def _cfg() -> Config:
     return Config(
         llm=LLMConfig(
-            api_key="k",
-            model="m",
             providers={
                 "kimi_k25": ProviderEntry(
                     base_url="https://api.moonshot.cn/v1",

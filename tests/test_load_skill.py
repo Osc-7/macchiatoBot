@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_core.config import CommandToolsConfig, Config, LLMConfig, SkillsConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, SkillsConfig, ProviderEntry
 from agent_core.prompts.loader import (
     _format_skills_index,
     _parse_skill_frontmatter,
@@ -77,13 +77,13 @@ class TestLoadSkillTool:
     @pytest.fixture
     def config_with_skills(self):
         return Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills__enabled=["my-skill"],
         )
 
     def test_get_definition(self):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["my-skill"]),
         )
         tool = LoadSkillTool(config=cfg)
@@ -94,7 +94,7 @@ class TestLoadSkillTool:
     @pytest.mark.asyncio
     async def test_execute_empty_skill_name(self):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=[]),
         )
         tool = LoadSkillTool(config=cfg)
@@ -105,7 +105,7 @@ class TestLoadSkillTool:
     @pytest.mark.asyncio
     async def test_execute_skill_not_found(self):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["enabled-skill"]),
         )
         tool = LoadSkillTool(config=cfg)
@@ -122,7 +122,7 @@ class TestLoadSkillTool:
             encoding="utf-8",
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["example"], cli_dir=str(tmp_path)),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
@@ -147,7 +147,7 @@ class TestLoadSkillTool:
             encoding="utf-8",
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["example"]),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
@@ -192,7 +192,7 @@ class TestLoadSkillTool:
             encoding="utf-8",
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["example"]),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
@@ -232,7 +232,7 @@ class TestLoadSkillTool:
             encoding="utf-8",
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["example"]),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
@@ -241,7 +241,6 @@ class TestLoadSkillTool:
                 workspace_admin_memory_owners=["feishu:u9"],
                 bash_os_user_enabled=True,
                 bash_os_user_home_base_dir=str(homes),
-                bash_os_admin_system_users={"feishu:u9": "mac_admin"},
             ),
         )
         tool = LoadSkillTool(config=cfg)
@@ -275,7 +274,7 @@ class TestLoadSkillTool:
             encoding="utf-8",
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["example"]),
             command_tools=CommandToolsConfig(
                 base_dir=str(tmp_path),
@@ -340,7 +339,7 @@ class TestLoadSkillTool:
                 resolved_path=str(tmp_path / "remote-proj"),
             )
             cfg = Config(
-                llm=LLMConfig(api_key="k", model="m"),
+                llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
                 skills=SkillsConfig(enabled=["example"]),
                 command_tools=CommandToolsConfig(
                     base_dir=str(tmp_path),
@@ -400,7 +399,7 @@ class TestLoadSkillTool:
             )
             tool = LoadSkillTool(
                 config=Config(
-                    llm=LLMConfig(api_key="k", model="m"),
+                    llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
                     skills=SkillsConfig(enabled=["example"]),
                 )
             )
@@ -417,7 +416,7 @@ class TestLoadSkillTool:
 class TestBuildSystemPromptSkills:
     def test_skills_empty_no_section(self):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=[], cli_dir=None),
         )
         prompt = build_system_prompt(
@@ -435,7 +434,7 @@ class TestBuildSystemPromptSkills:
             encoding="utf-8",
         )
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=["example"], cli_dir=str(tmp_path)),
         )
         prompt = build_system_prompt(
@@ -448,7 +447,7 @@ class TestBuildSystemPromptSkills:
 
     def test_skills_index_override_used_for_remote(self):
         cfg = Config(
-            llm=LLMConfig(api_key="k", model="m"),
+            llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="m")}, active="default"),
             skills=SkillsConfig(enabled=[], cli_dir=None),
         )
         override = (

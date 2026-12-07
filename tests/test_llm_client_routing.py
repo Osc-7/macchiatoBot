@@ -26,8 +26,6 @@ from agent_core.llm import LLMClient
 def _make_config() -> Config:
     return Config(
         llm=LLMConfig(
-            api_key="legacy-k",
-            model="legacy-m",
             providers={
                 "deepseek": ProviderEntry(
                     base_url="https://example.com/v1",

@@ -2,7 +2,7 @@
 
 import pytest
 
-from agent_core.config import Config, LLMConfig, CanvasIntegrationConfig, FileToolsConfig
+from agent_core.config import Config, LLMConfig, CanvasIntegrationConfig, FileToolsConfig, ProviderEntry
 from system.tools.canvas_tools import (
     SyncCanvasTool,
     FetchCanvasOverviewTool,
@@ -89,7 +89,7 @@ class _FakeCanvasSync:
 @pytest.mark.asyncio
 async def test_sync_canvas_disabled(monkeypatch, tmp_path):
     monkeypatch.delenv("CANVAS_API_KEY", raising=False)
-    config = Config(llm=LLMConfig(api_key="x", model="x"))
+    config = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"))
     tool = SyncCanvasTool(
         config=config,
         event_repository=EventRepository(tmp_path / "events.json"),
@@ -105,7 +105,7 @@ async def test_sync_canvas_disabled(monkeypatch, tmp_path):
 async def test_sync_canvas_missing_api_key(monkeypatch, tmp_path):
     monkeypatch.delenv("CANVAS_API_KEY", raising=False)
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key=None),
     )
     tool = SyncCanvasTool(
@@ -122,7 +122,7 @@ async def test_sync_canvas_missing_api_key(monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_sync_canvas_success_creates_task_and_deadline(monkeypatch, tmp_path):
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(
             enabled=True,
             api_key="dummy_canvas_key_12345",
@@ -189,7 +189,7 @@ async def test_sync_canvas_submitted_marks_task_and_event_completed(
             return _FakeSyncResult()
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
     )
 
@@ -266,7 +266,7 @@ async def test_fetch_canvas_overview_success(monkeypatch, tmp_path):
             ]
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(
             enabled=True,
             api_key="dummy_canvas_key_12345",
@@ -310,7 +310,7 @@ async def test_fetch_canvas_course_assignments_success(monkeypatch, tmp_path):
             ]
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(
             enabled=True,
             api_key="dummy_canvas_key_12345",
@@ -343,7 +343,7 @@ async def test_fetch_canvas_assignment_detail_by_id(monkeypatch, tmp_path):
             )
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
     )
     tool = FetchCanvasAssignmentDetailTool(config=config)
@@ -368,7 +368,7 @@ async def test_fetch_canvas_assignment_detail_ambiguous(monkeypatch, tmp_path):
             ]
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
     )
     tool = FetchCanvasAssignmentDetailTool(config=config)
@@ -394,7 +394,7 @@ async def test_fetch_canvas_submission_success(monkeypatch, tmp_path):
             }
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
     )
     tool = FetchCanvasSubmissionTool(config=config)
@@ -427,7 +427,7 @@ async def test_fetch_canvas_assignment_attachments(monkeypatch, tmp_path):
             }
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
     )
     tool = FetchCanvasAssignmentAttachmentsTool(config=config)
@@ -461,7 +461,7 @@ async def test_download_canvas_file_writes_bytes(monkeypatch, tmp_path):
     )
 
     config = Config(
-        llm=LLMConfig(api_key="x", model="x"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
         file_tools=FileToolsConfig(allow_write=True),
     )

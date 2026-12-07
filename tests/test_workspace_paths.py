@@ -18,7 +18,7 @@ from agent_core.agent.workspace_paths import (
     resolve_workspace_tmp_dir,
     tmp_macchiato_base_dir,
 )
-from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig
+from agent_core.config import CommandToolsConfig, Config, LLMConfig, MemoryConfig, ProviderEntry
 from agent_core.kernel_interface.profile import CoreProfile
 
 
@@ -189,7 +189,7 @@ def test_ensure_workspace_data_memory_symlink_grafts(tmp_path) -> None:
 
 def test_ensure_workspace_owner_layout_uses_home_memory_layout(tmp_path) -> None:
     cfg = Config(
-        llm=LLMConfig(api_key="t", model="t"),
+        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="t", model="t")}, active="default"),
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "legacy-memory")),
         command_tools=CommandToolsConfig(
             workspace_base_dir=str(tmp_path / "legacy-ws"),

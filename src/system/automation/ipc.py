@@ -1317,6 +1317,7 @@ class AutomationIPCServer:
             "thread_rename",
             "thread_auto_title",
             "thread_cancel",
+            "thread_steer",
             "thread_main",
             "thread_promote_main",
         }:
@@ -1354,6 +1355,19 @@ class AutomationIPCServer:
                     except Exception:
                         pass
             return {"cancelled": cancelled}
+        if method == "thread_steer":
+            core_pool = getattr(
+                getattr(self._gateway, "_kernel_scheduler", None),
+                "core_pool",
+                None,
+            )
+            raw_tid = params.get("thread_id")
+            return endpoint.steer_thread(
+                auth,
+                str(raw_tid).strip() if raw_tid is not None else None,
+                str(params.get("text") or ""),
+                core_pool=core_pool,
+            )
         if method == "thread_list":
             raw_limit = params.get("limit")
             limit = 20
@@ -1549,6 +1563,7 @@ class AutomationIPCServer:
             "thread_rename",
             "thread_auto_title",
             "thread_cancel",
+            "thread_steer",
             "thread_follow",
             "thread_main",
             "thread_promote_main",

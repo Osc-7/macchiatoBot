@@ -707,6 +707,42 @@ class AgentEndpoint:
             raise AuthError("THREAD_FORBIDDEN")
         return await self._coordinator.cancel_running_turn(tid)
 
+    def steer_thread(
+        self,
+        auth: AuthContext,
+        thread_id: str | None,
+        text: str,
+        *,
+        core_pool: Any,
+    ) -> dict[str, Any]:
+        """把用户插话并入该 Thread 正在运行的回合（不打断、不排队成新回合）。
+
+        返回 ``accepted=False`` 时（没有运行中的回合，或回合正在收尾），调用方应按普通输入开新回合。
+        """
+        clean = str(text or "").strip()
+        if not clean:
+            raise ValueError("插话内容不能为空")
+        store = self._store_for(auth.owner_ref)
+        tid = (thread_id or "").strip() or self.active_thread(auth) or ""
+        if not tid:
+            return {"accepted": False, "thread_id": "", "reason": "no_thread"}
+        if store.get_thread(tid) is None:
+            raise AuthError("THREAD_FORBIDDEN")
+        if not self._coordinator.is_running(tid):
+            return {"accepted": False, "thread_id": tid, "reason": "not_running"}
+        get_entry = getattr(core_pool, "get_live_entry", None)
+        entry = get_entry(f"thread:{auth.owner_ref}:{tid}") if callable(get_entry) else None
+        agent = getattr(entry, "agent", None) if entry is not None else None
+        enqueue = getattr(agent, "enqueue_steer", None)
+        if not callable(enqueue):
+            return {"accepted": False, "thread_id": tid, "reason": "no_core"}
+        accepted = bool(enqueue(clean))
+        return {
+            "accepted": accepted,
+            "thread_id": tid,
+            "reason": "" if accepted else "closing",
+        }
+
     def whoami(self, auth: AuthContext) -> dict[str, Any]:
         info = auth.as_dict()
         info["active_thread_id"] = (

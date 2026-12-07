@@ -196,6 +196,10 @@ class AgentCore:
         self._os_user = (os_user or "").strip() or None
         self._turn_buffer: Optional[TurnBuffer] = None
         self._thread_kind: Optional[str] = None
+        # 插话（steer）：用户在本轮运行中追加的消息，下一次 LLM 调用前并入上下文。
+        # 只在 Kernel 驱动 run_loop 期间开放（open_steer/close_steer），避免落到下一轮。
+        self._steer_queue: List[str] = []
+        self._steer_open = False
         _provider_frontend = (
             str(getattr(core_profile, "frontend_id", "") or "").strip()
             if core_profile is not None
@@ -541,6 +545,68 @@ class AgentCore:
         if self._session_has_deferred_wake():
             return True
         return self._goal_store.goals_defer_auto_continue()
+
+    # ── 插话（steer）：运行中追加用户消息 ─────────────────────────────
+
+    def open_steer(self) -> None:
+        """Kernel 开始驱动 run_loop 时调用：本轮开始接受插话。"""
+        self._steer_queue.clear()
+        self._steer_open = True
+
+    def close_steer(self) -> int:
+        """Kernel 结束驱动 run_loop 时调用：停止接受插话，返回被丢弃的条数。"""
+        self._steer_open = False
+        dropped = len(self._steer_queue)
+        self._steer_queue.clear()
+        if dropped:
+            logger.warning(
+                "AgentCore: %d steer message(s) dropped at turn end: session=%s",
+                dropped,
+                self._session_id,
+            )
+        return dropped
+
+    @property
+    def accepts_steer(self) -> bool:
+        return self._steer_open
+
+    def enqueue_steer(self, text: str) -> bool:
+        """把用户插话排进当前运行中的回合；回合未在运行时返回 False（调用方应改为开新回合）。"""
+        clean = str(text or "").strip()
+        if not clean or not self._steer_open:
+            return False
+        self._steer_queue.append(clean)
+        return True
+
+    async def _drain_steer(
+        self, turn_id: int, hooks: Optional["AgentHooks"] = None
+    ) -> int:
+        """把排队的插话并入上下文与 TurnBuffer，返回并入条数。"""
+        if not self._steer_queue:
+            return 0
+        pending = list(self._steer_queue)
+        self._steer_queue.clear()
+        for text in pending:
+            effective = text
+            if _should_attach_user_time_stamp(effective, None):
+                effective = apply_user_message_time_prefix(effective, self._timezone)
+            self._context.add_user_message(effective, turn_id=turn_id)
+            if self._turn_buffer is not None:
+                self._turn_buffer.add_user_input(text, content_refs=[])
+            if self._session_logger:
+                self._session_logger.on_user_message(turn_id, text)
+            await self._emit_trace(
+                hooks,
+                {"type": "user_steer", "turn_id": turn_id, "text": text},
+            )
+        self._last_prompt_tokens = None
+        logger.info(
+            "AgentCore: merged %d steer message(s) into running turn: session=%s turn=%s",
+            len(pending),
+            self._session_id,
+            turn_id,
+        )
+        return len(pending)
 
     async def _try_inject_goal_check(self, turn_id: int) -> bool:
         """模型准备结束且仍有活跃目标时，注入自检提示并返回 True（run_loop 继续迭代）。"""
@@ -1514,6 +1580,8 @@ class AgentCore:
 
         while iteration < self._max_iterations:
             iteration += 1
+            # 用户插话：在本次 LLM 调用前并入上下文（工具结果之后 / 上一条回复之后）
+            await self._drain_steer(turn_id, hooks)
             previous_messages = self._context.get_messages()
 
             try:
@@ -1932,6 +2000,11 @@ class AgentCore:
                         iteration < self._max_iterations
                         and await self._try_inject_goal_check(turn_id)
                     ):
+                        continue
+
+                    # 回复期间用户插话了：不结束本轮，下一次迭代并入后继续回答。
+                    # 这里到 yield ReturnAction 之间没有 await，Kernel 收到后同步 close_steer，不会漏消息。
+                    if self._steer_queue and iteration < self._max_iterations:
                         continue
 
                     yield ReturnAction(

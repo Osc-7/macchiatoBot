@@ -858,7 +858,7 @@ var ReactLoopAgent = class {
 		this.setPhase({
 			kind: "running",
 			abort: new AbortController(),
-			turn: this.phase.lastTurn,
+			turn: Math.max(this.phase.lastTurn, this.loopCtx.sessionProjections.stateOf(this.session, "turnBoundary")?.lastTurn ?? 0),
 			step: 0,
 			wakeRequested: false
 		});

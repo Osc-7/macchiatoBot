@@ -1042,7 +1042,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.ok(start >= 0 && end > start, "expected ReactLoopAgent class in lib/index.js");
 	const classSrc = loopSrc.slice(start, end);
 
-	const makeAgent = (stepImpl, { onStatus } = {}) => {
+	const makeAgent = (stepImpl, { onStatus, stateOf } = {}) => {
 		const emitted = [];
 		const nextTurn = [];
 		const nextStep = [];
@@ -1088,7 +1088,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 		};
 		vm.runInNewContext(`${classSrc}\nthis.ReactLoopAgent = ReactLoopAgent;`, sandbox, { filename: "lib/index.js" });
 		const loopCtx = {
-			sessionProjections: { stateOf: () => ({ lastTurn: 0 }) },
+			sessionProjections: { stateOf: stateOf || (() => ({ lastTurn: 0 })) },
 			agents: { withInitiator: (_a, fn) => fn() },
 			systemPrompt: { assemble: async () => ({}) },
 		};
@@ -1162,7 +1162,23 @@ for (const order of ["deliv-first", "lab-first"]) {
 	await c4.agent.whenIdle();
 	assert.equal(steps4, 0);
 	assert.deepEqual(Array.from(c4.nextTurn, (m) => m.id), ["m6"]);
-	console.log("ok: ReactLoopAgent direct idle wakeup (zero transient QueueDock flash)");
+
+	/* 8e. External mirror appended turns while idle: next native turn continues after session lastTurn (no regression) */
+	let sessionLastTurn = 45;
+	const seenTurns = [];
+	const c5 = makeAgent(
+		async (agent) => {
+			seenTurns.push(agent.phase.turn);
+			return { kind: "completed" };
+		},
+		{ stateOf: () => ({ lastTurn: sessionLastTurn }) },
+	);
+	sessionLastTurn = 48;
+	c5.agent.followup({ id: "m7", content: [], source: { kind: "user" } });
+	await c5.agent.whenIdle();
+	assert.deepEqual(seenTurns, [49]);
+	assert.equal(c5.agent.phase.lastTurn, 49);
+	console.log("ok: ReactLoopAgent direct idle wakeup (zero transient QueueDock flash) & turn resync after mirror");
 }
 
 /* ── 9. Personal-bot main thread default nav, digest card view, source badges & trajectory toggle ── */

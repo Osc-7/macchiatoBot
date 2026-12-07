@@ -129,6 +129,23 @@ const DIRECT_IDLE_PATCHES = [
 			'\t\t\tclaimed = [...direct, ...this.inbox.claim("next-step", position.turn)];\n' +
 			"\t\t} else claimed = this.inbox.claim(target, position.turn);\n",
 	},
+	{
+		/*
+		 * 外部镜像（飞书 / CLI / cron 写回）会在 agent 空闲时直接往 session 追加 turn/start，
+		 * 但上游 ReactLoopAgent 只在构造时读一次 turnBoundary.lastTurn 并缓存在 phase 里，
+		 * 下一次网页端原生发送就会复用旧编号（例如镜像已到 48，原生又写 46），
+		 * 导致前端按 turn 编号建的时间线错乱、后续消息不显示。开跑前取两者较大值即可。
+		 */
+		label: "wakeDriver() resync lastTurn with session turnBoundary",
+		target:
+			'\t\t\tkind: "running",\n' +
+			"\t\t\tabort: new AbortController(),\n" +
+			"\t\t\tturn: this.phase.lastTurn,\n",
+		replacement:
+			'\t\t\tkind: "running",\n' +
+			"\t\t\tabort: new AbortController(),\n" +
+			'\t\t\tturn: Math.max(this.phase.lastTurn, this.loopCtx.sessionProjections.stateOf(this.session, "turnBoundary")?.lastTurn ?? 0),\n',
+	},
 ];
 
 const IMPORT_LINE = 'import { labStep } from "./lab/step.js";';

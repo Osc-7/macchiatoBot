@@ -86,7 +86,6 @@ def _isolate_ipc_env(
             )
         store.set_channel_token("feishu", "tok-feishu-test")
         store.set_channel_token("dsh", "tok-dsh-test")
-        store.set_channel_token("web", "tok-web-test")
         store.set_channel_token("shuiyuan", "tok-shuiyuan-test")
     finally:
         store.close()
@@ -560,7 +559,9 @@ async def test_ipc_server_client_run_turn_and_thread_commands(
         assert "".join(assistant_deltas) == "hello world"
         assert reasoning_deltas == ["thinking..."]
 
-        hist_res = await client.thread_history(thread_id=new_tid, limit=10)
+        hist_res = await client._thread_request(
+            "thread_history", {"thread_id": new_tid, "limit": 10}
+        )
         history = hist_res["messages"] if isinstance(hist_res, dict) else hist_res
         assert any(m["content"] == "hello" for m in history)
         assert any(m["content"] == "work-ok" for m in history)
@@ -773,27 +774,24 @@ async def test_ipc_dsh_and_web_channel_auth(
             dsh_info = await server._dispatch(
                 "thread_login", {"client_id": "dsh-1", "endpoint_id": "dsh:term1"}
             )
+            hist = await server._dispatch(
+                "thread_history", {"client_id": "dsh-1", "limit": 10}
+            )
         finally:
             _IPC_PEER_UID.reset(tok)
         assert dsh_info["principal_id"] == cli_info["principal_id"]
         assert dsh_info["role"] == "admin"
-
-        # Web channel logs in as independent web Principal when unmapped
-        await server._dispatch(
-            "hello",
-            {
-                "client_id": "web-1",
-                "channel_id": "web",
-                "channel_token": "tok-web-test",
-            },
-        )
-        web_info = await server._dispatch(
-            "thread_login",
-            {"client_id": "web-1", "external_id": "alice_web", "endpoint_id": "web:alice"},
-        )
-        assert web_info["principal_id"] != cli_info["principal_id"]
-        assert web_info["role"] == "user"
-        hist = await server._dispatch("thread_history", {"client_id": "web-1", "limit": 10})
         assert hist == {"messages": []}
+
+        # Legacy dashboard web channel is no longer accepted
+        with pytest.raises(Exception):
+            await server._dispatch(
+                "hello",
+                {
+                    "client_id": "web-1",
+                    "channel_id": "web",
+                    "channel_token": "tok-web-test",
+                },
+            )
     finally:
         await server.stop()

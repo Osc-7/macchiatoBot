@@ -1512,24 +1512,6 @@ class AutomationCoreGateway:
             "dangerous_mode_enabled": bool(profile.approval_bypass_enabled),
         }
 
-    def get_dangerous_mode_status(
-        self,
-        *,
-        session_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        sid = (session_id or self._active_session_id or "").strip()
-        if not sid:
-            raise ValueError("session_id 不能为空")
-        entry = self._kernel_scheduler.core_pool.get_entry(sid)
-        enabled = False
-        if entry is not None and getattr(entry, "profile", None) is not None:
-            enabled = bool(getattr(entry.profile, "approval_bypass_enabled", False))
-        else:
-            _saved_reviewer, saved_bypass = _saved_thread_runtime_pref(sid)
-            if saved_bypass is not None:
-                enabled = bool(saved_bypass)
-        return {"session_id": sid, "dangerous_mode_enabled": enabled}
-
     async def set_review_mode(
         self,
         *,

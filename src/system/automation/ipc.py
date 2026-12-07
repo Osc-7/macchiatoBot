@@ -636,7 +636,7 @@ class AutomationIPCServer:
         )
         bucket_key = (
             f"channel:{channel_id}"
-            if channel_id in {"feishu", "dsh", "shuiyuan", "web"}
+            if channel_id in {"feishu", "dsh", "shuiyuan"}
             else client_id
         )
         self._stream_recoveries_by_client[bucket_key].append(entry)
@@ -661,7 +661,7 @@ class AutomationIPCServer:
             if channel_session is not None
             else ""
         )
-        if channel_id in {"feishu", "dsh", "shuiyuan", "web"}:
+        if channel_id in {"feishu", "dsh", "shuiyuan"}:
             ch_queue = self._stream_recoveries_by_client.get(f"channel:{channel_id}")
             if ch_queue:
                 results.extend(ch_queue)
@@ -724,7 +724,6 @@ class AutomationIPCServer:
                     "feishu",
                     "dsh",
                     "shuiyuan",
-                    "web",
                 }:
                     if self._gateway.frontend_of_session(sid) == channel_session.channel_id:
                         return
@@ -798,7 +797,7 @@ class AutomationIPCServer:
                 if local_tok:
                     self._auth_store.set_channel_token("feishu", local_tok)
 
-            for local_channel in ("shuiyuan", "dsh", "web"):
+            for local_channel in ("shuiyuan", "dsh"):
                 env_key = f"MACCHIATO_{local_channel.upper()}_IPC_TOKEN"
                 env_tok = os.environ.get(env_key, "").strip()
                 if env_tok:
@@ -1290,7 +1289,7 @@ class AutomationIPCServer:
         if session is None:
             raise AuthRequired("未登录")
         if method == "thread_bind_redeem":
-            if session.channel_id not in {"feishu", "dsh", "web"}:
+            if session.channel_id not in {"feishu", "dsh"}:
                 raise AuthError("当前渠道不支持绑定码兑换")
             external_id = str(params.get("external_id") or "").strip()
             if not external_id:
@@ -1519,7 +1518,7 @@ class AutomationIPCServer:
             target_channel = (
                 str(params.get("channel_id") or "dsh").strip().lower() or "dsh"
             )
-            if target_channel not in {"feishu", "dsh", "web"}:
+            if target_channel not in {"feishu", "dsh"}:
                 raise ValueError(f"不支持签发该渠道绑定码: {target_channel}")
             if (
                 auth.owner_ref != auth.principal_id
@@ -1999,11 +1998,6 @@ class AutomationIPCServer:
                 session_id=self._chat_kernel_session(client_id, active_session),
             )
 
-        if method == "session_get_dangerous_mode":
-            return self._gateway.get_dangerous_mode_status(
-                session_id=self._chat_kernel_session(client_id, active_session)
-            )
-
         if method == "session_set_review_mode":
             mode = str(params.get("mode") or "").strip()
             return await self._gateway.set_review_mode(
@@ -2459,7 +2453,7 @@ class AutomationIPCClient:
                 or meta.get("channel_token")
                 or os.environ.get(env_key)
             )
-        if not token and ch in {"feishu", "shuiyuan", "dsh", "web"}:
+        if not token and ch in {"feishu", "shuiyuan", "dsh"}:
             try:
                 from system.automation.auth.store import (
                     resolve_local_channel_ipc_token,
@@ -2521,19 +2515,8 @@ class AutomationIPCClient:
         await self._require_thread_endpoint()
         return await self._thread_request("thread_list", {"limit": limit})
 
-    async def thread_history(
-        self, thread_id: Optional[str] = None, *, limit: int = 100
-    ) -> list[Dict[str, Any]]:
-        await self._require_thread_endpoint()
-        params: Dict[str, Any] = {"limit": limit}
-        if thread_id:
-            params["thread_id"] = thread_id
-        data = await self._thread_request("thread_history", params)
-        msgs = data.get("messages")
-        return list(msgs) if isinstance(msgs, list) else []
-
     async def hello_channel(self, channel_token: Optional[str] = None) -> Dict[str, Any]:
-        """Authenticate a channel-level IPC session (e.g., Feishu / Shuiyuan / Web / DSH)."""
+        """Authenticate a channel-level IPC session (e.g., Feishu / Shuiyuan / DSH)."""
         channel = self.source or "cli"
         token = self._resolve_channel_token(channel, explicit_token=channel_token)
         return await self._request(
@@ -2666,20 +2649,6 @@ class AutomationIPCClient:
                     ).strip(),
                     "chat_type": "p2p",
                 }
-            elif channel == "web":
-                web_meta: Dict[str, Any] = {}
-                if metadata.get("dashboard_role"):
-                    web_meta["dashboard_role"] = str(metadata.get("dashboard_role"))
-                login_params = {
-                    "external_id": str(
-                        metadata.get("web_username")
-                        or metadata.get("external_id")
-                        or self.owner_id
-                        or ""
-                    ).strip(),
-                    "chat_type": "p2p",
-                    "metadata": web_meta,
-                }
             elif channel == "dsh":
                 login_params = {
                     "external_id": str(
@@ -2717,7 +2686,7 @@ class AutomationIPCClient:
                         "再在飞书发送 /bind <6位绑定码>。"
                     ) from exc
                 raise
-            if channel in {"shuiyuan", "web", "dsh"}:
+            if channel in {"shuiyuan", "dsh"}:
                 raise
             return False
 
@@ -2979,10 +2948,6 @@ class AutomationIPCClient:
             "session_set_dangerous_mode",
             {"enabled": bool(enabled)},
         )
-
-    async def get_dangerous_mode(self) -> Dict[str, Any]:
-        """Get dangerous approval-bypass mode for active session."""
-        return await self._request("session_get_dangerous_mode", {})
 
     async def set_review_mode(self, *, mode: str) -> Dict[str, Any]:
         """Set boundary review mode for the active session: user or auto_review."""

@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
 
 from agent_core.bash_os_user import (
     _safe_contained_subpath,
@@ -21,8 +20,6 @@ from agent_core.thread.journal import tool_has_side_effect
 from agent_core.tools.base import BaseTool, ToolDefinition, ToolResult
 from agent_core.tools.call_tool_tool import CallToolTool
 from agent_core.tools.versioned_registry import VersionedToolRegistry
-from frontend.dashboard.auth import DashboardAuth, DashboardAuthConfig, DashboardUser
-from frontend.dashboard.server import DashboardBackend, create_dashboard_app
 from system.automation.auth.models import AuthContext, AuthError, AuthRequired, ChannelHello, ExternalIdentity
 from system.automation.auth.store import AuthStore
 from system.automation.endpoint import AgentEndpoint
@@ -269,46 +266,3 @@ async def test_wave2_ipc_server_side_admin_and_ext_group_guards_and_socket_mode(
             await c_guest._request("thread_bind_feishu", {})
     finally:
         await server.stop()
-
-
-def test_wave2_dashboard_non_admin_access_control(tmp_path: Path) -> None:
-    cfg = tmp_path / "config.yaml"
-    cfg.write_text("llm:\n  active: default\n", encoding="utf-8")
-    auth = DashboardAuth(
-        DashboardAuthConfig(
-            enabled=True,
-            users=(
-                DashboardUser(username="admin", password="ap"),
-                DashboardUser(username="alice", password="up"),
-            ),
-            auth_token="",
-            secret="test-secret-wave2",
-            session_ttl_seconds=3600,
-            secure_cookies=False,
-        )
-    )
-    app = create_dashboard_app(backend=DashboardBackend(config_path=cfg), auth=auth)
-    client = TestClient(app)
-    login = client.post("/console/api/auth/login", json={"username": "alice", "password": "up"})
-    assert login.status_code == 200
-    cookies = login.cookies
-
-    # Config read/write, spawn, permission resolve blocked with 403
-    assert client.get("/console/api/config", cookies=cookies).status_code == 403
-    assert client.put("/console/api/config", json={"yaml_text": "a: 1"}, cookies=cookies).status_code == 403
-    assert client.post("/console/api/kernel/spawn", json={"session_id": "web:alice"}, cookies=cookies).status_code == 403
-    assert client.post(
-        "/console/api/permission/resolve",
-        json={"permission_id": "p1", "allowed": True, "persist_acl": True},
-        cookies=cookies,
-    ).status_code == 403
-
-    # post_kernel_kill returns 403 (NOT 500!), prefix collision & path traversal blocked
-    assert client.post("/console/api/kernel/kill", json={"session_id": "cli:root"}, cookies=cookies).status_code == 403
-    assert client.post("/console/api/kernel/kill", json={"session_id": "web:alice_admin"}, cookies=cookies).status_code == 403
-    assert client.post("/console/api/kernel/kill", json={"session_id": "web:alice/../../cli/root"}, cookies=cookies).status_code == 403
-    assert client.post(
-        "/console/api/kernel/exec",
-        json={"command": "/session switch cli:root", "session_id": "web:alice"},
-        cookies=cookies,
-    ).status_code == 403

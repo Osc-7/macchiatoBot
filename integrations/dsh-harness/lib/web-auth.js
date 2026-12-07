@@ -536,7 +536,7 @@ export function renderLoginPageHtml() {
     </form>
 
     <p id="hintText" class="hint">
-      使用与 <code>/console</code> 相同的账号密码（<code>config/dashboard_auth.yaml</code>）。
+      使用 <code>config/dashboard_auth.yaml</code> 中配置的账号密码登录。
     </p>
   </div>
 
@@ -558,7 +558,7 @@ export function renderLoginPageHtml() {
         errBox.classList.remove("show");
         hintText.innerHTML =
           mode === "password"
-            ? '使用与 <code>/console</code> 相同的账号密码（<code>config/dashboard_auth.yaml</code>）。'
+            ? '使用 <code>config/dashboard_auth.yaml</code> 中配置的账号密码登录。'
             : '在飞书私聊或 CLI 发送 <code>/bind dsh</code> 获取 6 位一次性验证码，登录同时绑定对应 Principal。';
       });
     });

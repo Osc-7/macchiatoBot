@@ -11,13 +11,13 @@ alwaysApply: true
 
 ## 项目概述
 
-macchiatoBot 是 **daemon-first、工具驱动** 的 LLM 助手。常驻 daemon 负责会话、调度、IPC、工具执行、权限、记忆和前端接入；CLI、飞书、Dashboard、MCP 与自动化任务都通过同一套运行时进入。
+macchiatoBot 是 **daemon-first、工具驱动** 的 LLM 助手。常驻 daemon 负责会话、调度、IPC、工具执行、权限、记忆和前端接入；CLI、飞书、DSH、MCP 与自动化任务都通过同一套运行时进入。
 
 仓库有两个可安装入口：
 
 | 包 | 作用 |
 |---|---|
-| `macchiato-bot` | 完整 bot 运行时（`macchiato`、`macchiato-daemon`、`macchiato-remote`、`macchiato-dashboard`） |
+| `macchiato-bot` | 完整 bot 运行时（`macchiato`、`macchiato-daemon`、`macchiato-remote`） |
 | `macchiato-remote` | 轻量 worker，只把本机授权目录暴露给远端 daemon |
 
 根目录 `main.py`、`automation_daemon.py` 只是 `uv run` 兼容薄入口，实现在 `src/macchiato_bot_cli/`。
@@ -28,12 +28,12 @@ macchiatoBot 是 **daemon-first、工具驱动** 的 LLM 助手。常驻 daemon 
 - 工具驱动的文件、bash、记忆、日程、技能、子任务与外部集成
 - Goal 跟踪、定时唤醒、后台 job 完成后 `inject_turn` 通知
 - 远程工作区：云端 daemon 把部分工具路由到 `macchiato-remote` worker
-- 多前端：CLI、飞书、Dashboard、MCP、水源、Canvas
+- 多前端：CLI、飞书、DSH、MCP、水源、Canvas
 
 ## 运行架构
 
 ```text
-CLI / 飞书 / Dashboard / MCP / 自动化触发
+CLI / 飞书 / DSH / MCP / 自动化触发
         |
         v
 Automation IPC + Core Gateway + 任务队列
@@ -334,9 +334,8 @@ async def execute(self, **kwargs) -> ToolResult:
 | 单条命令 | `uv run main.py "你的消息"` |
 | 飞书网关 | `uv run feishu_ws_gateway.py` |
 | MCP stdio | `uv run mcp_server.py` |
-| Dashboard | `uv run macchiato-dashboard`（默认 `http://127.0.0.1:8765`） |
 
-安装包之后也可用 `macchiato-daemon` / `macchiato` / `macchiato-dashboard` / `macchiato-remote`。
+安装包之后也可用 `macchiato-daemon` / `macchiato` / `macchiato-remote`。
 
 ### 注意事项
 
@@ -349,8 +348,6 @@ async def execute(self, **kwargs) -> ToolResult:
 - bash 后台任务完成后由 daemon watcher 主动 `inject_turn` 推送通知，相关配置见 `command_tools.bash_job_notify_poll_seconds` / `bash_job_status_min_interval_seconds` / `bash_job_notify_inject_enabled`
 - `source init.sh` 会设置 PATH、PYTHONPATH 并 source `.env`；非必需但推荐在交互 shell 中使用
 - 飞书附件、远程 workspace 的 inbox 同步、blob 走 WS binary frame；改 remote 协议时同步看 `src/macchiato_remote/` 与 `src/agent_core/remote/`
-- Dashboard 的 kernel_exec 等 API 有会话访问控制，改接口时不要绕过用户隔离
-)
 
 ## Thread 与 AgentEndpoint
 

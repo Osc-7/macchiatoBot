@@ -371,7 +371,9 @@ class BashTool(BaseTool):
                 kwargs=kwargs,
             )
 
-        remote_state = self._get_remote_state(exec_ctx)
+        remote_state, remote_err = await self._resolve_remote_state_or_error(exec_ctx)
+        if remote_err is not None:
+            return remote_err
         if remote_state is not None:
             security_result = await self._ensure_command_allowed(
                 command=command,
@@ -885,6 +887,26 @@ class BashTool(BaseTool):
         return get_remote_workspace_state(session_id)
 
     @staticmethod
+    async def _resolve_remote_state_or_error(
+        exec_ctx: dict,
+    ) -> tuple[Any, Optional[ToolResult]]:
+        session_id = str(exec_ctx.get("session_id") or "").strip()
+        if not session_id:
+            return None, None
+        from agent_core.remote.workspace_state import resolve_remote_workspace_for_tool
+
+        state, err_code, err_msg = await resolve_remote_workspace_for_tool(session_id)
+        if err_code is not None:
+            return None, ToolResult(
+                success=False,
+                error=err_code,
+                message=err_msg or "远程工作区不可用",
+                data={"retryable": True},
+                metadata={"workspace_backend": "remote"},
+            )
+        return state, None
+
+    @staticmethod
     def _remote_jail_root(remote_state: Any) -> Optional[str]:
         raw = remote_state.resolved_path or remote_state.requested_path
         if not raw:
@@ -1070,7 +1092,9 @@ class BashTool(BaseTool):
 
         from agent_core.job_manager import get_job_manager
 
-        remote_state = self._get_remote_state(exec_ctx)
+        remote_state, remote_err = await self._resolve_remote_state_or_error(exec_ctx)
+        if remote_err is not None:
+            return remote_err
         security_result = await self._ensure_command_allowed(
             command=command,
             exec_ctx=exec_ctx,
@@ -1212,7 +1236,9 @@ class BashTool(BaseTool):
         exec_ctx: Optional[dict] = None,
     ) -> ToolResult:
         exec_ctx = exec_ctx or {}
-        remote_state = self._get_remote_state(exec_ctx)
+        remote_state, remote_err = await self._resolve_remote_state_or_error(exec_ctx)
+        if remote_err is not None:
+            return remote_err
         if remote_state is not None:
             return await self._handle_remote_job_action(
                 remote_state=remote_state,

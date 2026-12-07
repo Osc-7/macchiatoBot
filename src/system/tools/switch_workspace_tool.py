@@ -62,7 +62,7 @@ Kernel 会拒绝未登录、没有活跃连接、非法权限档位，以及当�
                 ToolParameter(
                     name="ttl_seconds",
                     type="integer",
-                    description="绑定租约秒数。省略则沿用远程工作区默认租约。",
+                    description="可选绑定租约秒数。省略则长期绑定，直到显式切回 daemon 或其他机器。",
                     required=False,
                 ),
             ],

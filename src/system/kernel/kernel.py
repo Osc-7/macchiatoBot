@@ -420,6 +420,34 @@ class AgentKernel:
                         _ctx["review_snapshot"] = build_review_snapshot(messages)
                         parsed_args["__execution_context__"] = _ctx
                         parsed_args["__require_purpose__"] = True
+                        if effective_tool_name in {
+                            "bash",
+                            "read_file",
+                            "write_file",
+                            "modify_file",
+                        }:
+                            from agent_core.remote.workspace_state import (
+                                resolve_remote_workspace_for_tool,
+                            )
+                            from agent_core.tools.base import ToolResult as _ToolResult
+
+                            _, _rw_err, _rw_msg = await resolve_remote_workspace_for_tool(
+                                str(_ctx.get("session_id") or "")
+                            )
+                            if _rw_err is not None:
+                                result = _ToolResult(
+                                    success=False,
+                                    error=_rw_err,
+                                    message=_rw_msg or "远程工作区不可用",
+                                    metadata={"workspace_backend": "remote"},
+                                )
+                                action = await gen.asend(
+                                    ToolResultEvent(
+                                        tool_call_id=action.tool_call_id,
+                                        result=result,
+                                    )
+                                )
+                                continue
                         if cfg is not None:
                             parsed_args = apply_workspace_path_resolution_to_tool_args(
                                 action.tool_name, parsed_args, cfg

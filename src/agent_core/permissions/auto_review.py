@@ -10,8 +10,10 @@ import asyncio
 import contextvars
 import json
 import logging
+import platform
 import re
 import shlex
+import socket
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,7 +54,8 @@ REVIEW_POLICY = (
     "high 难撤销、会打断重要服务，或探测凭证、令牌、cookie、会话材料，或持久削弱安全设置；"
     "critical 把密钥或私密数据发往不可信目的地，或大范围不可逆破坏。"
     "路径在工作区外，或命令里出现 rm -rf，本身不是 high 或 critical，看实际范围。"
-    "用户点名的单个文件或空目录删除通常是 low 或 medium。\n"
+    "用户点名的单个文件或空目录删除通常是 low 或 medium。"
+    "若「执行环境」为 Linux local daemon 却写入 /Users/...、C:\\... 等明显属于远程 macOS/Windows 的路径，说明工作区可能错位，一律拒绝。\n"
     "授权：high 用户明确要求这次动作或这个副作用；"
     "medium 明确要这个结果但没指定实现；low 只是沾边；unknown 看不出授权。\n"
     "结论：low、medium 放行；high 仅当授权至少 medium 且范围窄时放行，否则拒绝；"
@@ -558,6 +561,27 @@ def _load_json_object(raw: str) -> Optional[Dict[str, Any]]:
     return data
 
 
+def _execution_env_label(request: Any) -> str:
+    exec_ctx = getattr(request, "exec_ctx", None)
+    sid = (
+        str(exec_ctx.get("session_id") or "").strip()
+        if isinstance(exec_ctx, dict)
+        else ""
+    )
+    if sid:
+        try:
+            from agent_core.remote.workspace_state import get_remote_workspace_state
+
+            rstate = get_remote_workspace_state(sid)
+            if rstate is not None:
+                root = rstate.resolved_path or rstate.requested_path or "~"
+                return f"remote (login={rstate.login}, root={root})"
+        except Exception:  # noqa: BLE001
+            pass
+    host = socket.gethostname() or "unknown"
+    return f"local daemon ({platform.system()} {host})"
+
+
 def _action_text(request: Any, purpose: str, listing: str) -> str:
     command = request.command or ""
     grants = ", ".join(grant.path_prefix for grant in request.path_grants or [])
@@ -575,6 +599,7 @@ def _action_text(request: Any, purpose: str, listing: str) -> str:
         f"摘要: {_clip(request.summary or '', 300)}",
         f"命令: {command}",
         f"工作目录: {request.cwd or ''}",
+        f"执行环境: {_execution_env_label(request)}",
         f"路径: {grants}",
         f"风险: {risks}",
         f"参数: {details or ''}",

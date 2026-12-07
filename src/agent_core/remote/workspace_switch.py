@@ -429,10 +429,14 @@ async def _release_to_daemon(session_id: str, agent: Any) -> ToolResult:
         format_local_workspace_switch_notice,
         notify_workspace_switch_frontend,
     )
-    from agent_core.remote.workspace_state import get_remote_workspace_state
+    from agent_core.remote.workspace_state import (
+        get_remote_workspace_state,
+        release_remote_workspace,
+    )
 
     previous = get_remote_workspace_state(session_id)
     released = await release_remote_workspace_session(agent, session_id=session_id)
+    release_remote_workspace(session_id)
     try:
         from system.automation.core_gateway import _persist_thread_remote_workspace
 
@@ -501,17 +505,15 @@ def _activate_opened(
 ) -> Any:
     from agent_core.remote.workspace_state import activate_remote_workspace
 
-    kwargs: Dict[str, Any] = {
-        "session_id": session_id,
-        "login": admission.target,
-        "requested_path": admission.path,
-        "profile": admission.profile,
-        "resolved_path": getattr(opened, "resolved_path", None),
-        "device_label": getattr(opened, "device_label", None),
-    }
-    if ttl_seconds is not None:
-        kwargs["ttl_seconds"] = ttl_seconds
-    return activate_remote_workspace(**kwargs)
+    return activate_remote_workspace(
+        session_id=session_id,
+        login=admission.target,
+        requested_path=admission.path,
+        profile=admission.profile,
+        ttl_seconds=ttl_seconds,
+        resolved_path=getattr(opened, "resolved_path", None),
+        device_label=getattr(opened, "device_label", None),
+    )
 
 
 async def _refresh_remote_side(

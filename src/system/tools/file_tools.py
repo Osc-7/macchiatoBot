@@ -10,6 +10,7 @@
 modify_file 支持三种模式：search_replace（局部替换）、append（追加）、overwrite（覆盖）。
 """
 
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Awaitable, Callable, Optional, Tuple
 
@@ -25,7 +26,11 @@ from agent_core.config import Config, FileToolsConfig, get_config
 from agent_core.permissions.broker import PathGrant, PermissionBroker, PermissionRequest
 from agent_core.remote.pathmap import normalize_remote_workspace_relative_path
 from agent_core.remote.worker_registry import get_remote_worker_registry
-from agent_core.remote.workspace_state import get_remote_workspace_state
+from agent_core.remote.workspace_state import (
+    get_remote_workspace_state,
+    resolve_remote_workspace_for_tool,
+    update_remote_workspace_resolution,
+)
 from agent_core.tools.base import BaseTool, ToolDefinition, ToolParameter, ToolResult
 from agent_core.tools.permission_path_infer import (
     infer_readable_prefix_from_details,
@@ -48,6 +53,75 @@ def _remote_workspace_session_if_active(
     if state is None:
         return None
     return sid, state
+
+
+async def _resolve_remote_workspace_session(
+    exec_ctx: dict,
+) -> Tuple[Optional[Tuple[str, Any]], Optional[ToolResult]]:
+    """解析当前会话远程工作区；若持久绑定已过期/未打开则尝试自动 reopen，失败则 fail-closed。"""
+    sid = str(exec_ctx.get("session_id") or "").strip()
+    if not sid:
+        return None, None
+    state, err_code, err_msg = await resolve_remote_workspace_for_tool(sid)
+    if err_code is not None:
+        return None, ToolResult(
+            success=False,
+            error=err_code,
+            message=err_msg or "远程工作区不可用",
+            metadata={"workspace_backend": "remote"},
+        )
+    if state is None:
+        return None, None
+    return (sid, state), None
+
+
+def _remote_file_tool_metadata(remote_state: Any) -> dict:
+    return {
+        "workspace_backend": "remote",
+        "remote_login": str(getattr(remote_state, "login", "") or ""),
+    }
+
+
+async def _call_remote_file_with_reopen(
+    registry: Any,
+    session_id: str,
+    remote_state: Any,
+    op_fn: Callable[[], Awaitable[Any]],
+) -> Any:
+    """远程文件 RPC 遇到 SESSION_NOT_OPEN 时自动 open_workspace 重试一次。"""
+    res = await op_fn()
+    if str(getattr(res, "error", "") or "") == "SESSION_NOT_OPEN":
+        opened = await registry.open_workspace(
+            login=remote_state.login,
+            session_id=session_id,
+            requested_path=(
+                remote_state.requested_path or remote_state.resolved_path or "~"
+            ),
+            profile=remote_state.profile,
+        )
+        if getattr(opened, "success", True):
+            update_remote_workspace_resolution(
+                session_id,
+                resolved_path=getattr(opened, "resolved_path", None),
+                device_label=getattr(opened, "device_label", None),
+            )
+            res = await op_fn()
+    return res
+
+
+def _missing_linux_root_top_dir(resolved: Path) -> Optional[str]:
+    """Linux 本地写入禁止在 `/` 下新建不存在的顶级目录（如误将 macOS `/Users/...` 写到云端）。"""
+    if sys.platform != "linux":
+        return None
+    parts = resolved.parts
+    if len(parts) < 3 or parts[0] != "/":
+        return None
+    top = parts[1]
+    if not top or top in (".", ".."):
+        return None
+    if not (Path("/") / top).exists():
+        return top
+    return None
 
 
 def _remote_workspace_root_for_display(remote_state: Any) -> str:
@@ -185,6 +259,12 @@ def _resolve_mutation_path_for_file_tool(
     )
     if err or resolved is None:
         return resolved, err
+    missing_top = _missing_linux_root_top_dir(resolved)
+    if missing_top is not None:
+        return None, (
+            f"禁止在 Linux 根目录创建不存在的顶级目录 '/{missing_top}'（目标路径: {resolved}）。"
+            "若要写入远程 macOS/Windows 机器，请先确认远程工作区已激活（switch_workspace）。"
+        )
     if getattr(config.command_tools, "workspace_isolation_enabled", False):
         caps = resolve_session_capabilities_from_exec_ctx(config, exec_ctx)
         allowed = list(caps.writable_roots)
@@ -455,7 +535,9 @@ class ReadFileTool(BaseTool):
                     message="max_lines 必须为正整数",
                 )
 
-        remote_sess = _remote_workspace_session_if_active(exec_ctx)
+        remote_sess, remote_err = await _resolve_remote_workspace_session(exec_ctx)
+        if remote_err is not None:
+            return remote_err
         if remote_sess is not None:
             path_str = _apply_remote_working_directory(path_str, working_directory)
             path_str = _redirect_memory_md_if_needed(path_str, exec_ctx, self._config)
@@ -479,20 +561,27 @@ class ReadFileTool(BaseTool):
                 else:
                     sl = 1
                     el = ml
+            registry = get_remote_worker_registry()
             try:
-                fr = await get_remote_worker_registry().file_read(
-                    login=remote_state.login,
-                    session_id=session_id,
-                    path=rel,
-                    encoding=str(encoding),
-                    start_line=sl,
-                    end_line=el,
+                fr = await _call_remote_file_with_reopen(
+                    registry,
+                    session_id,
+                    remote_state,
+                    lambda: registry.file_read(
+                        login=remote_state.login,
+                        session_id=session_id,
+                        path=rel,
+                        encoding=str(encoding),
+                        start_line=sl,
+                        end_line=el,
+                    ),
                 )
             except Exception as exc:
                 return ToolResult(
                     success=False,
                     error="REMOTE_FILE_ERROR",
                     message=f"远程读取失败: {exc}",
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
             if fr.error:
                 err_code = fr.error
@@ -501,17 +590,20 @@ class ReadFileTool(BaseTool):
                         success=False,
                         error="FILE_NOT_FOUND",
                         message=f"文件不存在: {path_str}",
+                        metadata=_remote_file_tool_metadata(remote_state),
                     )
                 if err_code == "ENCODING_ERROR":
                     return ToolResult(
                         success=False,
                         error="ENCODING_ERROR",
                         message=f"无法以 {encoding} 编码读取文件，可能是二进制文件",
+                        metadata=_remote_file_tool_metadata(remote_state),
                     )
                 return ToolResult(
                     success=False,
                     error="REMOTE_FILE_ERROR",
                     message=fr.error,
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
             data: dict = {
                 **_remote_file_tool_data(
@@ -530,6 +622,7 @@ class ReadFileTool(BaseTool):
                 success=True,
                 data=data,
                 message="成功读取远程文件",
+                metadata=_remote_file_tool_metadata(remote_state),
             )
         path_str = _apply_local_working_directory(path_str, working_directory)
         path_str = _redirect_memory_md_if_needed(path_str, exec_ctx, self._config)
@@ -796,7 +889,9 @@ class WriteFileTool(BaseTool):
                 message="文件写入功能未启用。请在配置中设置 file_tools.allow_write: true",
             )
 
-        remote_sess = _remote_workspace_session_if_active(exec_ctx)
+        remote_sess, remote_err = await _resolve_remote_workspace_session(exec_ctx)
+        if remote_err is not None:
+            return remote_err
         if remote_sess is not None:
             path_str = _apply_remote_working_directory(path_str, working_directory)
             path_str = _redirect_memory_md_if_needed(path_str, exec_ctx, self._config)
@@ -819,26 +914,34 @@ class WriteFileTool(BaseTool):
                         message="用户拒绝了写入操作",
                     )
             encoding = kwargs.get("encoding", "utf-8")
+            registry = get_remote_worker_registry()
             try:
-                fw = await get_remote_worker_registry().file_write(
-                    login=remote_state.login,
-                    session_id=session_id,
-                    path=rel,
-                    content=str(content),
-                    encoding=str(encoding),
-                    mode="overwrite",
+                fw = await _call_remote_file_with_reopen(
+                    registry,
+                    session_id,
+                    remote_state,
+                    lambda: registry.file_write(
+                        login=remote_state.login,
+                        session_id=session_id,
+                        path=rel,
+                        content=str(content),
+                        encoding=str(encoding),
+                        mode="overwrite",
+                    ),
                 )
             except Exception as exc:
                 return ToolResult(
                     success=False,
                     error="REMOTE_FILE_ERROR",
                     message=f"远程写入失败: {exc}",
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
             if fw.error:
                 return ToolResult(
                     success=False,
                     error="REMOTE_FILE_ERROR",
                     message=fw.error,
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
             return ToolResult(
                 success=True,
@@ -848,6 +951,7 @@ class WriteFileTool(BaseTool):
                     remote_state=remote_state,
                 ),
                 message="成功写入远程文件",
+                metadata=_remote_file_tool_metadata(remote_state),
             )
         path_str = _apply_local_working_directory(path_str, working_directory)
         path_str = _redirect_memory_md_if_needed(path_str, exec_ctx, self._config)
@@ -894,6 +998,7 @@ class WriteFileTool(BaseTool):
                             or "工作区或临时目录内" in err
                             or "可写白名单" in err
                             or "canonical memory" in err
+                            or "顶级目录" in err
                         )
                         else "INVALID_PATH"
                     ),
@@ -1190,7 +1295,9 @@ class ModifyFileTool(BaseTool):
         encoding = kwargs.get("encoding", "utf-8")
         replace_all = bool(kwargs.get("replace_all", False))
 
-        remote_sess = _remote_workspace_session_if_active(exec_ctx)
+        remote_sess, remote_err = await _resolve_remote_workspace_session(exec_ctx)
+        if remote_err is not None:
+            return remote_err
         if remote_sess is not None:
             path_str = _apply_remote_working_directory(path_str, working_directory)
             path_str = _redirect_memory_md_if_needed(path_str, exec_ctx, self._config)
@@ -1215,17 +1322,23 @@ class ModifyFileTool(BaseTool):
                         message="search_replace 模式需要 old_text 和 new_text",
                     )
                 try:
-                    fr = await registry.file_read(
-                        login=remote_state.login,
-                        session_id=session_id,
-                        path=rel,
-                        encoding=str(encoding),
+                    fr = await _call_remote_file_with_reopen(
+                        registry,
+                        session_id,
+                        remote_state,
+                        lambda: registry.file_read(
+                            login=remote_state.login,
+                            session_id=session_id,
+                            path=rel,
+                            encoding=str(encoding),
+                        ),
                     )
                 except Exception as exc:
                     return ToolResult(
                         success=False,
                         error="REMOTE_FILE_ERROR",
                         message=f"远程读取失败: {exc}",
+                        metadata=_remote_file_tool_metadata(remote_state),
                     )
                 if fr.error:
                     if fr.error == "FILE_NOT_FOUND":
@@ -1265,25 +1378,32 @@ class ModifyFileTool(BaseTool):
                             message="用户拒绝了修改操作",
                         )
                 try:
-                    fw = await registry.file_write(
-                        login=remote_state.login,
-                        session_id=session_id,
-                        path=rel,
-                        content=new_content,
-                        encoding=str(encoding),
-                        mode="overwrite",
+                    fw = await _call_remote_file_with_reopen(
+                        registry,
+                        session_id,
+                        remote_state,
+                        lambda: registry.file_write(
+                            login=remote_state.login,
+                            session_id=session_id,
+                            path=rel,
+                            content=new_content,
+                            encoding=str(encoding),
+                            mode="overwrite",
+                        ),
                     )
                 except Exception as exc:
                     return ToolResult(
                         success=False,
                         error="REMOTE_FILE_ERROR",
                         message=f"远程写入失败: {exc}",
+                        metadata=_remote_file_tool_metadata(remote_state),
                     )
                 if fw.error:
                     return ToolResult(
                         success=False,
                         error="REMOTE_FILE_ERROR",
                         message=fw.error,
+                        metadata=_remote_file_tool_metadata(remote_state),
                     )
                 return ToolResult(
                     success=True,
@@ -1294,6 +1414,7 @@ class ModifyFileTool(BaseTool):
                         mode="search_replace",
                     ),
                     message="成功在远程文件上完成局部替换",
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
 
             content = kwargs.get("content")
@@ -1315,25 +1436,32 @@ class ModifyFileTool(BaseTool):
                     )
             wmode = "append" if mode == "append" else "overwrite"
             try:
-                fw = await registry.file_write(
-                    login=remote_state.login,
-                    session_id=session_id,
-                    path=rel,
-                    content=str(content),
-                    encoding=str(encoding),
-                    mode=wmode,
+                fw = await _call_remote_file_with_reopen(
+                    registry,
+                    session_id,
+                    remote_state,
+                    lambda: registry.file_write(
+                        login=remote_state.login,
+                        session_id=session_id,
+                        path=rel,
+                        content=str(content),
+                        encoding=str(encoding),
+                        mode=wmode,
+                    ),
                 )
             except Exception as exc:
                 return ToolResult(
                     success=False,
                     error="REMOTE_FILE_ERROR",
                     message=f"远程修改失败: {exc}",
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
             if fw.error:
                 return ToolResult(
                     success=False,
                     error="REMOTE_FILE_ERROR",
                     message=fw.error,
+                    metadata=_remote_file_tool_metadata(remote_state),
                 )
             return ToolResult(
                 success=True,
@@ -1344,6 +1472,7 @@ class ModifyFileTool(BaseTool):
                     mode=mode,
                 ),
                 message=f"成功{action_cn}远程文件",
+                metadata=_remote_file_tool_metadata(remote_state),
             )
         path_str = _apply_local_working_directory(path_str, working_directory)
         path_str = _redirect_memory_md_if_needed(path_str, exec_ctx, self._config)
@@ -1390,6 +1519,7 @@ class ModifyFileTool(BaseTool):
                             or "工作区或临时目录内" in err
                             or "可写白名单" in err
                             or "canonical memory" in err
+                            or "顶级目录" in err
                         )
                         else "INVALID_PATH"
                     ),

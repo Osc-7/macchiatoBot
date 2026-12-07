@@ -484,16 +484,26 @@ def notify_thread_of_cron_result(
                 owner_ref,
             )
             return False
-        text = (result_text or "").strip()
-        if len(text) > 4000:
-            text = text[:3999] + "…"
+        full_text = (result_text or "").strip()
+        # Keep inbox preface bounded so next-turn prompt stays lean, while preserving
+        # the full Markdown report (up to 64k safety cap) for the visible cron_result card.
+        max_notice_chars = 64_000
+        notice_text = (
+            full_text[: max_notice_chars - 1] + "…"
+            if len(full_text) > max_notice_chars
+            else full_text
+        )
+        inbox_text = full_text[:3999] + "…" if len(full_text) > 4000 else full_text
         status_norm = (status or "finished").strip() or "finished"
-        if text:
-            summary = text
+        if inbox_text:
+            inbox_summary = inbox_text
+            notice_summary = notice_text
         elif status_norm == "finished":
-            summary = f"定时任务 {job_name} 已完成"
+            inbox_summary = f"定时任务 {job_name} 已完成"
+            notice_summary = inbox_summary
         else:
-            summary = f"定时任务 {job_name} 失败"
+            inbox_summary = f"定时任务 {job_name} 失败"
+            notice_summary = inbox_summary
         wrote = False
         for thread_id in thread_ids:
             dedupe = (
@@ -508,7 +518,7 @@ def notify_thread_of_cron_result(
                     "job_name": job_name,
                     "task_id": task_id,
                     "status": status_norm,
-                    "text": summary,
+                    "text": inbox_summary,
                     "memory_owner": memory_owner,
                 },
                 wake=wake,
@@ -520,12 +530,12 @@ def notify_thread_of_cron_result(
                     store.append_notice_event(
                         thread_id,
                         kind="cron_result",
-                        text=summary,
+                        text=notice_summary,
                         payload={
                             "job_name": job_name,
                             "task_id": task_id,
                             "status": status_norm,
-                            "text": summary,
+                            "text": notice_summary,
                             "memory_owner": memory_owner,
                         },
                         channel_id="cron",

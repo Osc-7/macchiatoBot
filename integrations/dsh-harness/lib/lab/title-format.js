@@ -126,10 +126,24 @@ export function buildMirroredUserMessageId(channelId, rawId) {
 	return `mbot-src-${ch}-${base}`;
 }
 
+function stripMarkdownPreview(text) {
+	return String(text ?? "")
+		.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+		.replace(/`([^`]+)`/g, "$1")
+		.replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
+		.replace(/(\*\*|__|\*|~~)/g, "")
+		.replace(/\s+/g, " ")
+		.trim();
+}
+
 function summarizeFirstLine(text, maxChars = 90) {
-	const flat = String(text ?? "").replace(/\s+/g, " ").trim();
-	if (!flat) return "";
-	const cut = flat.split(/[。！？\n]/, 1)[0]?.trim() || flat;
+	const firstLine = String(text ?? "")
+		.split(/\r?\n/)
+		.map((l) => stripMarkdownPreview(l))
+		.find(Boolean);
+	if (!firstLine) return "";
+	const cut = firstLine.split(/[。！？]/, 1)[0]?.trim() || firstLine;
 	return cut.length > maxChars ? `${cut.slice(0, maxChars - 1).trim()}…` : cut;
 }
 

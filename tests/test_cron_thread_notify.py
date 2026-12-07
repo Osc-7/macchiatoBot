@@ -348,3 +348,45 @@ def test_cron_notify_defaults_to_silent_inbox_and_supports_opt_in_wake(
         assert spy_notify.call_args.kwargs["wake"] is True
 
     store.close()
+
+
+def test_cron_notify_keeps_full_markdown_notice_while_bounding_inbox(
+    tmp_path: Path, monkeypatch
+):
+    auth_db = tmp_path / "auth_long" / "principals.db"
+    auth_db.parent.mkdir(parents=True)
+    memory_dir = tmp_path / "mem_long"
+    memory_dir.mkdir(parents=True)
+    monkeypatch.setenv("MACCHIATO_AUTH_DB", str(auth_db))
+
+    auth = AuthStore(str(auth_db))
+    principal = auth.ensure_principal(
+        display_name="长推送测试",
+        memory_dir=str(memory_dir),
+        legacy_key="feishu:ou_long",
+        principal_id="p_long",
+    )
+    store = ThreadStore(str(memory_dir / "threads.db"), principal.principal_id)
+    main = store.create_thread(title="主对话", kind="chat", meta={"is_main": True})
+    auth.close()
+
+    long_md = "## 今日论文\n\n" + ("**段落** [paper](https://arxiv.org/abs/2612.07009) 内容。\n" * 160)
+    assert len(long_md) > 6500
+    ok = notify_thread_of_cron_result(
+        memory_owner="feishu:ou_long",
+        job_name="hf_daily_papers_push",
+        result_text=long_md,
+        task_id="task-long-1",
+        wake=False,
+    )
+    assert ok is True
+    pending = list(store.load_state(main.thread_id).pending_inbox)
+    assert len(pending) == 1
+    assert len(pending[0].payload["text"]) == 4000
+    assert pending[0].payload["text"].endswith("…")
+
+    events = [ev for ev in store.events_after(main.thread_id, 0) if ev.kind == "cron_result"]
+    assert len(events) == 1
+    assert events[0].text == long_md.strip()
+    assert events[0].payload["text"] == long_md.strip()
+    store.close()

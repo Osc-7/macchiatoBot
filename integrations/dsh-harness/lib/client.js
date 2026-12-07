@@ -70,6 +70,21 @@ window.__ModuleLoader__.load({
 		const react = require("react");
 		const React = react;
 		const jsxRuntime = require("react/jsx-runtime");
+		let cachedMarkdownText;
+		const getMarkdownText = () => {
+			if (cachedMarkdownText !== undefined) return cachedMarkdownText;
+			try {
+				const prim = require("@deepseek-ai/dsh-client-ui-primitives");
+				cachedMarkdownText = typeof prim?.MarkdownText === "function" ? prim.MarkdownText : null;
+			} catch {
+				cachedMarkdownText = null;
+			}
+			return cachedMarkdownText;
+		};
+		const DIGEST_MARKDOWN_LABELS = {
+			code: { copyLabel: "复制", copiedLabel: "已复制" },
+			footnotes: "脚注",
+		};
 		const useEffectSafe = typeof react.useEffect === "function" ? react.useEffect : () => {};
 		const useRefSafe = typeof react.useRef === "function" ? react.useRef : (initial) => ({ current: initial });
 		let notifyWorkspaceSwitched = null;
@@ -606,12 +621,16 @@ header[class*="_header"]:has(> [role="tablist"]) {
 }
 .mbot-digest-title {
 	flex: 0 1 auto;
-	max-width: 34%;
+	max-width: 52%;
 	font-weight: 500;
 	color: var(--dsw-alias-label-primary, inherit);
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+.mbot-digest[data-open="true"] .mbot-digest-title {
+	flex: none;
+	max-width: none;
 }
 .mbot-digest-summary {
 	flex: 1 1 auto;
@@ -620,6 +639,13 @@ header[class*="_header"]:has(> [role="tablist"]) {
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
+}
+.mbot-digest-tail {
+	margin-left: auto;
+	flex: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
 }
 .mbot-digest-status {
 	flex: none;
@@ -651,16 +677,31 @@ header[class*="_header"]:has(> [role="tablist"]) {
 	transition: transform 0.14s ease, opacity 0.12s ease;
 }
 .mbot-digest[data-open="true"] .mbot-digest-chevron { transform: rotate(90deg); opacity: 1; }
+.mbot-digest[data-category="cron"] {
+	margin: 6px 0;
+}
 .mbot-digest-body {
 	margin: 4px 0 4px 10px;
-	padding: 9px 12px;
+	padding: 10px 14px;
 	border-radius: 8px;
 	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
 	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.045));
-	font-size: 12.5px;
-	line-height: 1.55;
+	font-size: 13px;
+	line-height: 1.6;
 	color: var(--dsw-alias-label-primary, inherit);
+	overflow-wrap: anywhere;
 }
+.mbot-digest[data-category="cron"] .mbot-digest-body {
+	margin: 6px 0 2px;
+	padding: 14px 18px;
+	border-radius: 10px;
+	font-size: var(--dsh-content-font-size, 14px);
+	line-height: 1.65;
+	background: transparent;
+	border-color: var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+}
+.mbot-digest-md > :first-child { margin-top: 0; }
+.mbot-digest-md > :last-child { margin-bottom: 0; }
 .mbot-digest-lead { margin: 0 0 6px; font-weight: 500; }
 .mbot-digest-bullets { margin: 4px 0 0; padding-left: 18px; color: var(--dsw-alias-label-secondary, inherit); }
 .mbot-digest-bullets li + li { margin-top: 3px; }
@@ -1361,6 +1402,17 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			space: { label: "群聊" },
 		};
 
+		function stripMarkdownForPreview(text) {
+			return String(text ?? "")
+				.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+				.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+				.replace(/`([^`]+)`/g, "$1")
+				.replace(/(^|\n)\s{0,3}#{1,6}\s+/g, "$1")
+				.replace(/(\*\*|__|\*|~~)/g, "")
+				.replace(/\s+/g, " ")
+				.trim();
+		}
+
 		/** 解析 `command/run`+`command/done` (`name="mbot-digest"`) 为单行可展开摘要卡模型。 */
 		function parseDigestCommandNode(node) {
 			if (!node || typeof node !== "object") return null;
@@ -1377,7 +1429,12 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			const catMeta = DIGEST_CATEGORY_META[category] || { label: "摘要" };
 			const title = String(meta.title || catMeta.label).trim() || catMeta.label;
 			const rawBody = String(node.outcome?.text || "").trim();
-			const summary = String(meta.summary || "").trim() || rawBody.split(/\r?\n/, 1)[0]?.trim() || title;
+			const firstCleanLine =
+				rawBody
+					.split(/\r?\n/)
+					.map((l) => stripMarkdownForPreview(l))
+					.find(Boolean) || "";
+			const summary = stripMarkdownForPreview(meta.summary || "") || firstCleanLine || title;
 			const bullets = Array.isArray(meta.bullets)
 				? meta.bullets.map((b) => String(b ?? "").trim()).filter(Boolean)
 				: [];
@@ -1515,13 +1572,15 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			);
 		}
 
-		/** 注册 `mbot-digest` 命令视图，把话题结论 / 定时任务 / 邮件 / 群聊摘要渲染为单行可展开折叠卡。 */
+		/** 注册 `mbot-digest` 命令视图：定时任务默认展开并渲染原生 Markdown，其余摘要卡默认单行折叠。 */
 		function installDigestCardView(ctx, wsStore) {
+			const MAX_INLINE_CHARS = 50_000;
 			function MbotDigestCard({ node }) {
-				const [open, setOpen] = react.useState(false);
+				const model = react.useMemo(() => parseDigestCommandNode(node), [node]);
+				const defaultOpen = model?.category === "cron";
+				const [open, setOpen] = react.useState(defaultOpen);
 				const [showAll, setShowAll] = react.useState(false);
 				const [, setWsTick] = react.useState(0);
-				const model = react.useMemo(() => parseDigestCommandNode(node), [node]);
 				const sourceThreadId = model?.sourceThreadId || "";
 				useEffectSafe(() => {
 					if (!sourceThreadId) return undefined;
@@ -1532,8 +1591,10 @@ header[class*="_header"]:has(> [role="tablist"]) {
 				const targetSid = model.sourceThreadId ? wsStore.findSessionByThreadId(model.sourceThreadId) : "";
 				const showBullets = model.bullets.length > 0;
 				const rawText = model.rawBody || model.fullSummary;
-				const needsCut = !showBullets && !showAll && rawText.length > 6000;
-				const shownRaw = needsCut ? `${rawText.slice(0, 6000)}…` : rawText;
+				const needsCut = !showBullets && !showAll && rawText.length > MAX_INLINE_CHARS;
+				const shownRaw = needsCut ? `${rawText.slice(0, MAX_INLINE_CHARS)}…` : rawText;
+				const showHeaderSummary = Boolean(model.summary) && !(open && !showBullets);
+				const MarkdownText = !showBullets ? getMarkdownText() : null;
 
 				return jsxRuntime.jsxs("div", {
 					className: "mbot-digest",
@@ -1559,35 +1620,40 @@ header[class*="_header"]:has(> [role="tablist"]) {
 									className: "mbot-digest-title",
 									children: model.title,
 								}),
-								model.summary &&
+								showHeaderSummary &&
 									jsxRuntime.jsx("span", {
 										className: "mbot-digest-summary",
 										children: model.summary,
 									}),
-								model.statusLabel &&
-									jsxRuntime.jsx("span", {
-										className: "mbot-digest-status",
-										"data-kind": model.isError ? "error" : "info",
-										children: model.statusLabel,
-									}),
-								timeStr &&
-									jsxRuntime.jsx("span", {
-										className: "mbot-digest-time",
-										children: timeStr,
-									}),
-								jsxRuntime.jsx("span", {
-									className: "mbot-digest-chevron",
-									"aria-hidden": true,
-									children: jsxRuntime.jsx("svg", {
-										width: 11, height: 11, viewBox: "0 0 12 12", fill: "none",
-										children: jsxRuntime.jsx("path", {
-											d: "M4.5 2.5L8 6L4.5 9.5",
-											stroke: "currentColor",
-											strokeWidth: 1.4,
-											strokeLinecap: "round",
-											strokeLinejoin: "round",
+								jsxRuntime.jsxs("span", {
+									className: "mbot-digest-tail",
+									children: [
+										model.statusLabel &&
+											jsxRuntime.jsx("span", {
+												className: "mbot-digest-status",
+												"data-kind": model.isError ? "error" : "info",
+												children: model.statusLabel,
+											}),
+										timeStr &&
+											jsxRuntime.jsx("span", {
+												className: "mbot-digest-time",
+												children: timeStr,
+											}),
+										jsxRuntime.jsx("span", {
+											className: "mbot-digest-chevron",
+											"aria-hidden": true,
+											children: jsxRuntime.jsx("svg", {
+												width: 11, height: 11, viewBox: "0 0 12 12", fill: "none",
+												children: jsxRuntime.jsx("path", {
+													d: "M4.5 2.5L8 6L4.5 9.5",
+													stroke: "currentColor",
+													strokeWidth: 1.4,
+													strokeLinecap: "round",
+													strokeLinejoin: "round",
+												}),
+											}),
 										}),
-									}),
+									],
 								}),
 							],
 						}),
@@ -1611,10 +1677,18 @@ header[class*="_header"]:has(> [role="tablist"]) {
 													}),
 												],
 											})
-										: jsxRuntime.jsx("pre", {
-												className: "mbot-digest-raw",
-												children: shownRaw,
-											}),
+										: MarkdownText
+											? jsxRuntime.jsx("div", {
+													className: "mbot-digest-md",
+													children: jsxRuntime.jsx(MarkdownText, {
+														text: shownRaw,
+														labels: DIGEST_MARKDOWN_LABELS,
+													}),
+												})
+											: jsxRuntime.jsx("pre", {
+													className: "mbot-digest-raw",
+													children: shownRaw,
+												}),
 									(needsCut || targetSid) &&
 										jsxRuntime.jsxs("div", {
 											className: "mbot-digest-foot",

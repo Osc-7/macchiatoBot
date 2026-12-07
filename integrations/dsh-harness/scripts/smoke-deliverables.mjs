@@ -172,7 +172,7 @@ console.log("ok: real dsh-session deliverables/presented append & ordering");
 /* ── 3. Load real lib/client.js into strict @deepseek-ai/cordis Context ── */
 function loadClientPlugin(
 	initialStorage = {},
-	{ fetchImpl = null, rows = [], userFlows = [], useStateImpl = null } = {},
+	{ fetchImpl = null, rows = [], userFlows = [], useStateImpl = null, markdownText = null } = {},
 ) {
 	const src = readFileSync(join(ROOT, "lib/client.js"), "utf8");
 	let captured = null;
@@ -260,6 +260,9 @@ function loadClientPlugin(
 		if (id === "react/jsx-runtime") {
 			const make = (type, props) => ({ type, props });
 			return { jsx: make, jsxs: make };
+		}
+		if (id === "@deepseek-ai/dsh-client-ui-primitives" && markdownText) {
+			return { MarkdownText: markdownText };
 		}
 		throw new Error(`unexpected require(${id})`);
 	});
@@ -1428,6 +1431,53 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.ok(openTopicBtn, "expected 打开原话题 button when sourceThreadId maps to a session");
 	openTopicBtn.props.onClick();
 	assert.deepEqual(openedSessions, ["session-topic-1"]);
+
+	/* Cron digest card: strips markdown in preview, defaults to open, renders full 8k text via native MarkdownText */
+	function FakeMarkdownText(props) {
+		return { type: "md", props };
+	}
+	const cronSlots = [];
+	const cronRoot = new Context();
+	cronRoot.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			cronSlots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	cronRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "session-main", byId: {} }), subscribe: () => () => {} } });
+	const cronPlugin = loadClientPlugin({}, { markdownText: FakeMarkdownText });
+	const cronFork = cronRoot.plugin({ name: "@lab/dsh-agent-mbot", ...cronPlugin });
+	await new Promise((r) => setTimeout(r, 20));
+	const cronDigestSlot = cronSlots.find(
+		(s) => s.opts?.name === "conversation.chat.commandview" && s.opts?.key === "mbot-digest",
+	);
+	const longCronMd = "**paper-radar | 2026-12-07**\n\n## 今日主推\n\n" + "[Being Before Seeing](https://arxiv.org/abs/2612.07009) ".repeat(140);
+	assert.ok(longCronMd.length > 7500);
+	const cronMirrored = buildMirrorTurnEvents(
+		[{ seq: 11, role: "assistant", kind: "cron_result", job_name: "hf_daily_papers_push", status: "finished", content: longCronMd, timestamp: "2026-12-07T10:12:31+00:00" }],
+		{ startSeq: 0, startTurn: 1 },
+	);
+	const parsedCronMd = cronPlugin._parseDigestCommandNode({
+		args: cronMirrored[0].data.args,
+		outcome: { kind: "success", text: cronMirrored[1].data.text },
+	});
+	assert.equal(parsedCronMd.summary, "paper-radar | 2026-12-07");
+	assert.ok(!parsedCronMd.summary.includes("**"));
+	const cronRendered = cronDigestSlot.comp({
+		node: { args: cronMirrored[0].data.args, outcome: { kind: "success", text: cronMirrored[1].data.text }, time: Date.now() },
+	});
+	assert.equal(cronRendered.props["data-open"], "true", "cron digest card should default to expanded");
+	const cronBody = cronRendered.props.children[1];
+	const mdWrap = cronBody.props.children[0];
+	assert.equal(mdWrap.props.className, "mbot-digest-md");
+	assert.equal(mdWrap.props.children.type, FakeMarkdownText);
+	assert.equal(mdWrap.props.children.props.text, longCronMd.trim());
+	assert.equal(mdWrap.props.children.props.labels.code.copyLabel, "复制");
+	/* Topic card still defaults to collapsed when using default useState */
+	const topicDefaultEl = cronDigestSlot.comp({ node: sampleNode });
+	assert.equal(topicDefaultEl.props["data-open"], undefined, "topic digest card should stay default-collapsed");
+	await cronFork.dispose();
 
 	/* Locale overrides rename section header to 话题 and new session to 新话题 */
 	const wsZh = { "section.sessions": "会话" };

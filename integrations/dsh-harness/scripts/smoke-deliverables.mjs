@@ -172,7 +172,7 @@ console.log("ok: real dsh-session deliverables/presented append & ordering");
 /* ── 3. Load real lib/client.js into strict @deepseek-ai/cordis Context ── */
 function loadClientPlugin(
 	initialStorage = {},
-	{ fetchImpl = null, rows = [], userFlows = [], useStateImpl = null, markdownText = null } = {},
+	{ fetchImpl = null, rows = [], userFlows = [], useStateImpl = null, markdownText = null, componentClass = null } = {},
 ) {
 	const src = readFileSync(join(ROOT, "lib/client.js"), "utf8");
 	let captured = null;
@@ -250,6 +250,7 @@ function loadClientPlugin(
 	const plugin = captured.factory((id) => {
 		if (id === "react") {
 			return {
+				...(componentClass ? { Component: componentClass } : {}),
 				Fragment: Symbol.for("react.fragment"),
 				useState: useStateImpl || ((init) => [typeof init === "function" ? init() : init, noop]),
 				useMemo: (fn) => fn(),
@@ -1432,10 +1433,15 @@ for (const order of ["deliv-first", "lab-first"]) {
 	openTopicBtn.props.onClick();
 	assert.deepEqual(openedSessions, ["session-topic-1"]);
 
-	/* Cron digest card: strips markdown in preview, defaults to open, renders full 8k text via native MarkdownText */
+	/* Cron digest card: strips markdown in preview, defaults to open, renders full 8k text via native React.memo MarkdownText */
 	function FakeMarkdownText(props) {
 		return { type: "md", props };
 	}
+	const MemoMarkdownText = {
+		$$typeof: Symbol.for("react.memo"),
+		type: FakeMarkdownText,
+		compare: null,
+	};
 	const cronSlots = [];
 	const cronRoot = new Context();
 	cronRoot.provide("slots", {
@@ -1446,7 +1452,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 		},
 	});
 	cronRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "session-main", byId: {} }), subscribe: () => () => {} } });
-	const cronPlugin = loadClientPlugin({}, { markdownText: FakeMarkdownText });
+	const cronPlugin = loadClientPlugin({}, { markdownText: MemoMarkdownText });
 	const cronFork = cronRoot.plugin({ name: "@lab/dsh-agent-mbot", ...cronPlugin });
 	await new Promise((r) => setTimeout(r, 20));
 	const cronDigestSlot = cronSlots.find(
@@ -1471,9 +1477,78 @@ for (const order of ["deliv-first", "lab-first"]) {
 	const cronBody = cronRendered.props.children[1];
 	const mdWrap = cronBody.props.children[0];
 	assert.equal(mdWrap.props.className, "mbot-digest-md");
-	assert.equal(mdWrap.props.children.type, FakeMarkdownText);
+	assert.equal(mdWrap.props.children.type, MemoMarkdownText);
 	assert.equal(mdWrap.props.children.props.text, longCronMd.trim());
 	assert.equal(mdWrap.props.children.props.labels.code.copyLabel, "复制");
+	/* Fallback to <pre className="mbot-digest-raw"> when ui-primitives is unavailable or not a React component */
+	for (const badMd of [null, { $$typeof: Symbol.for("react.element") }, {}]) {
+		const fbSlots = [];
+		const fbRoot = new Context();
+		fbRoot.provide("slots", {
+			inject: (_n, fn) => fn(),
+			register: (opts, comp) => {
+				fbSlots.push({ opts, comp });
+				return () => {};
+			},
+		});
+		fbRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "session-main", byId: {} }), subscribe: () => () => {} } });
+		const fbFork = fbRoot.plugin({ name: "@lab/dsh-agent-mbot", ...loadClientPlugin({}, { markdownText: badMd }) });
+		await new Promise((r) => setTimeout(r, 10));
+		const fbSlot = fbSlots.find(
+			(s) => s.opts?.name === "conversation.chat.commandview" && s.opts?.key === "mbot-digest",
+		);
+		const fbEl = fbSlot.comp({
+			node: { args: cronMirrored[0].data.args, outcome: { kind: "success", text: cronMirrored[1].data.text }, time: Date.now() },
+		});
+		const fbPre = fbEl.props.children[1].props.children[0];
+		assert.equal(fbPre.type, "pre");
+		assert.equal(fbPre.props.className, "mbot-digest-raw");
+		await fbFork.dispose();
+	}
+	/* Error boundary catches MarkdownText render crash, falls back to <pre>, and resets when text changes */
+	class FakeComponent {
+		constructor(props) {
+			this.props = props;
+		}
+		setState(u) {
+			this.state = { ...this.state, ...(typeof u === "function" ? u(this.state) : u) };
+		}
+	}
+	const ebSlots = [];
+	const ebRoot = new Context();
+	ebRoot.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			ebSlots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	ebRoot.provide("sessions", { list: { getSnapshot: () => ({ current: "session-main", byId: {} }), subscribe: () => () => {} } });
+	const ebFork = ebRoot.plugin({
+		name: "@lab/dsh-agent-mbot",
+		...loadClientPlugin({}, { markdownText: MemoMarkdownText, componentClass: FakeComponent }),
+	});
+	await new Promise((r) => setTimeout(r, 10));
+	const ebSlot = ebSlots.find(
+		(s) => s.opts?.name === "conversation.chat.commandview" && s.opts?.key === "mbot-digest",
+	);
+	const ebEl = ebSlot.comp({
+		node: { args: cronMirrored[0].data.args, outcome: { kind: "success", text: cronMirrored[1].data.text }, time: Date.now() },
+	});
+	const boundaryEl = ebEl.props.children[1].props.children[0].props.children;
+	assert.equal(boundaryEl.type.name, "DigestMarkdownBoundary");
+	assert.equal(boundaryEl.props.children.type, MemoMarkdownText);
+	const ebInst = new boundaryEl.type(boundaryEl.props);
+	assert.equal(ebInst.render().type, MemoMarkdownText);
+	ebInst.setState(boundaryEl.type.getDerivedStateFromError(new Error("boom")));
+	const ebFb = ebInst.render();
+	assert.equal(ebFb.type, "pre");
+	assert.equal(ebFb.props.className, "mbot-digest-raw");
+	assert.equal(ebFb.props.children, longCronMd.trim());
+	ebInst.props = { ...boundaryEl.props, text: "## refreshed" };
+	ebInst.componentDidUpdate({ text: longCronMd.trim() });
+	assert.equal(ebInst.state.hasError, false);
+	await ebFork.dispose();
 	/* Topic card still defaults to collapsed when using default useState */
 	const topicDefaultEl = cronDigestSlot.comp({ node: sampleNode });
 	assert.equal(topicDefaultEl.props["data-open"], undefined, "topic digest card should stay default-collapsed");

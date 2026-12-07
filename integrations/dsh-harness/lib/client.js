@@ -70,17 +70,49 @@ window.__ModuleLoader__.load({
 		const react = require("react");
 		const React = react;
 		const jsxRuntime = require("react/jsx-runtime");
-		let cachedMarkdownText;
-		const getMarkdownText = () => {
-			if (cachedMarkdownText !== undefined) return cachedMarkdownText;
-			try {
-				const prim = require("@deepseek-ai/dsh-client-ui-primitives");
-				cachedMarkdownText = typeof prim?.MarkdownText === "function" ? prim.MarkdownText : null;
-			} catch {
-				cachedMarkdownText = null;
+		const REACT_OBJECT_COMPONENT_TYPES = new Set([
+			Symbol.for("react.memo"),
+			Symbol.for("react.forward_ref"),
+			Symbol.for("react.lazy"),
+		]);
+		const isReactComponent = (c) =>
+			typeof c === "function" ||
+			(typeof c === "object" && c !== null && REACT_OBJECT_COMPONENT_TYPES.has(c.$$typeof));
+		let nativeMarkdownText = null;
+		try {
+			const prim = require("@deepseek-ai/dsh-client-ui-primitives");
+			if (isReactComponent(prim?.MarkdownText)) {
+				nativeMarkdownText = prim.MarkdownText;
 			}
-			return cachedMarkdownText;
-		};
+		} catch {
+			nativeMarkdownText = null;
+		}
+		const DigestMarkdownBoundary =
+			typeof react.Component === "function"
+				? class DigestMarkdownBoundary extends react.Component {
+						constructor(props) {
+							super(props);
+							this.state = { hasError: false };
+						}
+						static getDerivedStateFromError() {
+							return { hasError: true };
+						}
+						componentDidUpdate(prevProps) {
+							if (this.state.hasError && prevProps.text !== this.props.text) {
+								this.setState({ hasError: false });
+							}
+						}
+						render() {
+							if (this.state.hasError) {
+								return jsxRuntime.jsx("pre", {
+									className: "mbot-digest-raw",
+									children: this.props.text,
+								});
+							}
+							return this.props.children;
+						}
+					}
+				: null;
 		const DIGEST_MARKDOWN_LABELS = {
 			code: { copyLabel: "复制", copiedLabel: "已复制" },
 			footnotes: "脚注",
@@ -702,6 +734,16 @@ header[class*="_header"]:has(> [role="tablist"]) {
 }
 .mbot-digest-md > :first-child { margin-top: 0; }
 .mbot-digest-md > :last-child { margin-bottom: 0; }
+.mbot-digest-body .mbot-digest-md h1,
+.mbot-digest-body .mbot-digest-md h2,
+.mbot-digest-body .mbot-digest-md h3 { margin: 18px 0 8px; }
+.mbot-digest-body .mbot-digest-md h4,
+.mbot-digest-body .mbot-digest-md h5,
+.mbot-digest-body .mbot-digest-md h6 { margin: 12px 0 6px; }
+.mbot-digest-body .mbot-digest-md p,
+.mbot-digest-body .mbot-digest-md ul,
+.mbot-digest-body .mbot-digest-md ol { margin: 10px 0; }
+.mbot-digest-body .mbot-digest-md hr { margin: 18px 0; }
 .mbot-digest-lead { margin: 0 0 6px; font-weight: 500; }
 .mbot-digest-bullets { margin: 4px 0 0; padding-left: 18px; color: var(--dsw-alias-label-secondary, inherit); }
 .mbot-digest-bullets li + li { margin-top: 3px; }
@@ -1594,7 +1636,13 @@ header[class*="_header"]:has(> [role="tablist"]) {
 				const needsCut = !showBullets && !showAll && rawText.length > MAX_INLINE_CHARS;
 				const shownRaw = needsCut ? `${rawText.slice(0, MAX_INLINE_CHARS)}…` : rawText;
 				const showHeaderSummary = Boolean(model.summary) && !(open && !showBullets);
-				const MarkdownText = !showBullets ? getMarkdownText() : null;
+				const MarkdownText = !showBullets ? nativeMarkdownText : null;
+				const markdownNode = MarkdownText
+					? jsxRuntime.jsx(MarkdownText, {
+							text: shownRaw,
+							labels: DIGEST_MARKDOWN_LABELS,
+						})
+					: null;
 
 				return jsxRuntime.jsxs("div", {
 					className: "mbot-digest",
@@ -1677,13 +1725,15 @@ header[class*="_header"]:has(> [role="tablist"]) {
 													}),
 												],
 											})
-										: MarkdownText
+										: markdownNode
 											? jsxRuntime.jsx("div", {
 													className: "mbot-digest-md",
-													children: jsxRuntime.jsx(MarkdownText, {
-														text: shownRaw,
-														labels: DIGEST_MARKDOWN_LABELS,
-													}),
+													children: DigestMarkdownBoundary
+														? jsxRuntime.jsx(DigestMarkdownBoundary, {
+																text: shownRaw,
+																children: markdownNode,
+															})
+														: markdownNode,
 												})
 											: jsxRuntime.jsx("pre", {
 													className: "mbot-digest-raw",

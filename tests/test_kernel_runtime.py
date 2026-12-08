@@ -1725,3 +1725,100 @@ def test_resolve_summary_system_message_cross_provider_uses_lightweight_prompt()
     assert (
         resolve_summary_system_message(cross_agent) == STANDALONE_SUMMARY_SYSTEM_PROMPT
     )
+
+
+@pytest.mark.asyncio
+async def test_cancel_session_tasks_on_idle_session_does_not_poison_future_requests() -> None:
+    """空闲会话调用 cancel_session_tasks 不得残留取消标记或毒化后续新请求。"""
+    scheduler = _minimal_scheduler_for_cancel_tests()
+    session_id = "thread:p_1:t_idle"
+
+    async def fast_route(request: KernelRequest) -> None:
+        await scheduler._out_bus.publish(
+            request.session_id,
+            request.request_id,
+            AgentRunResult(output_text=f"ok:{request.text}"),
+        )
+
+    scheduler._run_and_route = fast_route  # type: ignore[method-assign]
+    await scheduler.start()
+    try:
+        cancelled = await scheduler.cancel_session_tasks(session_id)
+        assert cancelled is False
+        assert session_id not in scheduler._cancelled_sessions
+        assert session_id not in scheduler._cancel_cutoff_seq
+
+        h1 = await scheduler.submit(KernelRequest.create(text="sudo", session_id=session_id))
+        r1 = await asyncio.wait_for(scheduler.wait_result(h1), timeout=5.0)
+        assert r1.output_text == "ok:sudo"
+
+        # 再次对空闲会话重复取消后，后续请求仍应正常执行
+        assert await scheduler.cancel_session_tasks(session_id) is False
+        h2 = await scheduler.submit(KernelRequest.create(text="go", session_id=session_id))
+        r2 = await asyncio.wait_for(scheduler.wait_result(h2), timeout=5.0)
+        assert r2.output_text == "ok:go"
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_session_tasks_only_skips_prior_queued_requests_not_post_cancel_submits() -> None:
+    """取消水位线只跳过 cancel 之前入队的旧请求，不误杀 cancel 之后新提交的请求。"""
+    scheduler = _minimal_scheduler_for_cancel_tests()
+    session_id = "thread:p_1:t_watermark"
+    routed: list[str] = []
+
+    async def fast_route(request: KernelRequest) -> None:
+        routed.append(request.text)
+        await scheduler._out_bus.publish(
+            request.session_id,
+            request.request_id,
+            AgentRunResult(output_text=f"ok:{request.text}"),
+        )
+
+    scheduler._run_and_route = fast_route  # type: ignore[method-assign]
+    # 在启动 dispatch 循环前模拟「旧请求仍在队列中 -> 收到取消 -> 紧接着提交新请求」的窗口
+    h_old = await scheduler.submit(KernelRequest.create(text="old", session_id=session_id))
+    assert await scheduler.cancel_session_tasks(session_id) is False
+    h_new = await scheduler.submit(KernelRequest.create(text="new", session_id=session_id))
+
+    await scheduler.start()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(scheduler.wait_result(h_old), timeout=5.0)
+        res_new = await asyncio.wait_for(scheduler.wait_result(h_new), timeout=5.0)
+        assert res_new.output_text == "ok:new"
+        assert routed == ["new"]
+        await asyncio.sleep(0)
+        assert session_id not in scheduler._cancelled_sessions
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_core_gateway_wait_result_cancelled_error_does_not_recancel_session() -> None:
+    """wait_result 自身抛出调度器发布的 CancelledError 时，CoreGateway 不得反手二次取消会话。"""
+    from agent_core.interfaces import AgentRunInput
+    from system.automation.core_gateway import AutomationCoreGateway
+
+    cancel_mock = AsyncMock()
+
+    async def _wait_cancelled(_handle):
+        raise asyncio.CancelledError("session cancelled while queued")
+
+    fake_sched = SimpleNamespace(
+        core_pool=SimpleNamespace(),
+        subscribe_out=lambda _sid, _cb: "sub",
+        unsubscribe_out=lambda _sid, _sub: None,
+        submit=AsyncMock(return_value="h1"),
+        wait_result=_wait_cancelled,
+        cancel_session_tasks=cancel_mock,
+    )
+    gw = AutomationCoreGateway(
+        core_session=SimpleNamespace(),  # type: ignore[arg-type]
+        kernel_scheduler=fake_sched,  # type: ignore[arg-type]
+        session_id="thread:p_1:t_1",
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await gw._run_turn_via_scheduler("thread:p_1:t_1", AgentRunInput(text="go"))
+    cancel_mock.assert_not_awaited()

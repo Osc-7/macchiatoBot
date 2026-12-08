@@ -284,6 +284,10 @@ class KernelScheduler:
         self._session_active_tasks: Dict[str, set[asyncio.Task]] = defaultdict(set)
         # 已取消的 session_id，用于拦截仍在队列中尚未 dispatch 的请求
         self._cancelled_sessions: set[str] = set()
+        # 单调入队序号与每个 session 的取消水位线：cancel 只截断 cancel 之前入队的旧请求，绝不误杀之后新提交的请求
+        self._enqueue_seq: int = 0
+        self._request_enqueue_seq: Dict[str, int] = {}
+        self._cancel_cutoff_seq: Dict[str, int] = {}
         # session_id -> 仍在优先级队列中、尚未被 dispatch 取出的请求数
         self._queued_by_session: Dict[str, int] = defaultdict(int)
         # send_message_to_agent(require_reply=True) 注册的等待：message_id -> Future[{content, source}]
@@ -356,6 +360,9 @@ class KernelScheduler:
             self._cancel_subagent_and_inbox_waiters()
             self._cancel_all_p2p_reply_waiters()
             self._out_bus.cancel_all()
+            self._cancelled_sessions.clear()
+            self._cancel_cutoff_seq.clear()
+            self._request_enqueue_seq.clear()
         logger.info("KernelScheduler: stopped")
 
     def register_p2p_reply_waiter(
@@ -665,8 +672,9 @@ class KernelScheduler:
         submit 只表达「提交」，不阻塞等待。
         若调用方要同步等待，可调用 wait_result(request_id)。
         """
+        self._maybe_clear_cancelled(request.session_id)
         self._out_bus.register_waiter(request.request_id)
-        self._track_enqueue(request.session_id)
+        self._track_enqueue(request.session_id, request.request_id)
         await self._queue.put(request)
         logger.debug(
             "KernelScheduler: queued request_id=%s session=%s priority=%d",
@@ -720,7 +728,8 @@ class KernelScheduler:
                 qsize,
                 _IN_QUEUE_WARN_THRESHOLD,
             )
-        self._track_enqueue(request.session_id)
+        self._maybe_clear_cancelled(request.session_id)
+        self._track_enqueue(request.session_id, request.request_id)
         self._queue.put_nowait(request)
         text_len = len(request.text or "")
         source = (request.metadata or {}).get("source", request.frontend_id or "")
@@ -734,27 +743,38 @@ class KernelScheduler:
         )
 
     async def cancel_session_tasks(self, session_id: str) -> bool:
-        """取消指定 session 的所有活跃执行任务并标记为已取消。
+        """取消指定 session 当前正在执行或已入队的任务（绝不毒化之后新提交的请求）。
 
-        同时处理两种情况：
-        - 请求已在执行 (_session_active_tasks) -> 直接 cancel 所有 Tasks
-        - 请求仍在队列中等待 dispatch -> 加入 _cancelled_sessions，
-          _run_and_route 开头会检查并跳过
-
-        **重要**：cancel 后 await 被取消任务完成（finally / _cleanup 回调跑完），
-        确保 _cancelled_sessions 标记在返回前被已取消任务正确清理，
-        避免新入队请求在取消窗口内被误判为 cancelled 而 skip。
+        按主流 harness 的 generation/watermark 语义处理：
+        - 空闲 session（无活跃任务、无在途、无排队）：直接 no-op 返回 False，不留取消标记
+        - 正在执行 (_session_active_tasks)：cancel 并等待其 finally / _cleanup 完成
+        - 已入队尚未 dispatch：记录当前入队序号水位线 ``_cancel_cutoff_seq``，只跳过
+          ``enqueue_seq <= cutoff`` 的旧请求；cancel 之后新提交的请求序号大于水位线，不受影响
         """
-        self._cancelled_sessions.add(session_id)
+        cutoff = self._enqueue_seq
         tasks = self._session_active_tasks.get(session_id, set())
         active_tasks = [t for t in list(tasks) if not t.done()]
+        has_queued = self._queued_by_session.get(session_id, 0) > 0
+        has_inflight = self.session_inflight_request_count(session_id) > 0
+
+        if not active_tasks and not has_queued and not has_inflight:
+            self.clear_cancelled(session_id)
+            logger.info(
+                "KernelScheduler: cancel_session_tasks no-op for idle session_id=%s",
+                session_id,
+            )
+            return False
+
+        self._cancel_cutoff_seq[session_id] = max(
+            cutoff, self._cancel_cutoff_seq.get(session_id, 0)
+        )
+        self._cancelled_sessions.add(session_id)
         cancelled_any = bool(active_tasks)
         for task in active_tasks:
             task.cancel()
-        # 等待被取消的任务实际完成（finally 块跑完、done 回调 fired），
-        # 消除「标记 cancelled → task.cancel()（异步调度）→ finally 尚未跑」的竞态窗口。
+        # 等待被取消的任务实际完成（finally 块跑完、done 回调 fired）。
         if active_tasks:
-            done, pending = await asyncio.wait(active_tasks, timeout=300.0)
+            _done, pending = await asyncio.wait(active_tasks, timeout=300.0)
             if pending:
                 logger.error(
                     "KernelScheduler: cancel timeout for session_id=%s after 300s, "
@@ -762,7 +782,7 @@ class KernelScheduler:
                     session_id,
                     len(pending),
                 )
-                self._maybe_clear_cancelled(session_id)
+        self._maybe_clear_cancelled(session_id)
         if cancelled_any:
             logger.info(
                 "KernelScheduler: cancelled %d active task(s) for session_id=%s",
@@ -771,8 +791,9 @@ class KernelScheduler:
             )
         else:
             logger.info(
-                "KernelScheduler: marked session_id=%s as cancelled (no active task)",
+                "KernelScheduler: marked queued session_id=%s as cancelled up to seq=%d",
                 session_id,
+                self._cancel_cutoff_seq.get(session_id, cutoff),
             )
         return cancelled_any
 
@@ -792,7 +813,8 @@ class KernelScheduler:
                 break
 
             self._track_dequeue(request.session_id)
-            if request.session_id in self._cancelled_sessions:
+            if self._is_request_cancelled(request):
+                self._request_enqueue_seq.pop(request.request_id, None)
                 logger.info(
                     "KernelScheduler: skipping cancelled queued request "
                     "session_id=%s request_id=%s",
@@ -803,6 +825,7 @@ class KernelScheduler:
                     request.request_id,
                     asyncio.CancelledError("session cancelled while queued"),
                 )
+                self._finalize_agent_wake_delivery(request, confirmed=False)
                 self._queue.task_done()
                 self._maybe_clear_cancelled(request.session_id)
                 continue
@@ -814,7 +837,12 @@ class KernelScheduler:
             self._active_tasks.add(task)
             self._session_active_tasks[request.session_id].add(task)
 
-            def _cleanup(t: asyncio.Task, sid: str = request.session_id) -> None:
+            def _cleanup(
+                t: asyncio.Task,
+                sid: str = request.session_id,
+                rid: str = request.request_id,
+            ) -> None:
+                self._request_enqueue_seq.pop(rid, None)
                 self._active_tasks.discard(t)
                 task_set = self._session_active_tasks.get(sid)
                 if task_set is not None:
@@ -886,7 +914,8 @@ class KernelScheduler:
         6. 通过 OutputBus.publish() 广播结果（唯一出口）
         """
         session_id = request.session_id
-        if session_id in self._cancelled_sessions:
+        req_seq = self._request_enqueue_seq.pop(request.request_id, None)
+        if self._is_request_cancelled(request, req_seq=req_seq):
             logger.info(
                 "KernelScheduler: skipping cancelled session request session_id=%s request_id=%s",
                 session_id,
@@ -1496,10 +1525,40 @@ class KernelScheduler:
                 # 仅当无在途且无排队时清除 cancel（避免仍在队列中的请求被误放行）
                 self._maybe_clear_cancelled(session_id)
 
-    def _track_enqueue(self, session_id: str) -> None:
+    def _track_enqueue(
+        self, session_id: str, request_id: Optional[str] = None
+    ) -> int:
+        self._enqueue_seq += 1
+        seq = self._enqueue_seq
         sid = (session_id or "").strip()
         if sid:
             self._queued_by_session[sid] += 1
+        if request_id:
+            self._request_enqueue_seq[request_id] = seq
+        return seq
+
+    def _is_request_cancelled(
+        self, request: KernelRequest, *, req_seq: Optional[int] = None
+    ) -> bool:
+        """判断请求是否应被取消。
+
+        若存在按 session 记录的取消水位线 ``_cancel_cutoff_seq``，则只截断
+        ``enqueue_seq <= cutoff`` 的旧请求；cancel 之后新入队的请求序号大于水位线，不被误杀。
+        """
+        sid = request.session_id
+        if sid not in self._cancelled_sessions:
+            return False
+        cutoff = self._cancel_cutoff_seq.get(sid)
+        if cutoff is None:
+            return True
+        effective_seq = (
+            req_seq
+            if req_seq is not None
+            else self._request_enqueue_seq.get(request.request_id)
+        )
+        if effective_seq is None:
+            return True
+        return effective_seq <= cutoff
 
     def _track_dequeue(self, session_id: str) -> None:
         sid = (session_id or "").strip()
@@ -1527,8 +1586,9 @@ class KernelScheduler:
         return int(self._inflight_sessions.get(session_id, 0))
 
     def clear_cancelled(self, session_id: str) -> None:
-        """清除指定 session 的取消标记（当该 session 再次变为活跃时调用）。"""
+        """清除指定 session 的取消标记与取消水位线。"""
         self._cancelled_sessions.discard(session_id)
+        self._cancel_cutoff_seq.pop(session_id, None)
 
     @property
     def queue_size(self) -> int:

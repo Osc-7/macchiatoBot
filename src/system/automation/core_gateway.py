@@ -874,16 +874,21 @@ class AutomationCoreGateway:
                 submit_handle
             )
         except asyncio.CancelledError:
-            cancel_fn = getattr(self._kernel_scheduler, "cancel_session_tasks", None)
-            if callable(cancel_fn):
-                try:
-                    await cancel_fn(session_id)
-                except Exception:
-                    logger.debug(
-                        "cancel_session_tasks failed on wait cancel session=%s",
-                        session_id,
-                        exc_info=True,
-                    )
+            # 仅当本协程自身被外部取消时才向下游传播取消；
+            # 若是 wait_result 收到调度器发出的 CancelledError（请求已由调度器终止），
+            # 不得反手二次取消，避免误杀新任务或触发自毒化。
+            cur_task = asyncio.current_task()
+            if cur_task is not None and cur_task.cancelling() > 0:
+                cancel_fn = getattr(self._kernel_scheduler, "cancel_session_tasks", None)
+                if callable(cancel_fn):
+                    try:
+                        await cancel_fn(session_id)
+                    except Exception:
+                        logger.debug(
+                            "cancel_session_tasks failed on wait cancel session=%s",
+                            session_id,
+                            exc_info=True,
+                        )
             raise
         finally:
             self._pending_submits.discard(request.request_id)

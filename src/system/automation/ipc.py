@@ -474,7 +474,6 @@ class AutomationIPCServer:
                             _mark_stream_disconnected(
                                 ConnectionResetError("client closed stream socket")
                             )
-                            turn_task.cancel()
                             cancelled = False
                             try:
                                 cancelled = await self._endpoint().cancel_thread(
@@ -486,6 +485,8 @@ class AutomationIPCServer:
                                     req_tid,
                                     exc_info=True,
                                 )
+                            if not turn_task.done():
+                                turn_task.cancel()
                             # 仅当 Coordinator 未命中活跃 turn 时才回退 terminal.cancel，避免并发双取消竞态。
                             if not cancelled and self._terminal is not None:
                                 cancel_sid = (

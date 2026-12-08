@@ -123,6 +123,8 @@ def collect_unsynced_topic_dialogue(
 
     Returns ``(pairs, max_seq, user_count, assistant_count)``.
     """
+    from system.automation.thread_session import is_internal_inbox_wake_event
+
     events = store.events_after(thread_id, max(0, int(after_seq or 0)))
     pairs: list[tuple[str, str]] = []
     max_seq = int(after_seq or 0)
@@ -132,6 +134,8 @@ def collect_unsynced_topic_dialogue(
         if ev.seq > max_seq:
             max_seq = ev.seq
         if ev.kind in ("user_input", "user_message"):
+            if is_internal_inbox_wake_event(ev):
+                continue
             raw = str(
                 ev.text or ev.payload.get("text") or ev.payload.get("content") or ""
             )

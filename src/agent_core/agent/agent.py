@@ -196,6 +196,7 @@ class AgentCore:
         self._os_user = (os_user or "").strip() or None
         self._turn_buffer: Optional[TurnBuffer] = None
         self._thread_kind: Optional[str] = None
+        self._thread_inbox_wake: bool = False
         self._active_stream_chunks: List[str] = []
         self._active_tool_batch: List[tuple[str, str]] = []
         self._completed_tool_ids: set[str] = set()
@@ -406,11 +407,13 @@ class AgentCore:
         author_ref: Optional[str] = None,
         channel_id: Optional[str] = None,
         endpoint_id: Optional[str] = None,
+        inbox_wake: bool = False,
     ) -> TurnBuffer:
         """Attach a durable event buffer for the next Coordinator-managed turn."""
         if self._thread_store is None or not self._thread_id:
             raise RuntimeError("AgentCore 未配置 ThreadStore 和 thread_id")
         self._thread_tool_seq = 0
+        self._thread_inbox_wake = bool(inbox_wake)
         self._reset_turn_interrupt_tracking()
         self._turn_buffer = TurnBuffer(
             self._thread_id,
@@ -3036,12 +3039,20 @@ class AgentCore:
         if self._turn_buffer is None:
             return
         if role == "user":
-            self._turn_buffer.add_user_input(
-                content,
-                content_refs=list(
-                    getattr(self, "_thread_content_refs", []) or []
-                ),
+            content_refs = list(
+                getattr(self, "_thread_content_refs", []) or []
             )
+            if getattr(self, "_thread_inbox_wake", False):
+                self._turn_buffer.add_user_input(
+                    content,
+                    content_refs=content_refs,
+                    inbox_wake=True,
+                )
+            else:
+                self._turn_buffer.add_user_input(
+                    content,
+                    content_refs=content_refs,
+                )
         elif role == "assistant":
             self._turn_buffer.add_assistant(content)
         elif role == "tool":

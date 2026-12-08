@@ -106,10 +106,17 @@ export function filterAlreadyMirroredTail(rows, existingEvents, { maxSkewMs = 12
 		return rows;
 	}
 
+	const rawFirstTurnId = Number(first?.turn_id ?? 0);
+	const firstTurnId = Number.isFinite(rawFirstTurnId) && rawFirstTurnId > 0 ? Math.floor(rawFirstTurnId) : 0;
 	let skip = 1;
 	while (skip < rows.length) {
 		const next = rows[skip];
 		const kind = String(next?.kind ?? "");
+		const rawNextTurnId = Number(next?.turn_id ?? 0);
+		const nextTurnId = Number.isFinite(rawNextTurnId) && rawNextTurnId > 0 ? Math.floor(rawNextTurnId) : 0;
+		if (firstTurnId > 0 && nextTurnId > 0 && nextTurnId !== firstTurnId) {
+			break;
+		}
 		if (next?.role === "assistant" && kind !== "cron_result" && kind !== "digest_card") {
 			skip += 1;
 			continue;

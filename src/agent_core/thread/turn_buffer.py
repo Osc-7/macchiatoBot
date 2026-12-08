@@ -53,9 +53,18 @@ class TurnBuffer:
         )
 
     def add_user_input(
-        self, text: str, content_refs: list[dict[str, Any]] | None = None
+        self,
+        text: str,
+        content_refs: list[dict[str, Any]] | None = None,
+        *,
+        inbox_wake: bool = False,
     ) -> None:
-        payload = {"text": text, "content_refs": list(content_refs or [])}
+        payload: dict[str, Any] = {
+            "text": text,
+            "content_refs": list(content_refs or []),
+        }
+        if inbox_wake:
+            payload["inbox_wake"] = True
         self._append("user_input", role="user", text=text, payload=payload)
 
     def add_assistant(

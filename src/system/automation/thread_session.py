@@ -259,6 +259,25 @@ def pending_wake_inbox(session_id: str) -> list[Any]:
 INBOX_WAKE_CUE = "有待处理后台事件，请阅读收件箱并处理。"
 
 
+def is_internal_inbox_wake_event(event: Any) -> bool:
+    """Return True for synthetic user_input events created to trigger an inbox wake.
+
+    These events stay in ThreadStore so ContextBuilder keeps alternating user/assistant
+    roles for the LLM, while user-facing history/title/digest views omit them so
+    frontends do not render fake user bubbles.
+    """
+    payload = getattr(event, "payload", None)
+    if isinstance(payload, dict) and payload.get("inbox_wake"):
+        return True
+    text = str(
+        getattr(event, "text", "")
+        or (payload.get("text") if isinstance(payload, dict) else "")
+        or (payload.get("content") if isinstance(payload, dict) else "")
+        or ""
+    ).strip()
+    return text == INBOX_WAKE_CUE
+
+
 def format_inbox_preface(items: list[Any]) -> str:
     """Render pending inbox items as a system preface for prepare_turn."""
     if not items:

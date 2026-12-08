@@ -160,26 +160,30 @@ export function buildMirrorTurnEvents(
 	{ startSeq = 0, startTurn = 1, defaultTimeMs = Date.now(), minTimeMs = 0, idFactory = randomUUID } = {},
 ) {
 	const filtered = (Array.isArray(messages) ? messages : [])
-		.map((item) => ({
-			seq: Number(item?.seq ?? 0),
-			role: item?.role === "assistant" ? "assistant" : item?.role === "user" ? "user" : "",
-			kind: typeof item?.kind === "string" ? item.kind : "",
-			category: typeof item?.category === "string" ? item.category.trim().toLowerCase() : "",
-			channelId: typeof item?.channel_id === "string" ? item.channel_id.trim().toLowerCase() : "",
-			title: typeof item?.title === "string" ? item.title.trim() : "",
-			summary: typeof item?.summary === "string" ? item.summary.trim() : "",
-			bullets: Array.isArray(item?.bullets)
-				? item.bullets.map((b) => String(b ?? "").trim()).filter(Boolean)
-				: [],
-			sourceThreadId: typeof item?.source_thread_id === "string" ? item.source_thread_id.trim() : "",
-			sourceRef: typeof item?.source_ref === "string" ? item.source_ref.trim() : "",
-			digestKey: typeof item?.digest_key === "string" ? item.digest_key.trim() : "",
-			seqRange: Array.isArray(item?.seq_range) ? item.seq_range : [],
-			jobName: typeof item?.job_name === "string" ? item.job_name.trim() : "",
-			status: typeof item?.status === "string" ? item.status.trim().toLowerCase() : "",
-			text: String(item?.content ?? ""),
-			time: parseDaemonTimestampMs(item?.timestamp, defaultTimeMs),
-		}))
+		.map((item) => {
+			const rawTurnId = Number(item?.turn_id ?? 0);
+			return {
+				seq: Number(item?.seq ?? 0),
+				turnId: Number.isFinite(rawTurnId) && rawTurnId > 0 ? Math.floor(rawTurnId) : 0,
+				role: item?.role === "assistant" ? "assistant" : item?.role === "user" ? "user" : "",
+				kind: typeof item?.kind === "string" ? item.kind : "",
+				category: typeof item?.category === "string" ? item.category.trim().toLowerCase() : "",
+				channelId: typeof item?.channel_id === "string" ? item.channel_id.trim().toLowerCase() : "",
+				title: typeof item?.title === "string" ? item.title.trim() : "",
+				summary: typeof item?.summary === "string" ? item.summary.trim() : "",
+				bullets: Array.isArray(item?.bullets)
+					? item.bullets.map((b) => String(b ?? "").trim()).filter(Boolean)
+					: [],
+				sourceThreadId: typeof item?.source_thread_id === "string" ? item.source_thread_id.trim() : "",
+				sourceRef: typeof item?.source_ref === "string" ? item.source_ref.trim() : "",
+				digestKey: typeof item?.digest_key === "string" ? item.digest_key.trim() : "",
+				seqRange: Array.isArray(item?.seq_range) ? item.seq_range : [],
+				jobName: typeof item?.job_name === "string" ? item.job_name.trim() : "",
+				status: typeof item?.status === "string" ? item.status.trim().toLowerCase() : "",
+				text: String(item?.content ?? ""),
+				time: parseDaemonTimestampMs(item?.timestamp, defaultTimeMs),
+			};
+		})
 		.filter((item) => item.role && (item.text.trim().length > 0 || item.bullets.length > 0));
 
 	const isDigestKind = (item) => item.kind === "digest_card" || item.kind === "cron_result";
@@ -192,15 +196,35 @@ export function buildMirrorTurnEvents(
 			continue;
 		}
 		if (cur.role === "user") {
-			const next = filtered[i + 1];
-			if (next && next.role === "assistant" && !isDigestKind(next)) {
-				groups.push({ user: cur, assistant: next });
-				i += 1;
+			const assistants = [];
+			if (cur.turnId > 0) {
+				while (i + 1 < filtered.length) {
+					const next = filtered[i + 1];
+					if (next.role !== "assistant" || isDigestKind(next)) break;
+					if (next.turnId > 0 && next.turnId !== cur.turnId) break;
+					assistants.push(next);
+					i += 1;
+					if (next.turnId === 0) break;
+				}
 			} else {
-				groups.push({ user: cur, assistant: null });
+				const next = filtered[i + 1];
+				if (next && next.role === "assistant" && !isDigestKind(next)) {
+					assistants.push(next);
+					i += 1;
+				}
 			}
+			groups.push({ user: cur, assistants });
 		} else {
-			groups.push({ user: null, assistant: cur });
+			const assistants = [cur];
+			if (cur.turnId > 0) {
+				while (i + 1 < filtered.length) {
+					const next = filtered[i + 1];
+					if (next.role !== "assistant" || isDigestKind(next) || next.turnId !== cur.turnId) break;
+					assistants.push(next);
+					i += 1;
+				}
+			}
+			groups.push({ user: null, assistants });
 		}
 	}
 
@@ -260,69 +284,112 @@ export function buildMirrorTurnEvents(
 			});
 			continue;
 		}
-		const startTs = mono(group.user?.time ?? group.assistant?.time ?? defaultTimeMs);
+		const assistants = Array.isArray(group.assistants) ? group.assistants : [];
+		const startTs = mono(group.user?.time ?? assistants[0]?.time ?? defaultTimeMs);
 		events.push({
 			type: "turn/start",
 			seq: seq++,
 			time: startTs,
 			data: { turn },
 		});
-		events.push({
-			type: "step/start",
-			seq: seq++,
-			time: startTs,
-			data: { turn, step: 1 },
-		});
-		if (group.user) {
-			const userTs = mono(group.user.time);
+		if (assistants.length === 0) {
 			events.push({
-				type: "user/message",
+				type: "step/start",
 				seq: seq++,
-				time: userTs,
-				data: {
-					role: "user",
-					id: buildMirroredUserMessageId(group.user.channelId, idFactory()),
-					content: [{ type: "text", text: group.user.text }],
-					source: { kind: "user" },
-				},
-				surfaceOp: "append",
+				time: startTs,
+				data: { turn, step: 1 },
 			});
+			if (group.user) {
+				const userTs = mono(group.user.time);
+				events.push({
+					type: "user/message",
+					seq: seq++,
+					time: userTs,
+					data: {
+						role: "user",
+						id: buildMirroredUserMessageId(group.user.channelId, idFactory()),
+						content: [{ type: "text", text: group.user.text }],
+						source: { kind: "user" },
+					},
+					surfaceOp: "append",
+				});
+			}
+			const endTs = mono(group.user?.time ?? startTs);
+			events.push({
+				type: "step/end",
+				seq: seq++,
+				time: endTs,
+				data: { turn, step: 1 },
+			});
+			events.push({
+				type: "turn/end",
+				seq: seq++,
+				time: endTs,
+				data: { turn, reason: { kind: "completed" } },
+			});
+			turn += 1;
+			continue;
 		}
-		if (group.assistant) {
-			const assistantTs = mono(group.assistant.time);
+		let lastStepTs = startTs;
+		for (let idx = 0; idx < assistants.length; idx += 1) {
+			const assistant = assistants[idx];
+			const step = idx + 1;
+			const stepStartTs = mono(idx === 0 ? (group.user?.time ?? assistant.time) : assistant.time);
+			events.push({
+				type: "step/start",
+				seq: seq++,
+				time: stepStartTs,
+				data: { turn, step },
+			});
+			if (idx === 0 && group.user) {
+				const userTs = mono(group.user.time);
+				events.push({
+					type: "user/message",
+					seq: seq++,
+					time: userTs,
+					data: {
+						role: "user",
+						id: buildMirroredUserMessageId(group.user.channelId, idFactory()),
+						content: [{ type: "text", text: group.user.text }],
+						source: { kind: "user" },
+					},
+					surfaceOp: "append",
+				});
+			}
+			const assistantTs = mono(assistant.time);
 			events.push({
 				type: "assistant/message",
 				seq: seq++,
 				time: assistantTs,
 				data: {
 					turn,
-					step: 1,
+					step,
 					message: {
 						role: "assistant",
 						id: String(idFactory()),
-						content: [{ type: "text", text: group.assistant.text }],
+						content: [{ type: "text", text: assistant.text }],
 						source: { kind: "model", provider: "mbot", model: "mbot" },
 					},
 					stream: [
 						{ type: "chunk", time: assistantTs, chunk: { type: "block-start", index: 0, blockType: "text" } },
-						{ type: "text-chunks", time0: assistantTs, index: 0, dt: [], texts: [group.assistant.text] },
+						{ type: "text-chunks", time0: assistantTs, index: 0, dt: [], texts: [assistant.text] },
 						{ type: "chunk", time: assistantTs, chunk: { type: "finish", reason: { kind: "stop" } } },
 					],
 				},
 				surfaceOp: "append",
 			});
+			lastStepTs = mono(assistantTs);
+			events.push({
+				type: "step/end",
+				seq: seq++,
+				time: lastStepTs,
+				data: { turn, step },
+			});
 		}
-		const endTs = mono(group.assistant?.time ?? group.user?.time ?? startTs);
-		events.push({
-			type: "step/end",
-			seq: seq++,
-			time: endTs,
-			data: { turn, step: 1 },
-		});
 		events.push({
 			type: "turn/end",
 			seq: seq++,
-			time: endTs,
+			time: lastStepTs,
 			data: { turn, reason: { kind: "completed" } },
 		});
 		turn += 1;

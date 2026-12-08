@@ -247,6 +247,7 @@ async def test_scheduler_binds_thread_turn_and_returns_commit_payload(tmp_path):
         "author_ref": None,
         "channel_id": None,
         "endpoint_id": None,
+        "inbox_wake": False,
     }
     # CommitPayload must travel via the out-of-band sink, NEVER inside run_result.metadata!
     assert len(commit_sink) == 1

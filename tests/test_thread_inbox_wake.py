@@ -319,3 +319,201 @@ def test_thread_session_id_routing_helpers() -> None:
     assert _infer_memory_owner_from_session_id(sid) == ("principal", "p_abc")
     register_thread_session_channel(sid, "feishu")
     assert AutomationCoreGateway.frontend_of_session(sid) == "feishu"
+
+
+def test_inbox_wake_user_input_hidden_from_user_views_but_preserved_for_llm(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from agent_core.thread.context_builder import ContextBuilder
+    from agent_core.thread.models import (
+        NewEvent,
+        ThreadCheckpoint,
+        ThreadState,
+        TurnInput,
+    )
+    from agent_core.thread.turn_buffer import TurnBuffer
+    from system.automation.auth.models import AuthContext
+    from system.automation.auth.store import AuthStore
+    from system.automation.endpoint import AgentEndpoint
+    from system.automation.thread_coordinator import ThreadCoordinator
+    from system.automation.thread_session import is_internal_inbox_wake_event
+    from system.automation.thread_titler import collect_title_messages
+    from system.automation.topic_digest_worker import collect_unsynced_topic_dialogue
+
+    auth_store = AuthStore(str(tmp_path / "principals.db"))
+    mem_dir = tmp_path / "mem"
+    mem_dir.mkdir()
+    principal = auth_store.ensure_principal(
+        display_name="tester",
+        memory_dir=str(mem_dir),
+        role="admin",
+    )
+    store = ThreadStore(str(mem_dir / "threads.db"), owner_ref=principal.principal_id)
+    ep = AgentEndpoint(
+        auth_store=auth_store,
+        coordinator=ThreadCoordinator(),
+        store_for=lambda _owner: store,
+        runner=AsyncMock(),
+    )
+    auth = AuthContext(
+        principal_id=principal.principal_id,
+        binding_id="b1",
+        owner_ref=principal.principal_id,
+        author_ref=principal.principal_id,
+        role="admin",
+        channel_id="dsh",
+        endpoint_id="d1",
+        memory_dir=str(mem_dir),
+    )
+    th = store.create_thread(title="主对话", kind="chat")
+
+    # Turn 1: normal user turn
+    t1 = store.enqueue_turn(th.thread_id, TurnInput(text="查看状态"), channel_id="dsh")
+    b1 = store.start_turn(th.thread_id, t1.turn_id)
+    buf1 = TurnBuffer(th.thread_id, t1.turn_id, b1, channel_id="dsh")
+    buf1.add_user_input("查看状态")
+    buf1.add_assistant("一切正常")
+    seq1 = store.commit_turn(
+        th.thread_id,
+        t1.turn_id,
+        base_seq=b1,
+        events=buf1.drain(),
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b1 + 2),
+    )
+
+    # Turn 2: new structured inbox_wake turn with multi-step assistant replies
+    t2 = store.enqueue_turn(
+        th.thread_id,
+        TurnInput(text=INBOX_WAKE_CUE, metadata={"inbox_wake": True}),
+        kind="system",
+        channel_id="system",
+    )
+    b2 = store.start_turn(th.thread_id, t2.turn_id)
+    buf2 = TurnBuffer(th.thread_id, t2.turn_id, b2, channel_id="dsh")
+    buf2.add_user_input(INBOX_WAKE_CUE, inbox_wake=True)
+    buf2.add_assistant("先跑一次状态检查。")
+    buf2.add_assistant("17:36 检查结果：没有新码。")
+    seq2 = store.commit_turn(
+        th.thread_id,
+        t2.turn_id,
+        base_seq=b2,
+        events=buf2.drain(),
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b2 + 3),
+    )
+
+    # Turn 3: historical inbox_wake row without payload["inbox_wake"]
+    t3 = store.enqueue_turn(
+        th.thread_id, TurnInput(text=INBOX_WAKE_CUE), kind="system", channel_id="dsh"
+    )
+    b3 = store.start_turn(th.thread_id, t3.turn_id)
+    store.commit_turn(
+        th.thread_id,
+        t3.turn_id,
+        base_seq=b3,
+        events=[
+            NewEvent(
+                kind="user_input",
+                role="user",
+                text=INBOX_WAKE_CUE,
+                payload={"text": INBOX_WAKE_CUE, "content_refs": []},
+                channel_id="dsh",
+            ),
+            NewEvent(
+                kind="assistant_message",
+                role="assistant",
+                text="17:47 收尾确认完成。",
+                payload={"content": "17:47 收尾确认完成。"},
+                channel_id="dsh",
+            ),
+        ],
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b3 + 2),
+    )
+    assert seq2 > seq1
+
+    # 1. ContextBuilder still reconstructs user/assistant alternation from committed events for the LLM
+    loaded = store.load_state(th.thread_id)
+    replay_state = ThreadState(
+        thread=loaded.thread,
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=0),
+        tail_events=store.events_after(th.thread_id, 0),
+        pending_inbox=[],
+    )
+    llm_msgs = ContextBuilder().build(replay_state)
+    user_llm_texts = [m["content"] for m in llm_msgs if m["role"] == "user"]
+    assert user_llm_texts == ["查看状态", INBOX_WAKE_CUE, INBOX_WAKE_CUE]
+
+    # 2. list_messages omits synthetic wake user prompts and exposes turn_id
+    visible = ep.list_messages(auth, thread_id=th.thread_id, limit=20)
+    assert [(m["role"], m["content"], m.get("turn_id")) for m in visible] == [
+        ("user", "查看状态", t1.turn_id),
+        ("assistant", "一切正常", t1.turn_id),
+        ("assistant", "先跑一次状态检查。", t2.turn_id),
+        ("assistant", "17:36 检查结果：没有新码。", t2.turn_id),
+        ("assistant", "17:47 收尾确认完成。", t3.turn_id),
+    ]
+    assert all(m["content"] != INBOX_WAKE_CUE for m in visible)
+
+    # 3. Title & digest collectors also omit synthetic wake prompts
+    title_msgs = collect_title_messages(store, th.thread_id)
+    assert all(text != INBOX_WAKE_CUE for _, text in title_msgs)
+    digest_pairs, _, user_cnt, assistant_cnt = collect_unsynced_topic_dialogue(
+        store, th.thread_id
+    )
+    assert user_cnt == 1
+    assert assistant_cnt == 4
+    assert all(text != INBOX_WAKE_CUE for _, text in digest_pairs)
+
+    # 4. recover_on_startup marks interrupted system wake turns with inbox_wake=True
+    t4 = store.enqueue_turn(
+        th.thread_id,
+        TurnInput(text="自定义唤醒语", metadata={"inbox_wake": True}),
+        kind="system",
+        channel_id="system",
+    )
+    store.start_turn(th.thread_id, t4.turn_id)
+    report = store.recover_on_startup()
+    assert len(report.interrupted_turns) == 1
+    tail_events = store.events_after(th.thread_id, 0)
+    recovered_user = [ev for ev in tail_events if ev.turn_id == t4.turn_id and ev.kind == "user_input"]
+    assert len(recovered_user) == 1
+    assert recovered_user[0].payload.get("inbox_wake") is True
+    assert is_internal_inbox_wake_event(recovered_user[0]) is True
+    assert all(
+        m["content"] != "自定义唤醒语"
+        for m in ep.list_messages(auth, thread_id=th.thread_id, limit=20)
+    )
+    store.close()
+
+
+def test_agent_core_begin_thread_turn_propagates_inbox_wake_flag(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from agent_core.agent.agent import AgentCore
+
+    owner = "p_wake_flag"
+    store = ThreadStore(str(tmp_path / "threads.db"), owner)
+    th = store.create_thread(title="home", kind="chat")
+
+    core = AgentCore.__new__(AgentCore)
+    core._thread_store = store
+    core._thread_id = th.thread_id
+    core._owner_ref = owner
+    core._thread_content_refs = []
+    core._thread_inbox_wake = False
+
+    core.begin_thread_turn(turn_id=1, base_seq=0, channel_id="dsh", inbox_wake=True)
+    asyncio.run(core._persist_chat_message(role="user", content=INBOX_WAKE_CUE))
+    ev1 = core._turn_buffer.drain()
+    assert len(ev1) == 1
+    assert ev1[0].payload.get("inbox_wake") is True
+
+    core.begin_thread_turn(turn_id=2, base_seq=1, channel_id="dsh")
+    asyncio.run(core._persist_chat_message(role="user", content="普通消息"))
+    ev2 = core._turn_buffer.drain()
+    assert len(ev2) == 1
+    assert "inbox_wake" not in ev2[0].payload
+    store.close()

@@ -151,10 +151,14 @@ def collect_title_messages(
     max_messages: int = _MAX_MESSAGES_FOR_TITLE,
 ) -> list[tuple[str, str]]:
     """Collect the earliest visible user/assistant turns for topic naming."""
+    from system.automation.thread_session import is_internal_inbox_wake_event
+
     events = store.events_after(thread_id, 0)
     collected: list[tuple[str, str]] = []
     for ev in events:
         if ev.kind in ("user_input", "user_message"):
+            if is_internal_inbox_wake_event(ev):
+                continue
             role = "user"
         elif ev.kind == "assistant_message":
             role = "assistant"

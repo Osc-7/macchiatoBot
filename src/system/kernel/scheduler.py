@@ -1087,6 +1087,7 @@ class KernelScheduler:
                             or None,
                             endpoint_id=str(md.pop("_thread_endpoint_id", "") or "")
                             or None,
+                            inbox_wake=bool(md.get("inbox_wake")),
                         )
                     # 供工具层解析 MEMORY.md / 与任务 owner 对齐（即使 agent._source 曾为 cron:job）
                     setattr(agent, "_job_memory_owner", mo_raw or None)

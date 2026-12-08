@@ -408,6 +408,38 @@ try {
 	];
 	assert.deepEqual(filterAlreadyMirroredTail(laterRepeat, existing).map((r) => r.seq), [26]);
 
+	/* 12. Multi-step assistant-only wake turns merge into one DSH turn & never merge across turn_id boundaries */
+	const wakeGrouped = buildMirrorTurnEvents(
+		[
+			{ seq: 100, turn_id: 207, role: "user", channel_id: "dsh", content: "被中断的问题", timestamp: "2026-12-08T09:30:00+00:00" },
+			{ seq: 101, turn_id: 208, role: "assistant", content: "先检查一下状态。", timestamp: "2026-12-08T09:36:25+00:00" },
+			{ seq: 102, turn_id: 208, role: "assistant", content: "17:36 检查结果：没有新码。", timestamp: "2026-12-08T09:36:53+00:00" },
+			{ seq: 103, turn_id: 209, role: "user", channel_id: "feishu", content: "好的", timestamp: "2026-12-08T09:37:04+00:00" },
+			{ seq: 104, turn_id: 209, role: "assistant", content: "先 diff 一下。", timestamp: "2026-12-08T09:37:10+00:00" },
+			{ seq: 105, turn_id: 209, role: "assistant", content: "已同步上游。", timestamp: "2026-12-08T09:38:19+00:00" },
+		],
+		{ startSeq: 0, startTurn: 1 },
+	);
+	assert.equal(wakeGrouped.filter((e) => e.type === "turn/start").length, 3);
+	assert.equal(maxTurnNumberInEvents(wakeGrouped), 3);
+	/* Turn 1: interrupted user prompt only */
+	assert.equal(wakeGrouped.filter((e) => e.type === "assistant/message" && e.data.turn === 1).length, 0);
+	/* Turn 2: wake turn has 0 user/message bubbles and 2 assistant steps under one turn */
+	const wakeTurnMsgs = wakeGrouped.filter((e) => e.type === "assistant/message" && e.data.turn === 2);
+	assert.deepEqual(wakeTurnMsgs.map((e) => e.data.step), [1, 2]);
+	assert.equal(wakeGrouped.filter((e) => e.type === "user/message").length, 2);
+	/* Turn 3: multi-step feishu turn stays grouped under turn 3 with steps 1 & 2 */
+	const feishuTurnMsgs = wakeGrouped.filter((e) => e.type === "assistant/message" && e.data.turn === 3);
+	assert.deepEqual(feishuTurnMsgs.map((e) => e.data.step), [1, 2]);
+
+	/* Fallback dedupe stops at turn_id boundary so a following wake assistant reply is never dropped */
+	const incomingWithWake = [
+		{ seq: 30, turn_id: 50, role: "user", channel_id: "dsh", content: "用阿里云 ASR", timestamp: "2026-12-07T09:10:04+00:00" },
+		{ seq: 31, turn_id: 50, role: "assistant", content: "同轮回复", timestamp: "2026-12-07T09:10:08+00:00" },
+		{ seq: 32, turn_id: 51, role: "assistant", content: "下一轮定时唤醒回复", timestamp: "2026-12-07T09:15:00+00:00" },
+	];
+	assert.deepEqual(filterAlreadyMirroredTail(incomingWithWake, existing).map((r) => r.seq), [32]);
+
 	console.log("smoke-thread-sync: PASS");
 } finally {
 	rmSync(tempHome, { recursive: true, force: true });

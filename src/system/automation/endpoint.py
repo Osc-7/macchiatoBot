@@ -654,10 +654,14 @@ class AgentEndpoint:
         meta = store.get_thread(tid)
         if meta is None:
             raise AuthError("THREAD_FORBIDDEN")
+        from system.automation.thread_session import is_internal_inbox_wake_event
+
         events = store.events_after(tid, max(0, int(after_seq or 0)))
         rows: list[dict[str, Any]] = []
         for ev in events:
             if ev.kind in ("user_input", "user_message"):
+                if is_internal_inbox_wake_event(ev):
+                    continue
                 text = str(
                     ev.text
                     or ev.payload.get("text")
@@ -666,15 +670,16 @@ class AgentEndpoint:
                 )
                 if not text.strip():
                     continue
-                rows.append(
-                    {
-                        "seq": ev.seq,
-                        "role": "user",
-                        "channel_id": str(ev.channel_id or "").strip(),
-                        "content": text,
-                        "timestamp": ev.created_at,
-                    }
-                )
+                user_row: dict[str, Any] = {
+                    "seq": ev.seq,
+                    "role": "user",
+                    "channel_id": str(ev.channel_id or "").strip(),
+                    "content": text,
+                    "timestamp": ev.created_at,
+                }
+                if ev.turn_id:
+                    user_row["turn_id"] = int(ev.turn_id)
+                rows.append(user_row)
             elif ev.kind == "assistant_message":
                 text = str(
                     ev.text
@@ -684,14 +689,15 @@ class AgentEndpoint:
                 )
                 if not text.strip():
                     continue
-                rows.append(
-                    {
-                        "seq": ev.seq,
-                        "role": "assistant",
-                        "content": text,
-                        "timestamp": ev.created_at,
-                    }
-                )
+                assistant_row: dict[str, Any] = {
+                    "seq": ev.seq,
+                    "role": "assistant",
+                    "content": text,
+                    "timestamp": ev.created_at,
+                }
+                if ev.turn_id:
+                    assistant_row["turn_id"] = int(ev.turn_id)
+                rows.append(assistant_row)
             elif ev.kind == "cron_result":
                 text = str(
                     ev.text

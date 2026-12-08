@@ -1115,6 +1115,10 @@ class ThreadStore:
                     "text": record.input.text,
                     "content_refs": record.input.content_refs,
                 }
+                if record.kind == "system" or bool(
+                    (record.input.metadata or {}).get("inbox_wake")
+                ):
+                    payload["inbox_wake"] = True
                 head = thread.head_seq + 1
                 user_event = NewEvent(
                     kind="user_input",

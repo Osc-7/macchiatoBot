@@ -13,7 +13,9 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import random
 from typing import Any, Dict, Optional
 
 # ── 语义分类常量 ──────────────────────────────────────────────────────────
@@ -38,6 +40,23 @@ _RETRYABLE = {
     KIND_TIMEOUT,
     KIND_CONNECTION,
     KIND_STREAM_ERROR,
+}
+
+# 自动退避重试只覆盖瞬态故障；quota_exhausted 属配额耗尽，重试无效。
+_AUTO_RETRYABLE = {
+    KIND_RATE_LIMIT,
+    KIND_SERVER,
+    KIND_TIMEOUT,
+    KIND_CONNECTION,
+    KIND_STREAM_ERROR,
+}
+
+_DSH_RETRY_CODES = {
+    KIND_RATE_LIMIT: "RATE_LIMIT",
+    KIND_SERVER: "SERVER",
+    KIND_TIMEOUT: "TIMEOUT",
+    KIND_CONNECTION: "TRANSPORT",
+    KIND_STREAM_ERROR: "TRANSPORT",
 }
 
 _KIND_LABELS = {
@@ -421,3 +440,80 @@ def classify_from_fields(
     if error_code:
         info.error_code = error_code
     return info
+
+
+def is_auto_retryable_llm_error(err_info: LLMErrorInfo) -> bool:
+    """该 LLM 错误是否适合在当前步骤内自动退避重试。"""
+    return err_info.kind in _AUTO_RETRYABLE
+
+
+def dsh_retry_code(kind: str) -> str:
+    """将内部错误分类映射到 DSH `llm/retry` 标准 failure.code。"""
+    return _DSH_RETRY_CODES.get(kind, "SERVER")
+
+
+def extract_retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """从 HTTP 异常响应头提取 Retry-After（秒），无或非法返回 None。"""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+    try:
+        raw_ms = headers.get("retry-after-ms") or headers.get("Retry-After-Ms")
+    except Exception:
+        raw_ms = None
+    if raw_ms is not None:
+        try:
+            ms = float(str(raw_ms).strip())
+            if ms > 0:
+                return ms / 1000.0
+        except (TypeError, ValueError):
+            pass
+    try:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+    except Exception:
+        raw = None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        return secs if secs > 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return delta if delta > 0 else None
+    except Exception:
+        return None
+
+
+def compute_llm_retry_delay_seconds(
+    attempt: int,
+    *,
+    retry_after_s: Optional[float] = None,
+    initial_s: float = 1.5,
+    max_s: float = 30.0,
+    jitter_ratio: float = 0.15,
+    rng: Optional[random.Random] = None,
+) -> float:
+    """计算第 ``attempt`` 次重试（1-based）的退避秒数（对齐 DSH llm-retry 策略）。"""
+    cap = max(0.0, float(max_s))
+    base = max(0.0, float(initial_s))
+    if (
+        retry_after_s is not None
+        and retry_after_s > 0
+        and retry_after_s <= cap
+    ):
+        return float(retry_after_s)
+    exp = min(base * (2 ** max(0, int(attempt) - 1)), cap)
+    if exp <= 0:
+        return 0.0
+    r = (rng.random() if rng is not None else random.random())
+    factor = 1.0 - jitter_ratio + 2.0 * jitter_ratio * r
+    return min(max(0.0, exp * factor), cap)

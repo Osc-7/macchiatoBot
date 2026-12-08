@@ -69,13 +69,14 @@ DENY_INSTRUCTION = (
     "你可以停下来说明原因，继续完成不依赖这次动作的部分，"
     "或者改成范围更窄、副作用更小的新动作；新动作会重新审查。\n"
     "如果用户仍然需要执行被拒绝的原动作，调用 request_permission，"
-    "设置 escalate_to_user=true，details 里写上与本次完全相同的命令或路径。\n"
+    "设置 escalate_to_user=true，带上 review_permission_id（本次返回的 permission_id）"
+    "并在 details 里写上与本次相同的命令或路径。\n"
     "人类批准后，用相同命令再调用原工具一次；同一次批准只覆盖这一条命令。"
 )
 
 ESCALATE_INSTRUCTION = (
     "如仍需执行原动作，请调用 request_permission，设置 escalate_to_user=true，"
-    "details 里保留完全相同的命令或路径，交由用户批准；不要反复重试审查服务。"
+    "带上 review_permission_id 并在 details 里保留相同的命令或路径，交由用户批准；不要反复重试审查服务。"
 )
 
 
@@ -91,11 +92,24 @@ _halt_turn: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "macchiato_review_halt",
     default=False,
 )
+@dataclass(frozen=True)
+class ReviewFailureRecord:
+    """单次自动审查未放行记录，用于安全校验 escalate_to_user=true 升级。"""
+
+    fingerprint: str
+    permission_id: str = ""
+    command: str = ""
+    normalized_command: str = ""
+
+
 _outcomes: Dict[Tuple[str, str], Deque[str]] = {}
-_review_failures: Dict[str, Deque[str]] = {}
+_review_failures: Dict[str, Deque[ReviewFailureRecord]] = {}
 
 _RM_LINE = re.compile(r"(?:^|[;&|])\s*rm\b")
 _RECURSIVE_FLAG = re.compile(r"(?:^|\s)(?:--recursive|-[A-Za-z]*[rR][A-Za-z]*)\b")
+_TRAILING_EXIT_ECHO_RE = re.compile(
+    r"""(?:\s*;\s*echo\s+(?:["']?(?:exit\s*=\s*)?\$\?["']?)\s*)+$"""
+)
 
 
 @dataclass(frozen=True)
@@ -153,6 +167,15 @@ def clear_review_history_for_tests() -> None:
     _review_notice.set(None)
 
 
+def normalize_command_for_escalation(command: str) -> str:
+    """归一化 bash 命令用于升级匹配：折叠空白并剥离末尾无副作用的退出码 echo。"""
+    raw = (command or "").strip()
+    if not raw:
+        return ""
+    stripped = _TRAILING_EXIT_ECHO_RE.sub("", raw).strip()
+    return " ".join(stripped.split())
+
+
 def action_fingerprint(command: str = "", path_grants: Any = None) -> str:
     """同一条未获放行动作的指纹：优先命令原文，否则是路径前缀。"""
     cmd = (command or "").strip()
@@ -171,25 +194,90 @@ def action_fingerprint(command: str = "", path_grants: Any = None) -> str:
     return ""
 
 
-def record_review_failure(session_id: str, fingerprint: str) -> None:
+def record_review_failure(
+    session_id: str,
+    fingerprint: str,
+    *,
+    permission_id: str = "",
+    command: str = "",
+) -> None:
     sid = (session_id or "").strip()
     key = (fingerprint or "").strip()
-    if not sid or not key:
+    pid = (permission_id or "").strip()
+    if not sid or (not key and not pid):
         return
+    raw_cmd = (command or "").strip()
+    if not raw_cmd and key.startswith("cmd:"):
+        raw_cmd = key[4:].strip()
+    record = ReviewFailureRecord(
+        fingerprint=key,
+        permission_id=pid,
+        command=raw_cmd,
+        normalized_command=normalize_command_for_escalation(raw_cmd),
+    )
     bucket = _review_failures.setdefault(sid, deque(maxlen=20))
-    if key not in bucket:
-        bucket.append(key)
+    for existing in list(bucket):
+        if existing.fingerprint == record.fingerprint and (
+            not record.permission_id or existing.permission_id == record.permission_id
+        ):
+            bucket.remove(existing)
+            break
+    bucket.append(record)
 
 
-def consume_review_failure(session_id: str, fingerprint: str) -> bool:
-    """升级给人类时消费一次匹配的审查失败；未送审的动作不能直接升级。"""
+def consume_review_failure(
+    session_id: str,
+    fingerprint: str,
+    *,
+    permission_id: str = "",
+    command: str = "",
+) -> Optional[ReviewFailureRecord]:
+    """升级给人类时消费一次匹配的审查失败；未送审的动作不能直接升级。
+
+    匹配顺序（全部限定在同一 ``session_id`` 内）：
+    1. 精确指纹相等（``fingerprint``）；
+    2. 命令归一化相等（折叠空白、剥离末尾 ``; echo "exit=$?"`` 类无害状态回显）；
+    3. 按自动审查返回的 ``permission_id``（``review-xxxx``）精确匹配：
+       若双方都提供了 ``command``，必须归一化一致，防止拿无关拒绝记录偷换命令。
+    """
     sid = (session_id or "").strip()
     key = (fingerprint or "").strip()
+    pid = (permission_id or "").strip()
+    raw_cmd = (command or "").strip()
+    if not raw_cmd and key.startswith("cmd:"):
+        raw_cmd = key[4:].strip()
+    norm_cmd = normalize_command_for_escalation(raw_cmd)
+
     bucket = _review_failures.get(sid)
-    if not bucket or not key or key not in bucket:
-        return False
-    bucket.remove(key)
-    return True
+    if not bucket:
+        return None
+
+    matched: Optional[ReviewFailureRecord] = None
+    # 1. Exact fingerprint match (prefer most recent)
+    if key:
+        for rec in reversed(bucket):
+            if rec.fingerprint == key:
+                matched = rec
+                break
+    # 2. Normalized command match (e.g. dropped trailing `; echo "exit=$?"`)
+    if matched is None and norm_cmd:
+        for rec in reversed(bucket):
+            if rec.normalized_command and rec.normalized_command == norm_cmd:
+                matched = rec
+                break
+    # 3. Explicit review permission_id match (with command safety check)
+    if matched is None and pid:
+        for rec in reversed(bucket):
+            if rec.permission_id and rec.permission_id == pid:
+                if rec.normalized_command and norm_cmd and rec.normalized_command != norm_cmd:
+                    continue
+                matched = rec
+                break
+
+    if matched is None:
+        return None
+    bucket.remove(matched)
+    return matched
 
 
 def consume_review_notice() -> Optional[ReviewNotice]:
@@ -393,7 +481,12 @@ def destructive_directory_listing(command: str, risk_reasons: List[str]) -> str:
     return ""
 
 
-async def review_request(request: Any, *, config: Any) -> ReviewDecision:
+async def review_request(
+    request: Any,
+    *,
+    config: Any,
+    permission_id: str = "",
+) -> ReviewDecision:
     perms = getattr(config, "permissions", None)
     timeout = float(getattr(perms, "auto_review_timeout_seconds", 8.0) or 8.0)
     exec_ctx = dict(request.exec_ctx or {})
@@ -487,13 +580,19 @@ async def review_request(request: Any, *, config: Any) -> ReviewDecision:
         halt,
     )
     if not allowed:
+        pid_clean = (permission_id or "").strip()
+        cmd_raw = getattr(request, "command", "") or ""
         record_review_failure(
             session_id,
             action_fingerprint(
-                getattr(request, "command", "") or "",
+                cmd_raw,
                 getattr(request, "path_grants", None),
             ),
+            permission_id=pid_clean,
+            command=cmd_raw,
         )
+        if pid_clean and pid_clean not in message:
+            message = f"{message}\n审查编号：{pid_clean}"
         if outcome != "deny":
             message += "\n" + ESCALATE_INSTRUCTION
     _review_notice.set(

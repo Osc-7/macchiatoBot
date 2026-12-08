@@ -114,6 +114,15 @@ auto 审查拒绝、超时或失败后，如果这个动作仍然必须执行，
                     ),
                     required=False,
                 ),
+                ToolParameter(
+                    name="review_permission_id",
+                    type="string",
+                    description=(
+                        "可选：自动审查未获放行时返回的 permission_id（形如 review-xxxx），"
+                        "配合 escalate_to_user=true 用于精准匹配对应被拒记录。"
+                    ),
+                    required=False,
+                ),
             ],
             examples=[],
             usage_notes=[
@@ -173,6 +182,7 @@ auto 审查拒绝、超时或失败后，如果这个动作仍然必须执行，
 
         bc = _bash_command_from_details(details)
         escalate = bool(kwargs.get("escalate_to_user"))
+        review_pid = str(kwargs.get("review_permission_id") or "").strip() or None
         broker = PermissionBroker(cfg)
         broker_result = await broker.request(
             PermissionRequest(
@@ -190,6 +200,7 @@ auto 审查拒绝、超时或失败后，如果这个动作仍然必须执行，
                 timeout_seconds=timeout,
                 auto_execute_after_approval=False,
                 escalate_to_user=escalate,
+                review_permission_id=review_pid,
                 exec_ctx=dict(exec_ctx),
             )
         )
@@ -241,14 +252,15 @@ auto 审查拒绝、超时或失败后，如果这个动作仍然必须执行，
                 data={"permission_id": broker_result.permission_id},
             )
 
-        if bc:
+        effective_cmd = bc or broker_result.approved_command
+        if effective_cmd:
             from agent_core.permissions.bash_danger_approvals import (
                 register_bash_danger_grant,
             )
 
             register_bash_danger_grant(
                 broker_result.permission_id,
-                bc,
+                effective_cmd,
                 session_id=str(exec_ctx.get("session_id") or ""),
             )
 

@@ -81,6 +81,7 @@ class PermissionRequest:
     timeout_seconds: float = 300.0
     auto_execute_after_approval: bool = False
     escalate_to_user: bool = False
+    review_permission_id: Optional[str] = None
     exec_ctx: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -97,6 +98,7 @@ class PermissionBrokerResult:
     applied_grants: List[PathGrant] = field(default_factory=list)
     persist_acl: bool = False
     note: Optional[str] = None
+    approved_command: Optional[str] = None
 
 
 def _details_to_payload(details: Any) -> Any:
@@ -179,6 +181,9 @@ class PermissionBroker:
             return await self._review_with_model(request)
 
         if request.escalate_to_user and self._is_auto_review_enabled(request):
+            from dataclasses import replace as _replace
+            import re as _re
+
             from agent_core.permissions.auto_review import (
                 action_fingerprint,
                 consume_review_failure,
@@ -186,6 +191,19 @@ class PermissionBroker:
 
             session_id = str((request.exec_ctx or {}).get("session_id") or "")
             fingerprint = action_fingerprint(request.command or "", request.path_grants)
+            review_pid = str(request.review_permission_id or "").strip()
+            if not review_pid:
+                parsed_details = _details_to_payload(request.details)
+                if isinstance(parsed_details, dict):
+                    for k in ("review_permission_id", "permission_id"):
+                        v = str(parsed_details.get(k) or "").strip()
+                        if v.startswith("review-"):
+                            review_pid = v
+                            break
+                if not review_pid and request.details:
+                    m = _re.search(r"\breview-[0-9a-f]{12}\b", str(request.details))
+                    if m:
+                        review_pid = m.group(0)
             if self._is_unattended_source(request.exec_ctx):
                 src, _uid = _source_user(request.exec_ctx)
                 return PermissionBrokerResult(
@@ -198,18 +216,26 @@ class PermissionBroker:
                     ),
                     note="unattended-source-auto-deny",
                 )
-            if not consume_review_failure(session_id, fingerprint):
+            matched_failure = consume_review_failure(
+                session_id,
+                fingerprint,
+                permission_id=review_pid,
+                command=request.command or "",
+            )
+            if matched_failure is None:
                 return PermissionBrokerResult(
                     allowed=False,
                     permission_id=f"review-{uuid.uuid4().hex[:12]}",
                     error="ESCALATE_WITHOUT_REVIEW",
                     message=(
                         "没有与这次命令或路径匹配的自动审查失败记录，不能直接升级给人类。"
-                        "请先调用原工具接受自动审查；未获放行后，再用相同命令或路径设置 "
-                        "escalate_to_user=true。"
+                        "请先调用原工具接受自动审查；未获放行后，再带上 review_permission_id "
+                        "及相同命令或路径设置 escalate_to_user=true。"
                     ),
                     note="escalate-without-denial",
                 )
+            if not request.command and matched_failure.command:
+                request = _replace(request, command=matched_failure.command)
 
         if self._is_unattended_source(request.exec_ctx):
             src, _uid = _source_user(request.exec_ctx)
@@ -288,6 +314,7 @@ class PermissionBroker:
             applied_grants=applied,
             persist_acl=persist,
             note=decision.note,
+            approved_command=request.command,
         )
 
     def _is_auto_review_enabled(self, request: PermissionRequest) -> bool:
@@ -303,8 +330,10 @@ class PermissionBroker:
     ) -> PermissionBrokerResult:
         from agent_core.permissions.auto_review import review_request
 
-        decision = await review_request(request, config=self._config)
         permission_id = f"review-{uuid.uuid4().hex[:12]}"
+        decision = await review_request(
+            request, config=self._config, permission_id=permission_id
+        )
         if not decision.allowed:
             return PermissionBrokerResult(
                 allowed=False,

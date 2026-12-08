@@ -312,10 +312,34 @@ export class LabTurn {
 			this.usage = usageDelta(this.usageBefore, event.result?.token_usage);
 			await this.#recordSyncedHeadAfterTurn(event.result);
 			if (event.ok === false) {
-				const message = String(event.error?.message ?? "mbot 回合失败");
+				const errInfo = event.errorInfo && typeof event.errorInfo === "object" ? event.errorInfo : null;
+				const rawErrorText =
+					typeof event.error === "string"
+						? event.error.trim()
+						: typeof event.error?.message === "string"
+							? event.error.message.trim()
+							: "";
+				let message = "";
+				if (errInfo) {
+					const label = String(errInfo.label ?? "").trim();
+					const statusNum = Number(errInfo.http_status);
+					const status = Number.isFinite(statusNum) && statusNum > 0 ? ` (${statusNum})` : "";
+					const detail = String(errInfo.message ?? "").trim();
+					const hint = String(errInfo.hint ?? "").trim();
+					const head = label ? `${label}${status}` : "";
+					if (head && detail) message = `${head}：${detail}`;
+					else message = head || detail;
+					if (hint && message && !message.includes(hint)) message = `${message}（${hint}）`;
+				}
+				if (!message) message = rawErrorText || "mbot 回合失败";
+				const kindCode =
+					typeof errInfo?.kind === "string" && errInfo.kind.trim()
+						? errInfo.kind.trim().toUpperCase()
+						: "";
+				const code = String(event.error?.code ?? (kindCode || "MBOT_TURN_FAILED"));
 				throw new MbotError(message, {
-					code: String(event.error?.code ?? "MBOT_TURN_FAILED"),
-					info: event.errorInfo ?? event.error,
+					code,
+					info: errInfo ?? event.error,
 				});
 			}
 		}

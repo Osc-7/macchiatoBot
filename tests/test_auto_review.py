@@ -457,3 +457,104 @@ async def test_review_request_fail_closed_without_kernel_chat(tmp_path: Path) ->
     decision = await review_request(_request(tmp_path), config=_config())
     assert decision.allowed is False
     assert decision.error == "REVIEW_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_escalate_matches_normalized_command_and_review_permission_id(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from agent_core.permissions import broker as broker_mod
+    from agent_core.permissions.wait_registry import PermissionDecision
+
+    async def deny_chat(system: str, user: str) -> str:
+        return '{"decision":"deny","rationale":"需要人工确认 sudo"}'
+
+    captured_payloads: list[dict] = []
+
+    def fake_register():
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        fut.set_result(PermissionDecision(allowed=True, note="human-ok"))
+        return f"human-{len(captured_payloads) + 1}", fut
+
+    monkeypatch.setattr(broker_mod, "register_permission_wait", fake_register)
+    monkeypatch.setattr(
+        broker_mod,
+        "notify_permission_pending",
+        lambda _pid, payload: captured_payloads.append(payload),
+    )
+
+    broker = PermissionBroker(_config())
+    token = set_review_chat(deny_chat)
+    try:
+        # 1) Denied bash command with trailing `; echo "exit=$?"` can escalate without that suffix.
+        orig_cmd = 'cd /repo && sudo -n cp a.yaml /tmp/b.yaml; echo "exit=$?"'
+        denied = await broker.request(
+            PermissionRequest(
+                tool_name="bash",
+                kind="bash_dangerous_command",
+                summary="backup config",
+                command=orig_cmd,
+                exec_ctx={"source": "cli", "user_id": "alice", "session_id": "s-norm"},
+            )
+        )
+        assert denied.allowed is False
+        assert denied.permission_id.startswith("review-")
+        assert denied.permission_id in denied.message
+
+        esc1 = await broker.request(
+            PermissionRequest(
+                tool_name="request_permission",
+                kind="file_write",
+                summary="escalate backup",
+                command="cd /repo && sudo -n cp a.yaml /tmp/b.yaml",
+                escalate_to_user=True,
+                exec_ctx={"source": "cli", "user_id": "alice", "session_id": "s-norm"},
+            )
+        )
+        assert esc1.allowed is True
+        assert esc1.approved_command == "cd /repo && sudo -n cp a.yaml /tmp/b.yaml"
+
+        # 2) Denied command can also escalate by citing review_permission_id in details
+        #    even if command was omitted; broker inherits the denied command for human display.
+        denied2 = await broker.request(
+            PermissionRequest(
+                tool_name="bash",
+                kind="bash_dangerous_command",
+                summary="backup config 2",
+                command="sudo -n cp a.yaml /tmp/c.yaml",
+                exec_ctx={"source": "cli", "user_id": "alice", "session_id": "s-pid"},
+            )
+        )
+        assert denied2.allowed is False
+
+        # Swapping in an unrelated command with the same review_permission_id MUST be rejected!
+        swapped = await broker.request(
+            PermissionRequest(
+                tool_name="request_permission",
+                kind="bash_dangerous_command",
+                summary="hijack",
+                command="sudo -n rm -rf /var/important",
+                review_permission_id=denied2.permission_id,
+                escalate_to_user=True,
+                exec_ctx={"source": "cli", "user_id": "alice", "session_id": "s-pid"},
+            )
+        )
+        assert swapped.allowed is False
+        assert swapped.error == "ESCALATE_WITHOUT_REVIEW"
+
+        esc2 = await broker.request(
+            PermissionRequest(
+                tool_name="request_permission",
+                kind="file_write",
+                summary="escalate by id",
+                details=f'{{"reason": "see {denied2.permission_id}"}}',
+                escalate_to_user=True,
+                exec_ctx={"source": "cli", "user_id": "alice", "session_id": "s-pid"},
+            )
+        )
+        assert esc2.allowed is True
+        assert esc2.approved_command == "sudo -n cp a.yaml /tmp/c.yaml"
+        assert captured_payloads[-1]["command"] == "sudo -n cp a.yaml /tmp/c.yaml"
+    finally:
+        reset_review_chat(token)

@@ -1584,4 +1584,104 @@ for (const order of ["deliv-first", "lab-first"]) {
 	console.log("ok: main thread default nav, digest commandview, source badges, trajectory toggle & locale");
 }
 
+/* ── 10. lab events: failed tool message precedence, llm_retry trace, and readable final errors ── */
+{
+	const { toLabEvents } = await import("../lib/lab/events.js");
+	const { LabTurn } = await import("../lib/lab/turn.js");
+
+	async function* fakeFrames() {
+		yield {
+			stream: true,
+			event: "trace",
+			data: {
+				type: "tool_result",
+				tool_call_id: "c-deny",
+				name: "bash",
+				success: false,
+				message: "审查拒绝：sudo 提权读取当前身份无权限的文件",
+				data_preview: '{"command":"sudo -n cp a b","permission_id":"review-1234567890ab","user_instruction":""}',
+			},
+		};
+		yield {
+			stream: true,
+			event: "trace",
+			data: {
+				type: "tool_result",
+				tool_call_id: "c-shell",
+				name: "bash",
+				success: false,
+				message: "命令执行结束，返回码为 1",
+				data_preview: "--- stderr ---\ncp: Permission denied",
+			},
+		};
+		yield {
+			stream: true,
+			event: "trace",
+			data: {
+				type: "llm_retry",
+				retry_id: "retry-abc123",
+				retry: 1,
+				max_retries: 5,
+				delay_ms: 2000,
+				provider: "opencode",
+				code: "RATE_LIMIT",
+				message: "上游限流 (429)：The inference service is overloaded.",
+			},
+		};
+		yield {
+			stream: true,
+			event: "trace",
+			data: {
+				type: "llm_retry_started",
+				retry_id: "retry-abc123",
+				retry: 1,
+			},
+		};
+		yield {
+			stream: true,
+			event: "final",
+			ok: false,
+			error: "Error code: 429 - overloaded",
+			error_info: {
+				kind: "rate_limit",
+				label: "上游限流",
+				http_status: 429,
+				message: "The inference service is overloaded.",
+				hint: "短时并发/限流，通常几十秒到几分钟恢复",
+			},
+		};
+	}
+
+	const collected = [];
+	for await (const ev of toLabEvents(fakeFrames())) collected.push(ev);
+	assert.equal(collected[0].type, "tool-result");
+	assert.equal(collected[0].text, "审查拒绝：sudo 提权读取当前身份无权限的文件");
+	assert.equal(collected[1].type, "tool-result");
+	assert.ok(collected[1].text.includes("cp: Permission denied"));
+	assert.ok(collected[1].text.includes("返回码为 1"));
+	assert.equal(collected[2].type, "llm-retry");
+	assert.equal(collected[2].retryId, "retry-abc123");
+	assert.equal(collected[2].code, "RATE_LIMIT");
+	assert.equal(collected[3].type, "llm-retry-started");
+	assert.equal(collected[3].retry, 1);
+	assert.equal(collected[4].type, "final");
+	assert.equal(collected[4].ok, false);
+
+	/* Verify LabTurn surfaces structured error_info + string error cleanly instead of generic "mbot 回合失败" */
+	const dummyTurn = new LabTurn({ session: { id: "s1" } }, 1, new AbortController().signal, null);
+	dummyTurn.iterator = (async function* () {
+		yield collected[4];
+	})();
+	await assert.rejects(
+		() => dummyTurn.next(),
+		(err) => {
+			assert.equal(err.code, "RATE_LIMIT");
+			assert.ok(err.message.includes("上游限流 (429)"));
+			assert.ok(err.message.includes("overloaded"));
+			return true;
+		},
+	);
+	console.log("ok: failed tool error precedence, llm_retry trace & final error formatting");
+}
+
 process.exit(0);

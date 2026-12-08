@@ -352,6 +352,7 @@ class OpenAICompatProvider(BaseProvider):
             base_url=base_url,
             http_client=http_client,
             default_headers=headers or None,
+            max_retries=0,
         )
 
     @property

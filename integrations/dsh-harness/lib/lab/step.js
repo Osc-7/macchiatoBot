@@ -133,6 +133,13 @@ async function stepOnce(agent, decision, rt) {
 			settled = false;
 			return true;
 		},
+		resetForRetry() {
+			if (settled) return false;
+			if (!live.ended) live.abandon();
+			live = makeAttempt();
+			live.start();
+			return true;
+		},
 		push(frame) {
 			live.push(frame);
 		},
@@ -179,6 +186,31 @@ async function stepOnce(agent, decision, rt) {
 				turn,
 				callId: `mbot-deliver-${turn}-${step}`,
 				files,
+			});
+		},
+		appendLlmRetry(item) {
+			agent.session.append("llm/retry", {
+				retryId: String(item.retryId || `mbot-retry-${turn}-${step}`),
+				turn,
+				step,
+				provider: String(item.provider || lab.source.provider || "mbot"),
+				mode: "normal",
+				policyKey: "mbot-default",
+				retry: Math.max(1, Number(item.retry) || 1),
+				maxRetries: Math.max(1, Number(item.maxRetries) || 5),
+				delayMs: Math.max(1, Number(item.delayMs) || 1000),
+				failure: {
+					code: String(item.code || "SERVER"),
+					message: String(item.message || "模型请求临时失败，准备重试"),
+				},
+			});
+		},
+		appendLlmRetryStarted(item) {
+			agent.session.append("llm/retry-started", {
+				retryId: String(item.retryId || `mbot-retry-${turn}-${step}`),
+				turn,
+				step,
+				retry: Math.max(1, Number(item.retry) || 1),
 			});
 		},
 	};
@@ -311,6 +343,22 @@ async function pump({ lab, stream, tools, signal }) {
 		switch (event.type) {
 			case "llm-request": {
 				if (sawContent) return true;
+				break;
+			}
+			case "llm-retry": {
+				tools.appendLlmRetry(event);
+				if (sawContent) {
+					stream.resetForRetry();
+					nextIndex = 0;
+					reasoningIndex = undefined;
+					textIndex = undefined;
+					sawContent = false;
+					sawText = false;
+				}
+				break;
+			}
+			case "llm-retry-started": {
+				tools.appendLlmRetryStarted(event);
 				break;
 			}
 			case "reasoning": {

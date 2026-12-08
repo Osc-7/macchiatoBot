@@ -31,6 +31,27 @@ function traceEvent(data) {
 	const type = String(data.type ?? "");
 	const iteration = Number.isFinite(data.iteration) ? data.iteration : undefined;
 	if (type === "llm_request") return { type: "llm-request", iteration };
+	if (type === "llm_retry") {
+		return {
+			type: "llm-retry",
+			retryId: String(data.retry_id ?? data.retryId ?? ""),
+			retry: Math.max(1, Number(data.retry ?? 1) || 1),
+			maxRetries: Math.max(1, Number(data.max_retries ?? data.maxRetries ?? 5) || 5),
+			delayMs: Math.max(1, Number(data.delay_ms ?? data.delayMs ?? 1000) || 1000),
+			provider: String(data.provider ?? ""),
+			code: String(data.code ?? "SERVER"),
+			message: String(data.message ?? ""),
+			iteration,
+		};
+	}
+	if (type === "llm_retry_started") {
+		return {
+			type: "llm-retry-started",
+			retryId: String(data.retry_id ?? data.retryId ?? ""),
+			retry: Math.max(1, Number(data.retry ?? 1) || 1),
+			iteration,
+		};
+	}
 	if (type === "tool_call") {
 		return {
 			type: "tool-call",
@@ -42,15 +63,32 @@ function traceEvent(data) {
 	}
 	if (type === "tool_result") {
 		const ok = data.success !== false;
-		const preview = typeof data.data_preview === "string" ? data.data_preview : "";
-		const message = typeof data.message === "string" ? data.message : "";
+		const preview = typeof data.data_preview === "string" ? data.data_preview.trim() : "";
+		const message = typeof data.message === "string" ? data.message.trim() : "";
 		const error = data.error && typeof data.error === "object" ? data.error : undefined;
+		let text;
+		if (!ok) {
+			/* 失败时：若是真实 shell 输出（stdout/stderr），合并 message 与流输出；
+			 * 若 preview 只是元数据 JSON（如 REVIEW_DENIED / ESCALATE_WITHOUT_REVIEW），
+			 * 优先显示人话 message，避免拒绝理由被 JSON 盖掉。 */
+			const looksLikeShellOutput = /^---\s*(stdout|stderr)\s*---/m.test(preview);
+			const looksLikeJsonMeta = preview.startsWith("{") && preview.endsWith("}");
+			if (looksLikeShellOutput) {
+				text = message && !preview.includes(message) ? `${message}\n${preview}` : preview;
+			} else if (message) {
+				text = preview && !looksLikeJsonMeta && preview !== message ? `${message}\n${preview}` : message;
+			} else {
+				text = preview || String((error && error.message) || "失败");
+			}
+		} else {
+			text = preview || message || "";
+		}
 		return {
 			type: "tool-result",
 			callId: String(data.tool_call_id ?? data.id ?? ""),
 			name: String(data.name ?? data.tool ?? "tool"),
 			ok,
-			text: preview || message || (ok ? "" : String((error && error.message) || "失败")),
+			text,
 			error,
 			durationMs: Number.isFinite(data.duration_ms) ? data.duration_ms : undefined,
 			iteration,

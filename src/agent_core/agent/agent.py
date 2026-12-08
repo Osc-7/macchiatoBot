@@ -12,6 +12,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 from datetime import datetime
 from datetime import timezone as dt_timezone
 from pathlib import Path
@@ -267,6 +268,10 @@ class AgentCore:
         # 会话内 Agent 工作目标（复杂多步骤任务的结构化计划）
         self._goal_store = GoalStore()
         self._goal_continuation_nudges = 0
+        # 瞬态 LLM 故障（429 限流 / 5xx / 超时 / 连接 / 断流）自动重试参数
+        self._llm_max_retries: int = 5
+        self._llm_retry_initial_delay_s: float = 1.5
+        self._llm_retry_max_delay_s: float = 30.0
 
         # 四层记忆系统
         mem_cfg: MemoryConfig = self._config.memory
@@ -1781,7 +1786,6 @@ class AgentCore:
                     effective_max_tokens = self._compute_effective_max_tokens(payload)
 
                     # ── AgentCore 直接调用 LLM（CPU 自旋，无 Kernel 中介）───
-                    self._active_stream_chunks = []
                     base_content_delta = hooks.on_assistant_delta if hooks else None
                     if base_content_delta is not None:
 
@@ -1801,18 +1805,124 @@ class AgentCore:
                     else:
                         effective_content_delta = None
                     try:
-                        response = await self._llm_client.chat_with_tools(
-                            system_message=payload.system,
-                            messages=payload.messages,
-                            tools=payload.tools,
-                            tool_choice="auto",
-                            on_content_delta=effective_content_delta,
-                            on_reasoning_delta=(
-                                hooks.on_reasoning_delta if hooks else None
-                            ),
-                            max_tokens_override=effective_max_tokens,
+                        from agent_core.llm.error_info import (
+                            classify_llm_error,
+                            compute_llm_retry_delay_seconds,
+                            dsh_retry_code,
+                            extract_retry_after_seconds,
+                            is_auto_retryable_llm_error,
                         )
-                        self._active_stream_chunks = []
+
+                        llm_transient_retries = 0
+                        llm_retry_id = f"retry-{uuid.uuid4().hex[:12]}"
+                        max_llm_retries = max(
+                            0, int(getattr(self, "_llm_max_retries", 5))
+                        )
+                        while True:
+                            self._active_stream_chunks = []
+                            try:
+                                response = await self._llm_client.chat_with_tools(
+                                    system_message=payload.system,
+                                    messages=payload.messages,
+                                    tools=payload.tools,
+                                    tool_choice="auto",
+                                    on_content_delta=effective_content_delta,
+                                    on_reasoning_delta=(
+                                        hooks.on_reasoning_delta if hooks else None
+                                    ),
+                                    max_tokens_override=effective_max_tokens,
+                                )
+                                self._active_stream_chunks = []
+                                break
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as attempt_exc:
+                                if (
+                                    not context_overflow_retried
+                                    and self._is_context_overflow_http_error(
+                                        attempt_exc
+                                    )
+                                ):
+                                    raise
+                                err_info = classify_llm_error(
+                                    attempt_exc,
+                                    provider=getattr(
+                                        self._llm_client,
+                                        "active_provider_name",
+                                        None,
+                                    ),
+                                    model=getattr(self._llm_client, "model", None),
+                                )
+                                if (
+                                    max_llm_retries <= 0
+                                    or llm_transient_retries >= max_llm_retries
+                                    or not is_auto_retryable_llm_error(err_info)
+                                ):
+                                    raise
+                                llm_transient_retries += 1
+                                delay_s = compute_llm_retry_delay_seconds(
+                                    llm_transient_retries,
+                                    retry_after_s=extract_retry_after_seconds(
+                                        attempt_exc
+                                    ),
+                                    initial_s=float(
+                                        getattr(
+                                            self,
+                                            "_llm_retry_initial_delay_s",
+                                            1.5,
+                                        )
+                                    ),
+                                    max_s=float(
+                                        getattr(
+                                            self, "_llm_retry_max_delay_s", 30.0
+                                        )
+                                    ),
+                                )
+                                delay_ms = max(1, int(round(delay_s * 1000)))
+                                logger.warning(
+                                    "run_loop: transient LLM error (%s, attempt %d/%d, delay=%.1fs): %s",
+                                    err_info.kind,
+                                    llm_transient_retries,
+                                    max_llm_retries,
+                                    delay_s,
+                                    err_info.message,
+                                )
+                                status_part = (
+                                    f" ({err_info.http_status})"
+                                    if err_info.http_status
+                                    else ""
+                                )
+                                fail_msg = (
+                                    f"{err_info.label}{status_part}：{err_info.message}"
+                                    if err_info.message
+                                    else f"{err_info.label}{status_part}"
+                                )
+                                await self._emit_trace(
+                                    hooks,
+                                    {
+                                        "type": "llm_retry",
+                                        "turn_id": turn_id,
+                                        "iteration": iteration,
+                                        "retry_id": llm_retry_id,
+                                        "retry": llm_transient_retries,
+                                        "max_retries": max_llm_retries,
+                                        "delay_ms": delay_ms,
+                                        "provider": err_info.provider or "",
+                                        "code": dsh_retry_code(err_info.kind),
+                                        "message": fail_msg,
+                                    },
+                                )
+                                await asyncio.sleep(delay_s)
+                                await self._emit_trace(
+                                    hooks,
+                                    {
+                                        "type": "llm_retry_started",
+                                        "turn_id": turn_id,
+                                        "iteration": iteration,
+                                        "retry_id": llm_retry_id,
+                                        "retry": llm_transient_retries,
+                                    },
+                                )
                     except Exception as llm_exc:
                         if (
                             context_overflow_retried

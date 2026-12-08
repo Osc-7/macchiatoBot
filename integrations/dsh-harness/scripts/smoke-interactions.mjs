@@ -240,6 +240,28 @@ import { authenticateDsh } from "../lib/lab/wire.js";
 		assert.ok(forkCall, "expected thread_fork IPC call");
 		assert.equal(forkCall.params.source_thread_id, "t_parent");
 		assert.equal(forkCall.params.title, "Child Fork");
+
+		/* 5. authenticateDsh with dshSessionId + ensureThread=false must NOT leak Main Thread active_thread_id */
+		const draftAuth = await authenticateDsh(link, {
+			clientId: "dsh:s-blank:fs-probe",
+			config: cfg,
+			dshSessionId: "s-blank",
+			threadTitle: "dsh-blank",
+			ensureThread: false,
+		});
+		assert.equal(draftAuth.ownerRef, "p_test");
+		assert.equal(draftAuth.threadId, "");
+		assert.equal(draftAuth.kernelSessionId, "");
+
+		/* Without dshSessionId, ensureThread=false keeps endpoint active_thread_id for background sync callers */
+		const syncAuth = await authenticateDsh(link, {
+			clientId: "dsh:sync",
+			config: cfg,
+			ensureThread: false,
+		});
+		assert.equal(syncAuth.ownerRef, "p_test");
+		assert.equal(syncAuth.threadId, "t_parent");
+		assert.equal(syncAuth.kernelSessionId, "thread:p_test:t_parent");
 	} finally {
 		if (prevHome === undefined) delete process.env.DSH_HOME;
 		else process.env.DSH_HOME = prevHome;

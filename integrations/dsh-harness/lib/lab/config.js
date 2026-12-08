@@ -126,12 +126,34 @@ export function getPinnedThread(dshSessionId) {
 	return getPinnedThreadEntry(dshSessionId)?.threadId ?? "";
 }
 
+const PINNED_THREAD_LISTENERS = new Set();
+
+/** 监听 DSH session ↔ Thread 绑定变更（首次建链、切换或清除），用于同步失效工作区缓存。 */
+export function onPinnedThreadChange(listener) {
+	if (typeof listener !== "function") return () => {};
+	PINNED_THREAD_LISTENERS.add(listener);
+	return () => {
+		PINNED_THREAD_LISTENERS.delete(listener);
+	};
+}
+
+function notifyPinnedThreadChange(dshSessionId, threadId) {
+	for (const listener of Array.from(PINNED_THREAD_LISTENERS)) {
+		try {
+			listener(dshSessionId, threadId);
+		} catch {
+			/* ignore listener errors */
+		}
+	}
+}
+
 export function setPinnedThread(dshSessionId, threadId, extra = {}) {
 	const key = String(dshSessionId ?? "").trim();
 	const tid = String(threadId ?? "").trim();
 	if (!key || !tid) return false;
 	const map = readPinnedThreadMap();
 	const prev = map[key];
+	const changed = (prev?.threadId ?? "") !== tid;
 	/* 同一 Thread 复用时保留既有同步游标与标题缓存；切换到了新 Thread 时重置旧游标 */
 	const preserved = prev && prev.threadId === tid ? prev : {};
 	map[key] = {
@@ -140,7 +162,9 @@ export function setPinnedThread(dshSessionId, threadId, extra = {}) {
 		threadId: tid,
 		updatedAt: new Date().toISOString(),
 	};
-	return writeJsonSafe(dshThreadMapPath(), map);
+	const ok = writeJsonSafe(dshThreadMapPath(), map);
+	if (ok && changed) notifyPinnedThreadChange(key, tid);
+	return ok;
 }
 
 export function updatePinnedThreadMeta(dshSessionId, patch = {}) {
@@ -164,7 +188,9 @@ export function clearPinnedThread(dshSessionId) {
 	const map = readJsonSafe(dshThreadMapPath(), {});
 	if (!(key in map)) return true;
 	delete map[key];
-	return writeJsonSafe(dshThreadMapPath(), map);
+	const ok = writeJsonSafe(dshThreadMapPath(), map);
+	if (ok) notifyPinnedThreadChange(key, "");
+	return ok;
 }
 
 function readDshChannelToken(rootDir) {

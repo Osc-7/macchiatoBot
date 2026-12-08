@@ -250,6 +250,45 @@ try {
 	await new Promise((r) => setTimeout(r, 10));
 	assert.equal(closed, true, "retireChannel should close socket once chain drains");
 
+	/* 3. Unpinned blank draft session must NOT fall back to Main Thread via sessionChannel; pin changes fire listener */
+	const dshHome = mkdtempSync(join(tmpdir(), "dsh-ws-pin-"));
+	const prevHome = process.env.DSH_HOME;
+	const prevMode = process.env.LAB_MBOT_MODE;
+	process.env.DSH_HOME = dshHome;
+	delete process.env.LAB_MBOT_MODE;
+	try {
+		const { sessionChannel } = await import("../lib/lab/remote-fs.js");
+		const { clearPinnedThread, onPinnedThreadChange, setPinnedThread } = await import("../lib/lab/config.js");
+
+		await assert.rejects(
+			() => sessionChannel({ key: "session-blank-draft", login: "", path: "" }),
+			(err) => err?.code === "WORKSPACE_NO_THREAD",
+			"unpinned blank draft session must fail fast with WORKSPACE_NO_THREAD instead of borrowing active Main Thread",
+		);
+
+		const events = [];
+		const unsub = onPinnedThreadChange((sid, tid) => events.push([sid, tid]));
+		try {
+			assert.equal(setPinnedThread("session-blank-draft", "t_new_1", { ownerRef: "p_test" }), true);
+			assert.equal(setPinnedThread("session-blank-draft", "t_new_1", { ownerRef: "p_test" }), true);
+			assert.equal(setPinnedThread("session-blank-draft", "t_new_2", { ownerRef: "p_test" }), true);
+			assert.equal(clearPinnedThread("session-blank-draft"), true);
+		} finally {
+			unsub();
+		}
+		assert.deepEqual(events, [
+			["session-blank-draft", "t_new_1"],
+			["session-blank-draft", "t_new_2"],
+			["session-blank-draft", ""],
+		]);
+	} finally {
+		if (prevHome === undefined) delete process.env.DSH_HOME;
+		else process.env.DSH_HOME = prevHome;
+		if (prevMode === undefined) delete process.env.LAB_MBOT_MODE;
+		else process.env.LAB_MBOT_MODE = prevMode;
+		rmSync(dshHome, { recursive: true, force: true });
+	}
+
 	console.log("smoke-workspace-files: PASS");
 } finally {
 	rmSync(root, { recursive: true, force: true });

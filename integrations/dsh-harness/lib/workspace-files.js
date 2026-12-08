@@ -11,7 +11,13 @@
  * 注意：不能用 `#private` 字段或依赖 `this` —— cordis 服务代理会把 `this` 换成 shadow 对象。
  */
 import { RemoteError } from "@deepseek-ai/dsh-typert-protocol";
-import { labConfig, mbotIdentity, readDshPrincipalState, readPinnedThreadMap } from "./lab/config.js";
+import {
+	labConfig,
+	mbotIdentity,
+	onPinnedThreadChange,
+	readDshPrincipalState,
+	readPinnedThreadMap,
+} from "./lab/config.js";
 import { releaseChannel, sessionChannel } from "./lab/remote-fs.js";
 import { MbotLink, authenticateDsh } from "./lab/wire.js";
 import {
@@ -48,6 +54,10 @@ export function invalidateRemoteWorkspaceCache(sessionId) {
 	}
 }
 
+onPinnedThreadChange((sessionId) => {
+	invalidateRemoteWorkspaceCache(sessionId);
+});
+
 async function probeWorkspaceTarget(sid, config) {
 	/* 显式本地三层绑定（/machine）优先。 */
 	if (getBinding(sid)) {
@@ -64,6 +74,10 @@ async function probeWorkspaceTarget(sid, config) {
 	}
 
 	const identity = mbotIdentity(sid, config);
+	/* 尚未发消息建链的空白草稿没有对应的 daemon Thread，不得借用主对话 active_thread_id，也不写入缓存。 */
+	if (!identity.pinnedThreadId) {
+		return { mode: "none", login: "", root: "", online: false };
+	}
 	const clientId = `${identity.clientId}:fs-probe`;
 	let link;
 	try {
@@ -73,7 +87,7 @@ async function probeWorkspaceTarget(sid, config) {
 			config,
 			dshSessionId: sid,
 			threadTitle: identity.threadTitle,
-			ensureThread: Boolean(identity.pinnedThreadId),
+			ensureThread: true,
 			timeoutMs: 8_000,
 		});
 		if (!auth.threadId || !auth.kernelSessionId) {

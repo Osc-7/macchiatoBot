@@ -393,17 +393,18 @@ export function apply(ctx) {
 						ensureThread: Boolean(identity.pinnedThreadId),
 						timeoutMs: 10_000,
 					});
-					const status = await link.request(
-						"remote_workspace_status",
-						{ client_id: identity.clientId },
-						{ timeoutMs: 10_000 },
-					);
-					const st = status?.state;
+					const statusParams = auth.kernelSessionId
+						? { client_id: identity.clientId, session_id: auth.kernelSessionId }
+						: { client_id: identity.clientId };
+					const status = await link.request("remote_workspace_status", statusParams, { timeoutMs: 10_000 });
+					const hasThread = Boolean(auth.threadId && auth.kernelSessionId);
+					const st = hasThread ? status?.state : null;
+					const remoteActive = Boolean(hasThread && status?.active && st?.login);
 					const workers = Array.isArray(status?.connected_workers) ? status.connected_workers : [];
 					const lines = [
 						`当前 Thread：${auth.threadId || "（未创建，发消息自动创建）"}（Principal: ${auth.ownerRef}）`,
 					];
-					if (status?.active && st?.login) {
+					if (remoteActive) {
 						const onlineText = status.worker_online ? "在线" : "离线";
 						lines.push(
 							`当前工作区：远程 ${st.login}:${st.resolved_path || st.requested_path || "~"}（${onlineText}）`,
@@ -414,7 +415,7 @@ export function apply(ctx) {
 					if (workers.length > 0) {
 						lines.push("", "当前在线的远程机器（macchiato-remote）：");
 						for (const w of workers) {
-							const mark = status?.active && st?.login === w.login ? "●" : "○";
+							const mark = remoteActive && st?.login === w.login ? "●" : "○";
 							const label = w.device_label ? ` (${w.device_label})` : "";
 							const defWs = w.default_workspace ? `（默认目录 ${w.default_workspace}）` : "";
 							lines.push(`  ${mark} ${w.login}${label}${defWs}`);

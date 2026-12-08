@@ -142,6 +142,12 @@ export async function sessionChannel({ key, login = "", path = "", force = false
 	const config = labConfig();
 	if (config.canned) return null;
 	const identity = mbotIdentity(cacheKey, config);
+	/* 尚未发消息建链且未显式指定远程机器的空白草稿不得借用主对话通道执行工作区命令。 */
+	if (!identity.pinnedThreadId && !cleanLogin) {
+		throw new MbotError("请先发送一条消息创建会话后再浏览工作区文件", {
+			code: "WORKSPACE_NO_THREAD",
+		});
+	}
 	const signature = channelSignature({
 		externalId: config.externalId,
 		pinnedThreadId: identity.pinnedThreadId,
@@ -173,7 +179,7 @@ export async function sessionChannel({ key, login = "", path = "", force = false
 				config,
 				dshSessionId: cacheKey,
 				threadTitle: identity.threadTitle,
-				/* 仅为已有映射（或显式切远程）的会话绑定 Thread；空白草稿复用已有活跃 Thread，不刷空 Thread。 */
+				/* 已有映射（或显式切远程）的会话绑定对应 Thread；空白草稿已在入口处拦截。 */
 				ensureThread: Boolean(identity.pinnedThreadId || cleanLogin),
 				timeoutMs: 20_000,
 			});

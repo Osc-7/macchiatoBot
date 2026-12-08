@@ -336,7 +336,8 @@ export async function authenticateDsh(
 		{ timeoutMs },
 	);
 	const ownerRef = String(login?.owner_ref ?? "").trim();
-	let threadId = String(login?.active_thread_id ?? "").trim();
+	/* 显式传入 dshSessionId 但 ensureThread=false（空白草稿探测等）时，不得静默回退到主对话 active_thread_id。 */
+	let threadId = dshSessionId ? "" : String(login?.active_thread_id ?? "").trim();
 	if (ensureThread && (explicitThreadId || dshSessionId || threadTitle)) {
 		const cacheKey = `${ownerRef}|${dshSessionId || threadTitle}`;
 		let resolved =

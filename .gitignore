@@ -102,3 +102,4 @@ plan/
 config/config.sanitized.yaml
 integrations/dsh-harness/lib/upstream/
 integrations/dsh-harness/lib/vendor.json
+integrations/dsh-harness/lib/vendor-office/

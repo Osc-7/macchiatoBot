@@ -1720,21 +1720,86 @@ for (const order of ["deliv-first", "lab-first"]) {
 	const fork = root.plugin({ name: "@lab/dsh-agent-mbot", ...plugin });
 	await new Promise((r) => setTimeout(r, 20));
 
-	assert.ok(plugin._BINARY_PREVIEW_EXTENSIONS.includes("pptx"));
-	assert.equal(previewDefs.length, 1);
-	assert.equal(previewDefs[0].id, "@lab/dsh-agent-mbot/binary");
-	assert.equal(previewDefs[0].priority, "external");
-	assert.equal(previewDefs[0].loading, "bytes-complete");
+	assert.ok(plugin._OFFICE_PREVIEW_EXTENSIONS.includes("pptx"));
+	assert.ok(plugin._OFFICE_PREVIEW_EXTENSIONS.includes("docx"));
+	assert.ok(plugin._OFFICE_PREVIEW_EXTENSIONS.includes("xlsx"));
+	assert.ok(plugin._BINARY_PREVIEW_EXTENSIONS.includes("zip"));
+	assert.ok(plugin._BINARY_PREVIEW_EXTENSIONS.includes("ppt"));
+	assert.ok(!plugin._BINARY_PREVIEW_EXTENSIONS.includes("pptx"));
+	assert.equal(previewDefs.length, 2);
+	const officeDef = previewDefs.find((d) => d.id === "@lab/dsh-agent-mbot/office");
+	const binaryDef = previewDefs.find((d) => d.id === "@lab/dsh-agent-mbot/binary");
+	assert.ok(officeDef);
+	assert.ok(binaryDef);
+	assert.equal(officeDef.priority, "external");
+	assert.equal(officeDef.loading, "bytes-complete");
+	assert.equal(binaryDef.priority, "external");
+	assert.equal(binaryDef.loading, "bytes-complete");
+
+	const officeSlot = docSlots.find(
+		(s) => s.opts?.name === "sidebar.right.tab.document" && s.opts?.key === "@lab/dsh-agent-mbot/office",
+	);
+	assert.ok(officeSlot);
+	const renderedPptx = officeSlot.comp({
+		resourceAddress: "dsh-resource://file/session/session-1/Users/osc7/Desktop/%E8%87%B4%E8%BF%9C%E4%BC%A0%E6%89%BF.pptx",
+		content: { kind: "bytes", data: new Uint8Array(2048) },
+	});
+	assert.equal(renderedPptx.props["data-mbot-office-preview"], "pptx");
+	const renderedDocx = officeSlot.comp({
+		resourceAddress: "dsh-resource://file/session/session-1/docs/report.docx",
+		content: { kind: "bytes", data: new Uint8Array(1024) },
+	});
+	assert.equal(renderedDocx.props["data-mbot-office-preview"], "docx");
+	const renderedXlsx = officeSlot.comp({
+		resourceAddress: "dsh-resource://file/session/session-1/data/metrics.xlsx",
+		content: { kind: "bytes", data: new Uint8Array(512) },
+	});
+	assert.equal(renderedXlsx.props["data-mbot-office-preview"], "xlsx");
 
 	const binSlot = docSlots.find(
 		(s) => s.opts?.name === "sidebar.right.tab.document" && s.opts?.key === "@lab/dsh-agent-mbot/binary",
 	);
 	assert.ok(binSlot);
 	const renderedBin = binSlot.comp({
-		resourceAddress: "dsh-resource://file/session/session-1/Users/osc7/Desktop/%E8%87%B4%E8%BF%9C%E4%BC%A0%E6%89%BF.pptx",
+		resourceAddress: "dsh-resource://file/session/session-1/Users/osc7/Desktop/archive.zip",
 		content: { kind: "bytes", data: new Uint8Array(2048) },
 	});
 	assert.equal(renderedBin.props["data-mbot-binary-preview"], true);
+
+	assert.equal(plugin._classifyOfficeExtension("slides.PPTX"), "pptx");
+	assert.equal(plugin._classifyOfficeExtension("report.docx"), "docx");
+	assert.equal(plugin._classifyOfficeExtension("sheet.xls"), "xlsx");
+	assert.equal(plugin._classifyOfficeExtension("old.ppt"), "");
+
+	const emptyGrid = plugin._buildXlsxSheetGrid({});
+	assert.equal(emptyGrid.rows.length, 0);
+	assert.equal(emptyGrid.totalRows, 0);
+
+	const grid = plugin._buildXlsxSheetGrid(
+		{
+			"!ref": "A1:C3",
+			"!merges": [{ s: { r: 0, c: 0 }, e: { r: 0, c: 1 } }],
+			A1: { v: "标题", w: "标题" },
+			C1: { v: new Date(2026, 11, 8, 0, 0, 0) },
+			A2: { v: 42, w: "42" },
+			B2: { v: "<script>alert(1)</script>" },
+			C3: { v: "尾行" },
+		},
+		{ maxRows: 2, maxCols: 3 },
+	);
+	assert.equal(grid.totalRows, 3);
+	assert.equal(grid.renderedRows, 2);
+	assert.equal(grid.truncatedRows, true);
+	assert.equal(grid.truncatedCols, false);
+	assert.equal(
+		grid.columns.map((c) => c.label).join(","),
+		"A,B,C",
+	);
+	assert.equal(grid.rows[0].cells.length, 2);
+	assert.equal(grid.rows[0].cells[0].colSpan, 2);
+	assert.equal(grid.rows[0].cells[0].text, "标题");
+	assert.equal(grid.rows[0].cells[1].text, "2026-12-08");
+	assert.equal(grid.rows[1].cells[1].text, "<script>alert(1)</script>");
 
 	const parsedAddr = plugin._parseSessionFileAddress("dsh-resource://file/session/session-1/Users/osc7/Desktop/demo.pptx");
 	assert.equal(parsedAddr.sessionId, "session-1");

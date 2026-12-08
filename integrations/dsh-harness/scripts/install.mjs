@@ -59,6 +59,17 @@ if (existsSync(vendorInfoPath) && existsSync(installedLoop)) {
 	}
 }
 
+/* 0b. 确保纯前端 Office 预览依赖已生成（若尚未生成，则自动拉取一次） */
+const officeVendorScript = join(ROOT, "scripts", "vendor-office.mjs");
+const officeManifestPath = join(ROOT, "lib", "vendor-office", "manifest.json");
+if (existsSync(officeVendorScript) && !existsSync(officeManifestPath)) {
+	console.log("首次安装：正在准备 Office 纯前端预览资产（lib/vendor-office）…");
+	const res = spawnSync(process.execPath, [officeVendorScript], { stdio: "inherit" });
+	if (res.status !== 0) {
+		console.warn("（Office 预览资产拉取失败，侧边栏将自动回退到下载卡片，可稍后重跑 node scripts/vendor-office.mjs）");
+	}
+}
+
 /* 1. 拷包（去掉 node_modules 链接和脚本，只留运行时） */
 rmSync(target, { recursive: true, force: true });
 mkdirSync(target, { recursive: true });

@@ -898,6 +898,336 @@ div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-ro
 	transition: filter 0.12s ease, opacity 0.12s ease;
 }
 .mbot-binary-btn:hover { filter: brightness(1.06); }
+/* ── 侧边栏纯前端 Office 预览器（PPTX / DOCX / XLSX） ── */
+.mbot-office-root {
+	box-sizing: border-box;
+	width: 100%;
+	height: 100%;
+	min-height: 0;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	background: var(--dsw-alias-bg-base, transparent);
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-office-bar {
+	box-sizing: border-box;
+	flex: none;
+	min-height: 38px;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 6px 10px;
+	padding: 5px 12px;
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
+	background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
+	font-size: 12px;
+}
+.mbot-office-bar-left,
+.mbot-office-bar-right {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	flex-wrap: wrap;
+}
+.mbot-office-pill {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	height: 20px;
+	padding: 0 7px;
+	border-radius: 5px;
+	font-size: 10.5px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+	flex: none;
+}
+.mbot-office-pill--pptx {
+	background: rgba(234, 88, 12, 0.14);
+	color: #ea580c;
+	border: 0.5px solid rgba(234, 88, 12, 0.34);
+}
+.mbot-office-pill--docx {
+	background: rgba(37, 99, 235, 0.14);
+	color: #2563eb;
+	border: 0.5px solid rgba(37, 99, 235, 0.34);
+}
+.mbot-office-pill--xlsx {
+	background: rgba(22, 163, 74, 0.14);
+	color: #16a34a;
+	border: 0.5px solid rgba(22, 163, 74, 0.34);
+}
+:root[data-theme="dark"] .mbot-office-pill--pptx,
+html.dark .mbot-office-pill--pptx {
+	color: #fb923c;
+}
+:root[data-theme="dark"] .mbot-office-pill--docx,
+html.dark .mbot-office-pill--docx {
+	color: #60a5fa;
+}
+:root[data-theme="dark"] .mbot-office-pill--xlsx,
+html.dark .mbot-office-pill--xlsx {
+	color: #4ade80;
+}
+.mbot-office-meta {
+	font-size: 11.5px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.mbot-office-seg {
+	display: inline-flex;
+	align-items: center;
+	border-radius: 6px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	overflow: hidden;
+	background: transparent;
+}
+.mbot-office-seg-btn {
+	appearance: none;
+	border: none;
+	background: transparent;
+	color: var(--dsw-alias-label-secondary, inherit);
+	height: 24px;
+	padding: 0 8px;
+	font: inherit;
+	font-size: 11.5px;
+	cursor: pointer;
+	transition: background 0.12s ease, color 0.12s ease;
+}
+.mbot-office-seg-btn[data-active="true"] {
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-weight: 500;
+}
+.mbot-office-btn {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	height: 24px;
+	padding: 0 8px;
+	border-radius: 6px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: var(--dsw-alias-label-secondary, inherit);
+	font: inherit;
+	font-size: 11.5px;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.mbot-office-btn:hover:not(:disabled) {
+	background: var(--dsw-alias-bg-hover, rgba(128, 128, 128, 0.12));
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-office-btn:disabled {
+	opacity: 0.42;
+	cursor: default;
+}
+.mbot-office-btn--primary {
+	border-color: var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-weight: 500;
+}
+.mbot-office-btn--primary:hover:not(:disabled) {
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	filter: brightness(1.06);
+}
+.mbot-office-page-num {
+	font-size: 11.5px;
+	font-variant-numeric: tabular-nums;
+	color: var(--dsw-alias-label-secondary, inherit);
+	min-width: 44px;
+	text-align: center;
+}
+.mbot-office-stage {
+	box-sizing: border-box;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: auto;
+	position: relative;
+}
+.mbot-office-stage--pptx {
+	padding: 16px 14px 28px;
+	background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
+}
+.mbot-office-stage--pptx .pptx-preview-wrapper {
+	background: transparent !important;
+	margin: 0 auto !important;
+	overflow: visible !important;
+}
+.mbot-office-stage--pptx .pptx-preview-slide-wrapper {
+	border-radius: 6px;
+	box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(128, 128, 128, 0.28);
+	margin: 0 auto 16px !important;
+	color: #1a1a1a;
+}
+.mbot-pptx-caption {
+	text-align: center;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	margin: 0 0 6px;
+}
+.mbot-office-stage--docx {
+	padding: 16px 12px 28px;
+	background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
+}
+.mbot-docx-outer {
+	margin: 0 auto;
+	position: relative;
+}
+.mbot-docx-inner {
+	transform-origin: top left;
+}
+.mbot-office-stage--docx .mbot-docx-wrapper {
+	background: transparent !important;
+	padding: 0 !important;
+	display: flex !important;
+	flex-direction: column;
+	align-items: center;
+	gap: 14px;
+}
+.mbot-office-stage--docx .mbot-docx-wrapper > section.mbot-docx {
+	background: #ffffff !important;
+	color: #1a1a1a !important;
+	border-radius: 4px;
+	box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(128, 128, 128, 0.25) !important;
+	margin: 0 !important;
+}
+.mbot-xlsx-tabs {
+	flex: none;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	padding: 6px 12px;
+	overflow-x: auto;
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	background: var(--dsw-alias-bg-base, transparent);
+}
+.mbot-xlsx-tab {
+	appearance: none;
+	border: 0.5px solid transparent;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--dsw-alias-label-secondary, inherit);
+	padding: 3px 10px;
+	font: inherit;
+	font-size: 12px;
+	cursor: pointer;
+	white-space: nowrap;
+}
+.mbot-xlsx-tab:hover {
+	background: var(--dsw-alias-bg-hover, rgba(128, 128, 128, 0.1));
+}
+.mbot-xlsx-tab[data-active="true"] {
+	border-color: var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-weight: 500;
+}
+.mbot-office-stage--xlsx {
+	padding: 0;
+}
+.mbot-xlsx-table {
+	border-collapse: separate;
+	border-spacing: 0;
+	width: max-content;
+	min-width: 100%;
+	font-size: 12.5px;
+	line-height: 1.45;
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-xlsx-table thead th {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	background: var(--dsw-alias-bg-layer-1, #f4f4f5);
+	color: var(--dsw-alias-label-tertiary, #71717a);
+	font-weight: 500;
+	font-size: 11px;
+	text-align: center;
+	padding: 5px 10px;
+	border-right: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	user-select: none;
+}
+.mbot-xlsx-table thead th.mbot-xlsx-corner {
+	left: 0;
+	z-index: 3;
+	min-width: 42px;
+}
+.mbot-xlsx-table tbody th.mbot-xlsx-rownum {
+	position: sticky;
+	left: 0;
+	z-index: 1;
+	background: var(--dsw-alias-bg-layer-1, #f4f4f5);
+	color: var(--dsw-alias-label-tertiary, #71717a);
+	font-weight: 400;
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+	text-align: right;
+	padding: 4px 8px;
+	min-width: 42px;
+	border-right: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+	user-select: none;
+}
+:root[data-theme="dark"] .mbot-xlsx-table thead th,
+:root[data-theme="dark"] .mbot-xlsx-table tbody th.mbot-xlsx-rownum,
+html.dark .mbot-xlsx-table thead th,
+html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
+	background: var(--dsw-alias-bg-layer-2, #1f1f23);
+}
+.mbot-xlsx-table tbody td {
+	padding: 5px 10px;
+	max-width: 360px;
+	white-space: pre-wrap;
+	word-break: break-word;
+	vertical-align: top;
+	border-right: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+}
+.mbot-xlsx-table tbody tr:hover td {
+	background: var(--dsw-alias-bg-hover, rgba(128, 128, 128, 0.07));
+}
+.mbot-xlsx-more {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+	padding: 12px 16px;
+	font-size: 12px;
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-office-state {
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 220px;
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	justify-content: center;
+	gap: 10px;
+	padding: 32px 20px;
+	font-size: 12.5px;
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-office-spinner {
+	width: 22px;
+	height: 22px;
+	border-radius: 50%;
+	border: 2px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+	border-top-color: var(--mbot-ws-fg, currentColor);
+	animation: mbot-tool-spin 0.8s linear infinite;
+}
 .macchiato-mark { display: block; flex: none; }
 .macchiato-brand { display: inline-flex; align-items: center; color: inherit; }
 .macchiato-word {
@@ -3725,14 +4055,269 @@ div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-ro
 			);
 		}
 
+		const OFFICE_PREVIEW_ID = "@lab/dsh-agent-mbot/office";
+		const OFFICE_PREVIEW_EXTENSIONS = ["pptx", "docx", "xlsx", "xls", "ods", "xlsb"];
 		const BINARY_PREVIEW_ID = "@lab/dsh-agent-mbot/binary";
 		const BINARY_PREVIEW_EXTENSIONS = [
-			"pptx", "ppt", "docx", "doc", "xlsx", "xls",
+			"ppt", "doc",
 			"key", "pages", "numbers",
 			"zip", "tar", "gz", "tgz", "7z", "rar",
 			"dmg", "pkg", "epub", "whl", "bin",
 		];
 		const FILE_ADDRESS_PREFIX = "dsh-resource://file/";
+
+		function classifyOfficeExtension(fileName) {
+			const clean = String(fileName || "").trim();
+			const dot = clean.lastIndexOf(".");
+			if (dot <= 0 || dot >= clean.length - 1) return "";
+			const ext = clean.slice(dot + 1).toLowerCase();
+			if (ext === "pptx") return "pptx";
+			if (ext === "docx") return "docx";
+			if (ext === "xlsx" || ext === "xls" || ext === "ods" || ext === "xlsb") return "xlsx";
+			return "";
+		}
+
+		function excelColumnLabel(index) {
+			let n = Number(index);
+			if (!Number.isFinite(n) || n < 0) return "";
+			let out = "";
+			while (n >= 0) {
+				out = String.fromCharCode((n % 26) + 65) + out;
+				n = Math.floor(n / 26) - 1;
+			}
+			return out;
+		}
+
+		function decodeExcelCellRef(ref) {
+			const m = /^([A-Z]+)(\d+)$/i.exec(String(ref || "").trim());
+			if (!m) return null;
+			const letters = m[1].toUpperCase();
+			let c = 0;
+			for (let i = 0; i < letters.length; i += 1) {
+				c = c * 26 + (letters.charCodeAt(i) - 64);
+			}
+			return { c: c - 1, r: Math.max(0, Number(m[2]) - 1) };
+		}
+
+		function decodeExcelRange(ref) {
+			const parts = String(ref || "").split(":");
+			const s = decodeExcelCellRef(parts[0]);
+			if (!s) return null;
+			const e = parts.length > 1 ? decodeExcelCellRef(parts[1]) : s;
+			if (!e) return { s, e: s };
+			return {
+				s: { r: Math.min(s.r, e.r), c: Math.min(s.c, e.c) },
+				e: { r: Math.max(s.r, e.r), c: Math.max(s.c, e.c) },
+			};
+		}
+
+		function formatSheetCellValue(cell) {
+			if (!cell || typeof cell !== "object") return "";
+			if (typeof cell.w === "string") return cell.w;
+			if (
+				(cell.v instanceof Date || Object.prototype.toString.call(cell.v) === "[object Date]") &&
+				!Number.isNaN(cell.v.getTime())
+			) {
+				const d = cell.v;
+				const y = d.getFullYear();
+				const mo = String(d.getMonth() + 1).padStart(2, "0");
+				const da = String(d.getDate()).padStart(2, "0");
+				const hh = d.getHours();
+				const mm = d.getMinutes();
+				const ss = d.getSeconds();
+				if (hh === 0 && mm === 0 && ss === 0) return `${y}-${mo}-${da}`;
+				return `${y}-${mo}-${da} ${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+			}
+			if (cell.v === null || cell.v === undefined) return "";
+			return String(cell.v);
+		}
+
+		/** 将 SheetJS 工作表转为安全、支持合并单元格与分页截断的纯数据网格（零 innerHTML）。 */
+		function buildXlsxSheetGrid(worksheet, { maxRows = 500, maxCols = 100 } = {}) {
+			if (!worksheet || typeof worksheet !== "object" || !worksheet["!ref"]) {
+				return {
+					columns: [],
+					rows: [],
+					totalRows: 0,
+					totalCols: 0,
+					renderedRows: 0,
+					renderedCols: 0,
+					truncatedRows: false,
+					truncatedCols: false,
+				};
+			}
+			const range = decodeExcelRange(worksheet["!ref"]);
+			if (!range) {
+				return {
+					columns: [],
+					rows: [],
+					totalRows: 0,
+					totalCols: 0,
+					renderedRows: 0,
+					renderedCols: 0,
+					truncatedRows: false,
+					truncatedCols: false,
+				};
+			}
+			const totalRows = Math.max(0, range.e.r - range.s.r + 1);
+			const totalCols = Math.max(0, range.e.c - range.s.c + 1);
+			const renderedRows = Math.min(totalRows, Math.max(1, Number(maxRows) || 500));
+			const renderedCols = Math.min(totalCols, Math.max(1, Number(maxCols) || 100));
+			const endR = range.s.r + renderedRows - 1;
+			const endC = range.s.c + renderedCols - 1;
+
+			const mergeSpans = new Map();
+			const mergeCovered = new Set();
+			const merges = Array.isArray(worksheet["!merges"]) ? worksheet["!merges"] : [];
+			for (const m of merges) {
+				if (!m?.s || !m?.e) continue;
+				const sr = Math.max(range.s.r, Number(m.s.r));
+				const sc = Math.max(range.s.c, Number(m.s.c));
+				const er = Math.min(endR, Number(m.e.r));
+				const ec = Math.min(endC, Number(m.e.c));
+				if (sr > endR || sc > endC || er < sr || ec < sc) continue;
+				const rowSpan = er - sr + 1;
+				const colSpan = ec - sc + 1;
+				if (rowSpan === 1 && colSpan === 1) continue;
+				mergeSpans.set(`${sr},${sc}`, { rowSpan, colSpan });
+				for (let r = sr; r <= er; r += 1) {
+					for (let c = sc; c <= ec; c += 1) {
+						if (r === sr && c === sc) continue;
+						mergeCovered.add(`${r},${c}`);
+					}
+				}
+			}
+
+			const columns = [];
+			for (let c = range.s.c; c <= endC; c += 1) {
+				columns.push({ index: c, label: excelColumnLabel(c) });
+			}
+
+			const rows = [];
+			for (let r = range.s.r; r <= endR; r += 1) {
+				const cells = [];
+				for (let c = range.s.c; c <= endC; c += 1) {
+					const key = `${r},${c}`;
+					if (mergeCovered.has(key)) continue;
+					const addr = `${excelColumnLabel(c)}${r + 1}`;
+					const span = mergeSpans.get(key);
+					cells.push({
+						key,
+						text: formatSheetCellValue(worksheet[addr]),
+						rowSpan: span ? span.rowSpan : 1,
+						colSpan: span ? span.colSpan : 1,
+					});
+				}
+				rows.push({ rowNumber: r + 1, cells });
+			}
+
+			return {
+				columns,
+				rows,
+				totalRows,
+				totalCols,
+				renderedRows,
+				renderedCols,
+				truncatedRows: totalRows > renderedRows,
+				truncatedCols: totalCols > renderedCols,
+			};
+		}
+
+		const OFFICE_VENDOR_SCRIPT_CACHE = new Map();
+		function loadOfficeVendorScript(fileName) {
+			const clean = String(fileName || "").trim();
+			if (!clean) return Promise.reject(new Error("缺少预览组件文件名"));
+			const cached = OFFICE_VENDOR_SCRIPT_CACHE.get(clean);
+			if (cached) return cached;
+			const promise = new Promise((resolve, reject) => {
+				if (typeof document === "undefined" || !document.head) {
+					reject(new Error("当前环境不支持加载浏览器预览脚本"));
+					return;
+				}
+				const script = document.createElement("script");
+				script.src = `/mbot-auth/office-vendor/${encodeURIComponent(clean)}?v=1`;
+				script.async = true;
+				script.onload = () => resolve();
+				script.onerror = () => {
+					OFFICE_VENDOR_SCRIPT_CACHE.delete(clean);
+					try {
+						script.remove();
+					} catch {
+						/* ignore */
+					}
+					reject(new Error(`加载前端预览组件 ${clean} 失败`));
+				};
+				document.head.appendChild(script);
+			});
+			OFFICE_VENDOR_SCRIPT_CACHE.set(clean, promise);
+			return promise;
+		}
+
+		function uint8ToArrayBuffer(bytes) {
+			if (!bytes) return null;
+			if (bytes instanceof ArrayBuffer) return bytes.slice(0);
+			if (ArrayBuffer.isView(bytes)) {
+				return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+			}
+			return null;
+		}
+
+		function triggerOfficeFileDownload(data, parsed, fileName) {
+			if (data && typeof Blob !== "undefined" && typeof URL !== "undefined") {
+				try {
+					const blob = new Blob([data], { type: "application/octet-stream" });
+					const blobUrl = URL.createObjectURL(blob);
+					const a = document.createElement("a");
+					a.href = blobUrl;
+					a.download = fileName;
+					document.body.appendChild(a);
+					a.click();
+					a.remove();
+					setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
+					return;
+				} catch {
+					/* fall back to server route */
+				}
+			}
+			const dlUrl = buildFileDownloadUrl(parsed?.sessionId || "", parsed?.path || "");
+			if (dlUrl) window.location.assign(dlUrl);
+		}
+
+		function paintPptxSlides(previewer, pptx, { renderWidth, mode, currentSlide }) {
+			if (!previewer || !pptx || !previewer.wrapper || !previewer.htmlRender) return;
+			const total = Array.isArray(pptx.slides) ? pptx.slides.length : 0;
+			try {
+				previewer.destroy();
+			} catch {
+				/* ignore */
+			}
+			previewer.wrapper.innerHTML = "";
+			previewer.wrapper.style.setProperty("width", `${renderWidth}px`);
+			previewer.wrapper.style.setProperty("background", "transparent");
+			const baseW = Number(pptx.width) || 960;
+			const baseH = Number(pptx.height) || 540;
+			previewer.htmlRender.options.viewPort = {
+				width: renderWidth,
+				height: Math.round((renderWidth * baseH) / baseW),
+			};
+			if (typeof previewer.htmlRender._calcScaleAndRenderPort === "function") {
+				previewer.htmlRender._calcScaleAndRenderPort();
+			}
+			if (total === 0) return;
+			if (mode === "slide") {
+				const idx = Math.max(0, Math.min(total - 1, Number(currentSlide) || 0));
+				previewer.currentIndex = idx;
+				previewer.htmlRender.renderSlide(idx);
+				return;
+			}
+			for (let i = 0; i < total; i += 1) {
+				const cap = document.createElement("div");
+				cap.className = "mbot-pptx-caption";
+				cap.textContent = `第 ${i + 1} / ${total} 页`;
+				previewer.wrapper.append(cap);
+				previewer.htmlRender.renderSlide(i);
+			}
+		}
 
 		function parseSessionFileAddress(address) {
 			if (typeof address !== "string" || !address.startsWith(FILE_ADDRESS_PREFIX)) return null;
@@ -3769,7 +4354,616 @@ div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-ro
 			return `/mbot-auth/file-download?${qs.toString()}`;
 		}
 
-		/** 注册 Office / 压缩包等二进制文件的右侧边栏信息与下载视图，替代「是二进制文件」报错。 */
+		/** 注册纯前端 Office 预览器（PPTX / DOCX / XLSX / XLS / ODS / XLSB），浏览器内按需懒加载解析渲染。 */
+		function installOfficeDocumentPreview(ctx) {
+			function DownloadIcon() {
+				return jsxRuntime.jsx("svg", {
+					width: 13,
+					height: 13,
+					viewBox: "0 0 16 16",
+					fill: "none",
+					"aria-hidden": true,
+					children: jsxRuntime.jsx("path", {
+						d: "M8 2.5V10.2M8 10.2L5 7.3M8 10.2L11 7.3M3 12.8H13",
+						stroke: "currentColor",
+						strokeWidth: 1.4,
+						strokeLinecap: "round",
+						strokeLinejoin: "round",
+					}),
+				});
+			}
+
+			function OfficeDocumentBody({ resourceAddress, content }) {
+				const parsed = react.useMemo(() => parseSessionFileAddress(resourceAddress), [resourceAddress]);
+				const filePath = parsed?.path || "";
+				const fileName = mentionBasename(filePath) || "文档";
+				const dot = fileName.lastIndexOf(".");
+				const ext = dot > 0 && dot < fileName.length - 1 ? fileName.slice(dot + 1).toUpperCase() : "OFFICE";
+				const kind = classifyOfficeExtension(fileName);
+				const data = content?.kind === "bytes" ? content.data : undefined;
+				const sizeText = data ? formatByteSize(data.byteLength ?? data.length ?? 0) : "";
+
+				const [status, setStatus] = react.useState("loading");
+				const [errorMsg, setErrorMsg] = react.useState("");
+				const [retryTick, setRetryTick] = react.useState(0);
+
+				/* PPTX / DOCX 视图控制状态 */
+				const [pptxMode, setPptxMode] = react.useState("list");
+				const [pptxSlide, setPptxSlide] = react.useState(0);
+				const [pptxTotal, setPptxTotal] = react.useState(0);
+				const [zoom, setZoom] = react.useState(1);
+				const [paneWidth, setPaneWidth] = react.useState(0);
+
+				/* DOCX 缩放测量结果 */
+				const [docxDims, setDocxDims] = react.useState({ w: 0, h: 0 });
+
+				/* XLSX 工作簿与当前工作表分页状态 */
+				const [xlsxState, setXlsxState] = react.useState(null);
+				const [activeSheet, setActiveSheet] = react.useState(0);
+				const [rowCap, setRowCap] = react.useState(500);
+
+				const stageRef = react.useRef(null);
+				const pptxMountRef = react.useRef(null);
+				const pptxInstRef = react.useRef(null);
+				const docxBodyRef = react.useRef(null);
+				const docxStyleRef = react.useRef(null);
+
+				const onDownload = () => triggerOfficeFileDownload(data, parsed, fileName);
+				const stepZoom = (delta) =>
+					setZoom((z) => {
+						const next = Math.round((z + delta) * 100) / 100;
+						return Math.max(0.5, Math.min(2.0, next));
+					});
+
+				/* 监听容器宽度变化（拖拽侧栏 / 切换全屏），自动适配 PPTX 和 DOCX 宽度。 */
+				useEffectSafe(() => {
+					const el = stageRef.current;
+					if (!el) return undefined;
+					const readWidth = () => {
+						const w = Math.floor(el.clientWidth || 0);
+						if (w > 0) {
+							setPaneWidth((prev) => (Math.abs(prev - w) >= 12 ? w : prev));
+						}
+					};
+					readWidth();
+					if (typeof ResizeObserver !== "function") return undefined;
+					let timer = null;
+					const ro = new ResizeObserver(() => {
+						if (timer) clearTimeout(timer);
+						timer = setTimeout(readWidth, 120);
+					});
+					ro.observe(el);
+					return () => {
+						if (timer) clearTimeout(timer);
+						ro.disconnect();
+					};
+				}, [kind]);
+
+				/* 键盘左右键在 PPTX 单页模式下翻页。 */
+				useEffectSafe(() => {
+					if (kind !== "pptx" || pptxMode !== "slide" || pptxTotal <= 1) return undefined;
+					const onKeyDown = (e) => {
+						const tag = String(e.target?.tagName || "").toLowerCase();
+						if (tag === "input" || tag === "textarea" || e.target?.isContentEditable) return;
+						if (e.key === "ArrowLeft") {
+							setPptxSlide((i) => Math.max(0, i - 1));
+						} else if (e.key === "ArrowRight") {
+							setPptxSlide((i) => Math.min(pptxTotal - 1, i + 1));
+						}
+					};
+					document.addEventListener("keydown", onKeyDown);
+					return () => document.removeEventListener("keydown", onKeyDown);
+				}, [kind, pptxMode, pptxTotal]);
+
+				/* 加载并解析当前文件内容（按格式懒加载对应前端库）。 */
+				useEffectSafe(() => {
+					let cancelled = false;
+					if (!data) {
+						setStatus("loading");
+						setErrorMsg("");
+						return undefined;
+					}
+					if (!kind) {
+						setStatus("error");
+						setErrorMsg(`暂不支持在侧边栏直接渲染 ${ext} 文件`);
+						return undefined;
+					}
+					setStatus("loading");
+					setErrorMsg("");
+					setPptxSlide(0);
+					setPptxTotal(0);
+					setZoom(1);
+					setDocxDims({ w: 0, h: 0 });
+					setActiveSheet(0);
+					setRowCap(500);
+					setXlsxState(null);
+
+					const cleanupDom = () => {
+						const inst = pptxInstRef.current;
+						if (inst?.previewer) {
+							try {
+								inst.previewer.destroy();
+							} catch {
+								/* ignore */
+							}
+						}
+						pptxInstRef.current = null;
+						if (pptxMountRef.current) pptxMountRef.current.innerHTML = "";
+						if (docxBodyRef.current) docxBodyRef.current.innerHTML = "";
+						if (docxStyleRef.current) docxStyleRef.current.innerHTML = "";
+					};
+
+					(async () => {
+						try {
+							if (kind === "pptx") {
+								await loadOfficeVendorScript("pptx-preview.umd.js");
+								if (cancelled) return;
+								const initFn = window.pptxPreview?.init;
+								if (typeof initFn !== "function") {
+									throw new Error("PPTX 渲染引擎初始化失败");
+								}
+								const mount = pptxMountRef.current;
+								if (!mount) throw new Error("PPTX 渲染容器未就绪");
+								cleanupDom();
+								const ab = uint8ToArrayBuffer(data);
+								if (!ab) throw new Error("文件字节为空");
+								const availW = Math.max(280, (stageRef.current?.clientWidth || paneWidth || 620) - 32);
+								const renderW = Math.max(240, Math.round(availW * zoom));
+								const previewer = initFn(mount, { width: renderW, mode: "list" });
+								const pptx = await previewer.load(ab);
+								if (cancelled) {
+									try {
+										previewer.destroy();
+									} catch {
+										/* ignore */
+									}
+									return;
+								}
+								const total = Array.isArray(pptx?.slides) ? pptx.slides.length : 0;
+								pptxInstRef.current = { previewer, pptx };
+								setPptxTotal(total);
+								paintPptxSlides(previewer, pptx, {
+									renderWidth: renderW,
+									mode: pptxMode,
+									currentSlide: 0,
+								});
+								setStatus("ready");
+								return;
+							}
+
+							if (kind === "docx") {
+								await loadOfficeVendorScript("jszip.min.js");
+								await loadOfficeVendorScript("docx-preview.min.js");
+								if (cancelled) return;
+								const renderAsync = window.docx?.renderAsync;
+								if (typeof renderAsync !== "function") {
+									throw new Error("DOCX 渲染引擎初始化失败");
+								}
+								const bodyEl = docxBodyRef.current;
+								const styleEl = docxStyleRef.current;
+								if (!bodyEl || !styleEl) throw new Error("DOCX 渲染容器未就绪");
+								bodyEl.innerHTML = "";
+								styleEl.innerHTML = "";
+								const ab = uint8ToArrayBuffer(data);
+								if (!ab) throw new Error("文件字节为空");
+								await renderAsync(ab, bodyEl, styleEl, {
+									className: "mbot-docx",
+									inWrapper: true,
+									ignoreWidth: false,
+									ignoreHeight: false,
+									ignoreFonts: false,
+									breakPages: true,
+									ignoreLastRenderedPageBreak: true,
+									useBase64URL: true,
+									renderHeaders: true,
+									renderFooters: true,
+									renderFootnotes: true,
+									renderEndnotes: true,
+								});
+								if (cancelled) return;
+								setStatus("ready");
+								requestAnimationFrame(() => {
+									if (cancelled || !docxBodyRef.current) return;
+									const sec = docxBodyRef.current.querySelector("section.mbot-docx");
+									const w = Math.max(sec?.offsetWidth || 0, docxBodyRef.current.scrollWidth || 0);
+									const h = Math.max(docxBodyRef.current.scrollHeight || 0, docxBodyRef.current.offsetHeight || 0);
+									if (w > 0 && h > 0) setDocxDims({ w, h });
+								});
+								return;
+							}
+
+							if (kind === "xlsx") {
+								await loadOfficeVendorScript("xlsx.full.min.js");
+								if (cancelled) return;
+								const xlsxLib = window.XLSX;
+								if (typeof xlsxLib?.read !== "function") {
+									throw new Error("表格解析引擎初始化失败");
+								}
+								const wb = xlsxLib.read(data, { type: "array", cellDates: true, cellNF: true });
+								if (cancelled) return;
+								const names = Array.isArray(wb?.SheetNames) ? wb.SheetNames : [];
+								setXlsxState({ workbook: wb, sheetNames: names });
+								setStatus("ready");
+							}
+						} catch (err) {
+							if (cancelled) return;
+							setErrorMsg(String(err?.message || err || "文档解析失败"));
+							setStatus("error");
+						}
+					})();
+
+					return () => {
+						cancelled = true;
+						cleanupDom();
+					};
+				}, [kind, data, retryTick]);
+
+				/* PPTX 切换模式 / 翻页 / 缩放 / 面板宽度变化时直接重绘，零重复解压。 */
+				useEffectSafe(() => {
+					if (kind !== "pptx" || status !== "ready") return;
+					const inst = pptxInstRef.current;
+					if (!inst?.previewer || !inst?.pptx) return;
+					const availW = Math.max(280, (stageRef.current?.clientWidth || paneWidth || 620) - 32);
+					const renderW = Math.max(240, Math.round(availW * zoom));
+					paintPptxSlides(inst.previewer, inst.pptx, {
+						renderWidth: renderW,
+						mode: pptxMode,
+						currentSlide: pptxSlide,
+					});
+				}, [kind, status, pptxMode, pptxSlide, zoom, paneWidth]);
+
+				/* DOCX 面板尺寸变化时重新读取文档固有尺寸。 */
+				useEffectSafe(() => {
+					if (kind !== "docx" || status !== "ready" || !docxBodyRef.current) return;
+					const sec = docxBodyRef.current.querySelector("section.mbot-docx");
+					const w = Math.max(sec?.offsetWidth || 0, docxBodyRef.current.scrollWidth || 0);
+					const h = Math.max(docxBodyRef.current.scrollHeight || 0, docxBodyRef.current.offsetHeight || 0);
+					if (w > 0 && h > 0) setDocxDims({ w, h });
+				}, [kind, status, paneWidth]);
+
+				const activeSheetName = xlsxState?.sheetNames?.[activeSheet] || "";
+				const sheetGrid = react.useMemo(() => {
+					if (kind !== "xlsx" || !xlsxState?.workbook || !activeSheetName) return null;
+					return buildXlsxSheetGrid(xlsxState.workbook.Sheets?.[activeSheetName], {
+						maxRows: rowCap,
+						maxCols: 100,
+					});
+				}, [kind, xlsxState, activeSheetName, rowCap]);
+
+				const docxAvailW = Math.max(260, (paneWidth || 620) - 24);
+				const docxFitScale = docxDims.w > docxAvailW ? docxAvailW / docxDims.w : 1;
+				const docxScale = Math.max(0.35, Math.min(2.0, docxFitScale * zoom));
+				const zoomLabel = Math.abs(zoom - 1) < 0.01 ? "适应" : `${Math.round(zoom * 100)}%`;
+
+				const metaParts = [sizeText];
+				if (kind === "pptx" && pptxTotal > 0) {
+					metaParts.push(`共 ${pptxTotal} 页`);
+				} else if (kind === "xlsx" && xlsxState?.sheetNames?.length) {
+					metaParts.push(`${xlsxState.sheetNames.length} 个工作表`);
+					if (sheetGrid) metaParts.push(`${sheetGrid.totalRows} 行 × ${sheetGrid.totalCols} 列`);
+				}
+
+				const renderErrorCard = () =>
+					jsxRuntime.jsx("div", {
+						className: "mbot-binary-wrap",
+						children: jsxRuntime.jsxs("div", {
+							className: "mbot-binary-card",
+							children: [
+								jsxRuntime.jsx("span", { className: "mbot-binary-badge", children: ext }),
+								jsxRuntime.jsx("div", { className: "mbot-binary-name", children: fileName }),
+								jsxRuntime.jsx("p", {
+									className: "mbot-binary-hint",
+									children: `前端渲染遇到问题：${errorMsg || "文件格式不支持或已加密"}。你可以重试或直接下载到本地查看。`,
+								}),
+								jsxRuntime.jsxs("div", {
+									style: { display: "inline-flex", gap: "8px", flexWrap: "wrap", justifyContent: "center" },
+									children: [
+										jsxRuntime.jsx("button", {
+											type: "button",
+											className: "mbot-office-btn",
+											style: { height: "34px", padding: "0 14px", fontSize: "13px" },
+											onClick: () => setRetryTick((n) => n + 1),
+											children: "重试",
+										}),
+										jsxRuntime.jsxs("button", {
+											type: "button",
+											className: "mbot-binary-btn",
+											onClick: onDownload,
+											children: [jsxRuntime.jsx(DownloadIcon, {}), jsxRuntime.jsx("span", { children: "下载到本地" })],
+										}),
+									],
+								}),
+							],
+						}),
+					});
+
+				return jsxRuntime.jsxs("div", {
+					className: "mbot-office-root",
+					"data-mbot-office-preview": kind || "unknown",
+					children: [
+						jsxRuntime.jsxs("div", {
+							className: "mbot-office-bar",
+							children: [
+								jsxRuntime.jsxs("div", {
+									className: "mbot-office-bar-left",
+									children: [
+										jsxRuntime.jsx("span", {
+											className: `mbot-office-pill mbot-office-pill--${kind || "pptx"}`,
+											children: ext,
+										}),
+										jsxRuntime.jsx("span", {
+											className: "mbot-office-meta",
+											children: metaParts.filter(Boolean).join(" / "),
+										}),
+									],
+								}),
+								jsxRuntime.jsxs("div", {
+									className: "mbot-office-bar-right",
+									children: [
+										kind === "pptx" &&
+											pptxTotal > 0 &&
+											jsxRuntime.jsxs("div", {
+												className: "mbot-office-seg",
+												children: [
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-seg-btn",
+														"data-active": pptxMode === "list" ? "true" : "false",
+														onClick: () => setPptxMode("list"),
+														children: "连续",
+													}),
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-seg-btn",
+														"data-active": pptxMode === "slide" ? "true" : "false",
+														onClick: () => setPptxMode("slide"),
+														children: "单页",
+													}),
+												],
+											}),
+										kind === "pptx" &&
+											pptxMode === "slide" &&
+											pptxTotal > 0 &&
+											jsxRuntime.jsxs(react.Fragment, {
+												children: [
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-btn",
+														disabled: pptxSlide <= 0,
+														onClick: () => setPptxSlide((i) => Math.max(0, i - 1)),
+														children: "上一页",
+													}),
+													jsxRuntime.jsx("span", {
+														className: "mbot-office-page-num",
+														children: `${pptxSlide + 1} / ${pptxTotal}`,
+													}),
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-btn",
+														disabled: pptxSlide >= pptxTotal - 1,
+														onClick: () => setPptxSlide((i) => Math.min(pptxTotal - 1, i + 1)),
+														children: "下一页",
+													}),
+												],
+											}),
+										(kind === "pptx" || kind === "docx") &&
+											status === "ready" &&
+											jsxRuntime.jsxs(react.Fragment, {
+												children: [
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-btn",
+														title: "缩小",
+														onClick: () => stepZoom(-0.15),
+														children: "−",
+													}),
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-btn",
+														title: "重置为适应宽度",
+														onClick: () => setZoom(1),
+														children: zoomLabel,
+													}),
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-office-btn",
+														title: "放大",
+														onClick: () => stepZoom(0.15),
+														children: "+",
+													}),
+												],
+											}),
+										jsxRuntime.jsxs("button", {
+											type: "button",
+											className: "mbot-office-btn mbot-office-btn--primary",
+											onClick: onDownload,
+											children: [jsxRuntime.jsx(DownloadIcon, {}), jsxRuntime.jsx("span", { children: "下载" })],
+										}),
+									],
+								}),
+							],
+						}),
+						kind === "xlsx" &&
+							status === "ready" &&
+							xlsxState?.sheetNames?.length > 1 &&
+							jsxRuntime.jsx("div", {
+								className: "mbot-xlsx-tabs",
+								children: xlsxState.sheetNames.map((sheetName, idx) =>
+									jsxRuntime.jsx(
+										"button",
+										{
+											type: "button",
+											className: "mbot-xlsx-tab",
+											"data-active": idx === activeSheet ? "true" : "false",
+											onClick: () => {
+												setActiveSheet(idx);
+												setRowCap(500);
+											},
+											children: sheetName,
+										},
+										`${idx}:${sheetName}`,
+									),
+								),
+							}),
+						jsxRuntime.jsxs("div", {
+							ref: stageRef,
+							className: `mbot-office-stage mbot-office-stage--${kind || "pptx"}`,
+							children: [
+								status === "error" && renderErrorCard(),
+								status === "loading" &&
+									jsxRuntime.jsxs("div", {
+										className: "mbot-office-state",
+										children: [
+											jsxRuntime.jsx("div", { className: "mbot-office-spinner" }),
+											jsxRuntime.jsx("span", {
+												children: data ? `正在浏览器内渲染 ${ext} 文档…` : "正在读取文件内容…",
+											}),
+										],
+									}),
+								kind === "pptx" &&
+									jsxRuntime.jsx("div", {
+										ref: pptxMountRef,
+										style: { visibility: status === "ready" ? "visible" : "hidden" },
+									}),
+								kind === "docx" &&
+									jsxRuntime.jsxs("div", {
+										className: "mbot-docx-outer",
+										style:
+											docxDims.w > 0 && docxDims.h > 0
+												? {
+														width: `${Math.round(docxDims.w * docxScale)}px`,
+														height: `${Math.round(docxDims.h * docxScale)}px`,
+														overflow: "hidden",
+														visibility: status === "ready" ? "visible" : "hidden",
+													}
+												: { visibility: status === "ready" ? "visible" : "hidden" },
+										children: [
+											jsxRuntime.jsx("div", { ref: docxStyleRef }),
+											jsxRuntime.jsx("div", {
+												ref: docxBodyRef,
+												className: "mbot-docx-inner",
+												style:
+													docxDims.w > 0
+														? {
+																width: `${docxDims.w}px`,
+																transform: `scale(${docxScale})`,
+															}
+														: undefined,
+											}),
+										],
+									}),
+								kind === "xlsx" &&
+									status === "ready" &&
+									sheetGrid &&
+									(sheetGrid.rows.length === 0
+										? jsxRuntime.jsx("div", {
+												className: "mbot-office-state",
+												children: "当前工作表为空",
+											})
+										: jsxRuntime.jsxs(react.Fragment, {
+												children: [
+													jsxRuntime.jsxs("table", {
+														className: "mbot-xlsx-table",
+														children: [
+															jsxRuntime.jsx("thead", {
+																children: jsxRuntime.jsxs("tr", {
+																	children: [
+																		jsxRuntime.jsx("th", { className: "mbot-xlsx-corner", children: "" }),
+																		sheetGrid.columns.map((col) =>
+																			jsxRuntime.jsx("th", { children: col.label }, col.index),
+																		),
+																	],
+																}),
+															}),
+															jsxRuntime.jsx("tbody", {
+																children: sheetGrid.rows.map((row) =>
+																	jsxRuntime.jsxs(
+																		"tr",
+																		{
+																			children: [
+																				jsxRuntime.jsx("th", {
+																					className: "mbot-xlsx-rownum",
+																					children: row.rowNumber,
+																				}),
+																				row.cells.map((cell) =>
+																					jsxRuntime.jsx(
+																						"td",
+																						{
+																							rowSpan: cell.rowSpan > 1 ? cell.rowSpan : undefined,
+																							colSpan: cell.colSpan > 1 ? cell.colSpan : undefined,
+																							children: cell.text,
+																						},
+																						cell.key,
+																					),
+																				),
+																			],
+																		},
+																		row.rowNumber,
+																	),
+																),
+															}),
+														],
+													}),
+													(sheetGrid.truncatedRows || sheetGrid.truncatedCols) &&
+														jsxRuntime.jsxs("div", {
+															className: "mbot-xlsx-more",
+															children: [
+																jsxRuntime.jsx("span", {
+																	children: `当前显示 ${sheetGrid.renderedRows} / ${sheetGrid.totalRows} 行${sheetGrid.truncatedCols ? `（列已截断至前 ${sheetGrid.renderedCols} 列）` : ""}`,
+																}),
+																sheetGrid.truncatedRows &&
+																	jsxRuntime.jsx("button", {
+																		type: "button",
+																		className: "mbot-office-btn",
+																		onClick: () => setRowCap((n) => n + 500),
+																		children: "加载更多 (+500 行)",
+																	}),
+															],
+														}),
+												],
+											})),
+							],
+						}),
+					],
+				});
+			}
+
+			ctx.inject(["documentPreviews"], (inner) => {
+				try {
+					const previews = inner.get("documentPreviews");
+					if (!previews || typeof previews.register !== "function") return;
+					inner.effect(
+						() =>
+							previews.register({
+								id: OFFICE_PREVIEW_ID,
+								extensions: OFFICE_PREVIEW_EXTENSIONS,
+								priority: "external",
+								title: () => "文档预览",
+								loading: "bytes-complete",
+								wrap: false,
+							}),
+						"lab-mbot: office document preview metadata",
+					);
+				} catch {
+					/* ignore */
+				}
+			});
+			ctx.effect(
+				() =>
+					ctx.slots.inject("sidebar.right.tab.document", () =>
+						ctx.slots.register(
+							{
+								name: "sidebar.right.tab.document",
+								key: OFFICE_PREVIEW_ID,
+							},
+							OfficeDocumentBody,
+						),
+					),
+				"lab-mbot: office document preview body",
+			);
+		}
+
+		/** 注册压缩包与旧版二进制文件的右侧边栏信息与下载视图，替代「是二进制文件」报错。 */
 		function installBinaryDocumentPreview(ctx) {
 			function BinaryFileBody({ resourceAddress, content }) {
 				const parsed = react.useMemo(() => parseSessionFileAddress(resourceAddress), [resourceAddress]);
@@ -3780,26 +4974,7 @@ div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-ro
 				const data = content?.kind === "bytes" ? content.data : undefined;
 				const sizeText = data ? formatByteSize(data.byteLength ?? data.length ?? 0) : "";
 
-				const onDownload = () => {
-					if (data && typeof Blob !== "undefined" && typeof URL !== "undefined") {
-						try {
-							const blob = new Blob([data], { type: "application/octet-stream" });
-							const blobUrl = URL.createObjectURL(blob);
-							const a = document.createElement("a");
-							a.href = blobUrl;
-							a.download = fileName;
-							document.body.appendChild(a);
-							a.click();
-							a.remove();
-							setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
-							return;
-						} catch {
-							/* fall back to server route */
-						}
-					}
-					const dlUrl = buildFileDownloadUrl(parsed?.sessionId || "", filePath);
-					if (dlUrl) window.location.assign(dlUrl);
-				};
+				const onDownload = () => triggerOfficeFileDownload(data, parsed, fileName);
 
 				return jsxRuntime.jsx("div", {
 					className: "mbot-binary-wrap",
@@ -4058,6 +5233,7 @@ div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-ro
 			installCommandViewCleanup(ctx);
 			installCompactToolCalls(ctx);
 			installChatFileMentions(ctx);
+			installOfficeDocumentPreview(ctx);
 			installBinaryDocumentPreview(ctx);
 			const wsStore = createWorkspaceTagStore(ctx);
 			notifyWorkspaceSwitched = () => wsStore.scheduleAfterSwitch();
@@ -4098,7 +5274,10 @@ div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-ro
 		exports._parseSessionFileAddress = parseSessionFileAddress;
 		exports._formatByteSize = formatByteSize;
 		exports._buildFileDownloadUrl = buildFileDownloadUrl;
+		exports._OFFICE_PREVIEW_EXTENSIONS = OFFICE_PREVIEW_EXTENSIONS;
 		exports._BINARY_PREVIEW_EXTENSIONS = BINARY_PREVIEW_EXTENSIONS;
+		exports._classifyOfficeExtension = classifyOfficeExtension;
+		exports._buildXlsxSheetGrid = buildXlsxSheetGrid;
 
 		exports.apply = apply;
 		exports.inject = inject;

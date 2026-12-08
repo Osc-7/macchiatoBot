@@ -41,6 +41,7 @@
   "scripts": {
     "install:lab": "node scripts/install.mjs lab",
     "vendor": "node scripts/vendor.mjs",
+    "vendor:office": "node scripts/vendor-office.mjs",
     "smoke": "node scripts/smoke.mjs",
     "smoke:model": "node scripts/smoke-model.mjs",
     "smoke:fs": "node scripts/smoke-fs.mjs",

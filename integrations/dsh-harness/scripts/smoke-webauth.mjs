@@ -6,6 +6,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { gunzipSync } from "node:zlib";
+import { resolveOfficeVendorAsset } from "../lib/lab/office-vendor.js";
 import {
 	apply as applyWebAuth,
 	mintDshSessionCookie,
@@ -209,6 +212,71 @@ users:
 			},
 		);
 		assert.equal(redirectHeaders.location, "/bot/");
+
+		/* Office vendor allowlist + authenticated streaming route (raw & gzip) */
+		assert.equal(resolveOfficeVendorAsset("../web-auth.js", "/tmp"), null);
+		assert.equal(resolveOfficeVendorAsset("manifest.json", "/tmp"), null);
+		assert.equal(resolveOfficeVendorAsset("sub/jszip.min.js", "/tmp"), null);
+		assert.equal(resolveOfficeVendorAsset("jszip.min.js", "/tmp")?.fileName, "jszip.min.js");
+
+		/* Unauthenticated request to /mbot-auth/office-vendor/jszip.min.js -> 401 */
+		let unauthStatus = 0;
+		await registeredRoute.handler(
+			{ method: "GET", url: "/mbot-auth/office-vendor/jszip.min.js", headers: { host: "110.40.171.96" } },
+			{
+				writeHead(s) {
+					unauthStatus = s;
+				},
+				end() {},
+			},
+		);
+		assert.equal(unauthStatus, 401);
+
+		/* Authenticated disallowed path -> 404 */
+		let badAssetStatus = 0;
+		await registeredRoute.handler(
+			{
+				method: "GET",
+				url: "/mbot-auth/office-vendor/..%2Fweb-auth.js",
+				headers: { host: "110.40.171.96", cookie: cookiePair },
+			},
+			{
+				writeHead(s) {
+					badAssetStatus = s;
+				},
+				end() {},
+			},
+		);
+		assert.equal(badAssetStatus, 404);
+
+		/* Authenticated valid asset with gzip -> 200 + valid JS payload */
+		let gzipStatus = 0;
+		let gzipHeaders = {};
+		const gzipOut = new PassThrough();
+		gzipOut.writeHead = (s, h) => {
+			gzipStatus = s;
+			gzipHeaders = h;
+		};
+		const gzipChunks = [];
+		const gzipDone = new Promise((resolve, reject) => {
+			gzipOut.on("data", (c) => gzipChunks.push(c));
+			gzipOut.on("end", resolve);
+			gzipOut.on("error", reject);
+		});
+		await registeredRoute.handler(
+			{
+				method: "GET",
+				url: "/mbot-auth/office-vendor/jszip.min.js?v=1",
+				headers: { host: "110.40.171.96", cookie: cookiePair, "accept-encoding": "gzip, deflate" },
+			},
+			gzipOut,
+		);
+		await gzipDone;
+		assert.equal(gzipStatus, 200);
+		assert.equal(gzipHeaders["content-encoding"], "gzip");
+		assert.match(String(gzipHeaders["content-type"]), /application\/javascript/);
+		const unzipped = gunzipSync(Buffer.concat(gzipChunks)).toString("utf8");
+		assert.ok(unzipped.length > 50_000 && unzipped.includes("JSZip"));
 
 		for (const d of disposers) d();
 	} finally {

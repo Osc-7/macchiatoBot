@@ -12,15 +12,20 @@
  *   3. 验证通过后调用 DSH 官方 `HostConnectionService` 签发绑定当前 Host 的持久化 `HttpOnly` Cookie。
  */
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createGzip } from "node:zlib";
 import {
 	generateDshExternalId,
 	labConfig,
 	writeDshPrincipalState,
 } from "./lab/config.js";
+import { resolveOfficeVendorAsset } from "./lab/office-vendor.js";
 import { MbotLink, clearDshThreadCache, redeemDshBindCode } from "./lab/wire.js";
+
+const OFFICE_VENDOR_DIR = join(dirname(fileURLToPath(import.meta.url)), "vendor-office");
 
 export const name = "lab-mbot-web-auth";
 export const inject = ["connection", "webServer"];
@@ -901,6 +906,70 @@ export function apply(ctx) {
 											? 413
 											: 503;
 							sendJson(res, status, { ok: false, error: String(error?.message || error) });
+						}
+						return;
+					}
+
+					if (req.method === "GET" && sub.startsWith("office-vendor/")) {
+						const probeRes = {
+							writeHead() {},
+							end() {},
+						};
+						if (!origAuthorizeIndex(req, probeRes)) {
+							sendJson(res, 401, { ok: false, error: "unauthorized" });
+							return;
+						}
+						const rawAssetName = sub.slice("office-vendor/".length);
+						const asset = resolveOfficeVendorAsset(rawAssetName, OFFICE_VENDOR_DIR);
+						if (!asset || !existsSync(asset.filePath)) {
+							sendJson(res, 404, { ok: false, error: "office preview asset not found" });
+							return;
+						}
+						try {
+							const st = statSync(asset.filePath);
+							const acceptEnc = String(req.headers["accept-encoding"] || "");
+							const wantsGzip = /\bgzip\b/i.test(acceptEnc);
+							const headers = {
+								"content-type": asset.contentType,
+								"cache-control": "private, max-age=86400",
+								"x-content-type-options": "nosniff",
+								vary: "Accept-Encoding",
+							};
+							if (wantsGzip) {
+								headers["content-encoding"] = "gzip";
+								res.writeHead(200, headers);
+								const stream = createReadStream(asset.filePath);
+								const gzip = createGzip({ level: 6 });
+								stream.on("error", () => {
+									try {
+										res.destroy();
+									} catch {
+										/* ignore */
+									}
+								});
+								gzip.on("error", () => {
+									try {
+										res.destroy();
+									} catch {
+										/* ignore */
+									}
+								});
+								stream.pipe(gzip).pipe(res);
+							} else {
+								headers["content-length"] = String(st.size);
+								res.writeHead(200, headers);
+								const stream = createReadStream(asset.filePath);
+								stream.on("error", () => {
+									try {
+										res.destroy();
+									} catch {
+										/* ignore */
+									}
+								});
+								stream.pipe(res);
+							}
+						} catch (error) {
+							sendJson(res, 500, { ok: false, error: String(error?.message || error) });
 						}
 						return;
 					}

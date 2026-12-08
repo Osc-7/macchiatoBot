@@ -197,6 +197,7 @@ class AgentCore:
         self._turn_buffer: Optional[TurnBuffer] = None
         self._thread_kind: Optional[str] = None
         self._thread_inbox_wake: bool = False
+        self._thread_inbox_display_items: List[Dict[str, Any]] = []
         self._active_stream_chunks: List[str] = []
         self._active_tool_batch: List[tuple[str, str]] = []
         self._completed_tool_ids: set[str] = set()
@@ -414,6 +415,7 @@ class AgentCore:
             raise RuntimeError("AgentCore 未配置 ThreadStore 和 thread_id")
         self._thread_tool_seq = 0
         self._thread_inbox_wake = bool(inbox_wake)
+        self._thread_inbox_display_items = []
         self._reset_turn_interrupt_tracking()
         self._turn_buffer = TurnBuffer(
             self._thread_id,
@@ -1590,9 +1592,13 @@ class AgentCore:
 
         # Thread inbox：把待处理后台事件拼进本轮用户消息，并记下将要消费的 inbox_id。
         self._consumed_inbox_ids = []
+        self._thread_inbox_display_items = []
         if self._thread_store is not None and self._thread_id:
             try:
-                from system.automation.thread_session import format_inbox_preface
+                from system.automation.thread_session import (
+                    format_inbox_preface,
+                    summarize_inbox_items_for_display,
+                )
 
                 pending = list(
                     self._thread_store.load_state(self._thread_id).pending_inbox or []
@@ -1609,6 +1615,10 @@ class AgentCore:
                         for item in pending
                         if getattr(item, "inbox_id", None) is not None
                     ]
+                if getattr(self, "_thread_inbox_wake", False) and pending:
+                    self._thread_inbox_display_items = summarize_inbox_items_for_display(
+                        pending
+                    )
             except Exception:
                 logger.debug(
                     "AgentCore: drain thread inbox failed thread=%s",
@@ -2650,7 +2660,16 @@ class AgentCore:
             )
 
     def _collect_outgoing_attachment(self, result: ToolResult) -> None:
-        """将工具结果中声明的「随回复发给用户的附件」加入本轮待发送列表。"""
+        """将工具结果中声明的「随回复发给用户的附件」加入本轮待发送列表并写入 Thread 事件。"""
+        if (
+            result.success
+            and isinstance(result.metadata, dict)
+            and self._turn_buffer is not None
+            and hasattr(self._turn_buffer, "add_reply_attachment")
+        ):
+            raw_att = result.metadata.get("outgoing_attachment")
+            if isinstance(raw_att, dict) and raw_att.get("type") in {"image", "file"}:
+                self._turn_buffer.add_reply_attachment(raw_att)
         collect_outgoing_attachment(result, self._outgoing_attachments)
 
     async def _maybe_deliver_outgoing_attachment(
@@ -3043,10 +3062,14 @@ class AgentCore:
                 getattr(self, "_thread_content_refs", []) or []
             )
             if getattr(self, "_thread_inbox_wake", False):
+                display_items = list(
+                    getattr(self, "_thread_inbox_display_items", []) or []
+                )
                 self._turn_buffer.add_user_input(
                     content,
                     content_refs=content_refs,
                     inbox_wake=True,
+                    inbox_items=display_items or None,
                 )
             else:
                 self._turn_buffer.add_user_input(

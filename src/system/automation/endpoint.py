@@ -661,6 +661,40 @@ class AgentEndpoint:
         for ev in events:
             if ev.kind in ("user_input", "user_message"):
                 if is_internal_inbox_wake_event(ev):
+                    raw_items = (
+                        ev.payload.get("inbox_items")
+                        if isinstance(ev.payload, dict)
+                        else None
+                    )
+                    if isinstance(raw_items, list):
+                        for item in raw_items:
+                            if not isinstance(item, dict):
+                                continue
+                            cat = str(item.get("category") or "job").strip() or "job"
+                            title = str(item.get("title") or "后台事件").strip() or "后台事件"
+                            summary = str(item.get("summary") or "").strip() or title
+                            body_text = str(item.get("content") or summary).strip()
+                            if not body_text:
+                                continue
+                            wake_card: dict[str, Any] = {
+                                "seq": ev.seq,
+                                "role": "assistant",
+                                "kind": "digest_card",
+                                "category": cat,
+                                "title": title,
+                                "summary": summary,
+                                "bullets": [],
+                                "status": str(item.get("status") or "finished").strip() or "finished",
+                                "source_thread_id": str(item.get("source_thread_id") or "").strip(),
+                                "source_ref": "",
+                                "digest_key": "",
+                                "seq_range": [],
+                                "content": body_text,
+                                "timestamp": ev.created_at,
+                            }
+                            if ev.turn_id:
+                                wake_card["turn_id"] = int(ev.turn_id)
+                            rows.append(wake_card)
                     continue
                 text = str(
                     ev.text
@@ -750,6 +784,36 @@ class AgentEndpoint:
                         "timestamp": ev.created_at,
                     }
                 )
+            elif ev.kind == "reply_attachment":
+                payload = ev.payload if isinstance(ev.payload, dict) else {}
+                att_type = str(payload.get("type") or "file").strip().lower() or "file"
+                path_val = str(
+                    payload.get("workspace_path") or payload.get("path") or ""
+                ).strip()
+                url_val = str(payload.get("url") or "").strip()
+                if not path_val and not url_val:
+                    continue
+                att_row: dict[str, Any] = {
+                    "seq": ev.seq,
+                    "role": "assistant",
+                    "kind": "reply_attachment",
+                    "attachment_type": att_type,
+                    "path": path_val,
+                    "url": url_val,
+                    "file_name": str(
+                        payload.get("file_name") or payload.get("name") or ""
+                    ).strip(),
+                    "description": str(
+                        payload.get("description") or payload.get("caption") or ""
+                    ).strip(),
+                    "content": str(
+                        ev.text or payload.get("file_name") or path_val or url_val
+                    ),
+                    "timestamp": ev.created_at,
+                }
+                if ev.turn_id:
+                    att_row["turn_id"] = int(ev.turn_id)
+                rows.append(att_row)
         cap = max(1, min(1000, int(limit or 100)))
         return rows[-cap:]
 

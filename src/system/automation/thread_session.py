@@ -278,6 +278,149 @@ def is_internal_inbox_wake_event(event: Any) -> bool:
     return text == INBOX_WAKE_CUE
 
 
+_NON_WAKE_DIGEST_INBOX_KINDS = frozenset(
+    {"topic_digest", "email_digest", "space_digest", "job_digest", "cron_digest"}
+)
+
+
+def _compact_one_line(text: str, max_chars: int = 80) -> str:
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean) <= max_chars:
+        return clean
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def summarize_inbox_items_for_display(items: list[Any]) -> list[dict[str, Any]]:
+    """Build compact, frontend-agnostic display cards for drained wake inbox items."""
+    out: list[dict[str, Any]] = []
+    for item in items or []:
+        kind = str(getattr(item, "kind", "") or "").strip()
+        if not kind or kind in _NON_WAKE_DIGEST_INBOX_KINDS:
+            continue
+        payload = getattr(item, "payload", None)
+        if not isinstance(payload, dict):
+            payload = {}
+        raw_text = str(payload.get("text") or "").strip()
+
+        if kind == "bash_job":
+            job_id = str(payload.get("job_id") or "").strip()
+            cmd_raw = str(payload.get("command") or "").strip()
+            cmd_first = cmd_raw.splitlines()[0].strip() if cmd_raw else ""
+            title = _compact_one_line(cmd_first or job_id or "后台任务", 64)
+            status = str(payload.get("status") or "finished").strip().lower() or "finished"
+            remote = bool(payload.get("remote", False))
+            remote_login = str(payload.get("remote_login") or "").strip()
+            exit_code = payload.get("exit_code")
+            duration = payload.get("duration_seconds")
+            log_path = str(payload.get("log_path") or "").strip()
+
+            status_cn = {
+                "finished": "已完成",
+                "failed": "执行失败",
+                "timed_out": "已超时",
+                "cancelled": "已取消",
+            }.get(status, status)
+            scope = f"远程({remote_login})" if (remote and remote_login) else ("远程" if remote else "本地")
+            meta_bits: list[str] = [scope, status_cn]
+            if exit_code is not None:
+                meta_bits.append(f"exit={exit_code}")
+            if isinstance(duration, (int, float)) and duration >= 0:
+                meta_bits.append(f"{float(duration):.1f}s")
+            summary = " ".join(meta_bits)
+
+            detail_lines: list[str] = []
+            if job_id:
+                detail_lines.append(f"- 任务 ID：`{job_id}`（{scope}）")
+            detail_lines.append(f"- 状态：{status_cn}" + (f"（exit={exit_code}）" if exit_code is not None else ""))
+            if isinstance(duration, (int, float)) and duration >= 0:
+                detail_lines.append(f"- 耗时：{float(duration):.1f}s")
+            if cmd_raw:
+                detail_lines.append(f"- 命令：\n```bash\n{cmd_raw[:1000]}\n```")
+            if log_path:
+                detail_lines.append(f"- 日志：`{log_path}`")
+            content = "\n".join(detail_lines) if detail_lines else (raw_text or summary)
+            out.append(
+                {
+                    "category": "job",
+                    "title": title,
+                    "summary": summary,
+                    "status": status,
+                    "content": content,
+                }
+            )
+            continue
+
+        if kind == "agent_wake":
+            label = str(payload.get("label") or "").strip()
+            wake_id = str(payload.get("wake_id") or "").strip()
+            body_lines: list[str] = []
+            for ln in raw_text.splitlines():
+                stripped = ln.strip()
+                if not stripped:
+                    continue
+                if stripped.startswith("[定时唤醒]"):
+                    continue
+                if wake_id and stripped == f"(wake_id={wake_id})":
+                    continue
+                body_lines.append(stripped)
+            body = "\n".join(body_lines).strip() or raw_text
+            title = _compact_one_line(label or "定时唤醒", 64)
+            summary = _compact_one_line(body_lines[0] if body_lines else body, 80)
+            detail_lines = [body] if body else []
+            if wake_id:
+                detail_lines.append(f"\n`wake_id={wake_id}`")
+            out.append(
+                {
+                    "category": "wake",
+                    "title": title,
+                    "summary": summary,
+                    "status": "finished",
+                    "content": "\n".join(detail_lines).strip() or title,
+                }
+            )
+            continue
+
+        if kind == "subagent":
+            agent_name = str(payload.get("agent") or payload.get("runner") or "子任务").strip()
+            sub_id = str(payload.get("subagent_id") or payload.get("thread_id") or "").strip()
+            status = str(payload.get("status") or "finished").strip().lower() or "finished"
+            preview = str(payload.get("summary") or "").strip()
+            first_line = preview or (raw_text.splitlines()[0].strip() if raw_text else "")
+            title = _compact_one_line(agent_name or sub_id or "子任务", 64)
+            summary = _compact_one_line(first_line or status, 80)
+            out.append(
+                {
+                    "category": "subagent",
+                    "title": title,
+                    "summary": summary,
+                    "status": status,
+                    "source_thread_id": sub_id,
+                    "content": raw_text or preview or title,
+                }
+            )
+            continue
+
+        # Fallback for p2p / other wakeable inbox items
+        sender = str(
+            payload.get("sender_session")
+            or payload.get("work_item_id")
+            or payload.get("job_name")
+            or kind
+        ).strip()
+        status = str(payload.get("status") or "finished").strip().lower() or "finished"
+        first_line = raw_text.splitlines()[0].strip() if raw_text else kind
+        out.append(
+            {
+                "category": "job",
+                "title": _compact_one_line(sender or "后台事件", 64),
+                "summary": _compact_one_line(first_line, 80),
+                "status": status,
+                "content": raw_text or first_line,
+            }
+        )
+    return out
+
+
 def format_inbox_preface(items: list[Any]) -> str:
     """Render pending inbox items as a system preface for prepare_turn."""
     if not items:

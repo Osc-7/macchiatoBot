@@ -838,6 +838,73 @@ export function apply(ctx) {
 						return;
 					}
 
+					if (req.method === "GET" && sub === "file-download") {
+						const probeRes = {
+							writeHead() {},
+							end() {},
+						};
+						if (!origAuthorizeIndex(req, probeRes)) {
+							sendJson(res, 401, { ok: false, error: "unauthorized" });
+							return;
+						}
+						const sessionId = String(url.searchParams.get("sessionId") || "").trim();
+						const filePath = String(url.searchParams.get("path") || "").trim();
+						if (!sessionId || !filePath) {
+							sendJson(res, 400, { ok: false, error: "缺少 sessionId 或 path" });
+							return;
+						}
+						try {
+							const mod = await import("./workspace-files.js");
+							const file = await mod.readWorkspaceFileBytes(sessionId, filePath);
+							const ext = file.fileName.includes(".") ? file.fileName.slice(file.fileName.lastIndexOf(".") + 1).toLowerCase() : "";
+							const mimeMap = {
+								pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+								ppt: "application/vnd.ms-powerpoint",
+								docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+								doc: "application/msword",
+								xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+								xls: "application/vnd.ms-excel",
+								pdf: "application/pdf",
+								png: "image/png",
+								jpg: "image/jpeg",
+								jpeg: "image/jpeg",
+								gif: "image/gif",
+								webp: "image/webp",
+								svg: "image/svg+xml",
+								zip: "application/zip",
+								gz: "application/gzip",
+								json: "application/json; charset=utf-8",
+								md: "text/markdown; charset=utf-8",
+								txt: "text/plain; charset=utf-8",
+								html: "text/html; charset=utf-8",
+								csv: "text/csv; charset=utf-8",
+							};
+							const contentType = mimeMap[ext] || "application/octet-stream";
+							const asciiFallback = file.fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "download.bin";
+							const encodedUtf8 = encodeURIComponent(file.fileName).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+							res.writeHead(200, {
+								"content-type": contentType,
+								"content-length": String(file.bytes.length),
+								"content-disposition": `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`,
+								"x-content-type-options": "nosniff",
+								"cache-control": "no-store",
+							});
+							res.end(file.bytes);
+						} catch (error) {
+							const code = String(error?.code || "");
+							const status =
+								code === "workspace-file/not-found"
+									? 404
+									: code === "workspace-file/forbidden"
+										? 403
+										: code === "workspace-file/too-large"
+											? 413
+											: 503;
+							sendJson(res, status, { ok: false, error: String(error?.message || error) });
+						}
+						return;
+					}
+
 					sendJson(res, 404, { ok: false, error: "not found" });
 				},
 			}),

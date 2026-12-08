@@ -58,6 +58,7 @@ class TurnBuffer:
         content_refs: list[dict[str, Any]] | None = None,
         *,
         inbox_wake: bool = False,
+        inbox_items: list[dict[str, Any]] | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "text": text,
@@ -65,7 +66,36 @@ class TurnBuffer:
         }
         if inbox_wake:
             payload["inbox_wake"] = True
+        if inbox_items:
+            payload["inbox_items"] = [dict(item) for item in inbox_items if isinstance(item, dict)]
         self._append("user_input", role="user", text=text, payload=payload)
+
+    def add_reply_attachment(self, attachment: dict[str, Any]) -> None:
+        """Persist lightweight user-facing reply attachment metadata (never inline base64)."""
+        if not isinstance(attachment, dict):
+            return
+        att_type = str(attachment.get("type") or "").strip().lower()
+        if att_type not in {"file", "image"}:
+            return
+        clean: dict[str, Any] = {"type": att_type}
+        for key in (
+            "workspace_path",
+            "path",
+            "url",
+            "file_name",
+            "name",
+            "mime_type",
+            "content_type",
+            "description",
+            "caption",
+        ):
+            val = attachment.get(key)
+            if isinstance(val, str) and val.strip():
+                clean[key] = val.strip()
+        if not any(k in clean for k in ("workspace_path", "path", "url")):
+            return
+        label = clean.get("file_name") or clean.get("workspace_path") or clean.get("path") or clean.get("url") or ""
+        self._append("reply_attachment", role=None, text=label, payload=clean)
 
     def add_assistant(
         self,

@@ -180,13 +180,25 @@ export function buildMirrorTurnEvents(
 				seqRange: Array.isArray(item?.seq_range) ? item.seq_range : [],
 				jobName: typeof item?.job_name === "string" ? item.job_name.trim() : "",
 				status: typeof item?.status === "string" ? item.status.trim().toLowerCase() : "",
+				attachmentType: typeof item?.attachment_type === "string" ? item.attachment_type.trim().toLowerCase() : "",
+				attachmentPath: typeof item?.path === "string" ? item.path.trim() : "",
+				attachmentUrl: typeof item?.url === "string" ? item.url.trim() : "",
+				fileName: typeof item?.file_name === "string" ? item.file_name.trim() : "",
+				description: typeof item?.description === "string" ? item.description.trim() : "",
 				text: String(item?.content ?? ""),
 				time: parseDaemonTimestampMs(item?.timestamp, defaultTimeMs),
 			};
 		})
-		.filter((item) => item.role && (item.text.trim().length > 0 || item.bullets.length > 0));
+		.filter(
+			(item) =>
+				item.role &&
+				(item.text.trim().length > 0 ||
+					item.bullets.length > 0 ||
+					(item.kind === "reply_attachment" && (item.attachmentPath || item.attachmentUrl))),
+		);
 
 	const isDigestKind = (item) => item.kind === "digest_card" || item.kind === "cron_result";
+	const isAttachmentKind = (item) => item.kind === "reply_attachment";
 
 	const groups = [];
 	for (let i = 0; i < filtered.length; i += 1) {
@@ -197,34 +209,58 @@ export function buildMirrorTurnEvents(
 		}
 		if (cur.role === "user") {
 			const assistants = [];
+			const attachments = [];
 			if (cur.turnId > 0) {
 				while (i + 1 < filtered.length) {
 					const next = filtered[i + 1];
-					if (next.role !== "assistant" || isDigestKind(next)) break;
+					if (isDigestKind(next) || next.role !== "assistant") break;
 					if (next.turnId > 0 && next.turnId !== cur.turnId) break;
-					assistants.push(next);
+					if (isAttachmentKind(next)) attachments.push(next);
+					else assistants.push(next);
 					i += 1;
-					if (next.turnId === 0) break;
+					if (next.turnId === 0 && !isAttachmentKind(next)) break;
 				}
 			} else {
+				while (i + 1 < filtered.length && isAttachmentKind(filtered[i + 1])) {
+					attachments.push(filtered[i + 1]);
+					i += 1;
+				}
 				const next = filtered[i + 1];
-				if (next && next.role === "assistant" && !isDigestKind(next)) {
+				if (next && next.role === "assistant" && !isDigestKind(next) && !isAttachmentKind(next)) {
 					assistants.push(next);
 					i += 1;
 				}
+				while (i + 1 < filtered.length && isAttachmentKind(filtered[i + 1])) {
+					attachments.push(filtered[i + 1]);
+					i += 1;
+				}
 			}
-			groups.push({ user: cur, assistants });
+			groups.push({ user: cur, assistants, attachments });
 		} else {
-			const assistants = [cur];
+			const assistants = [];
+			const attachments = [];
+			if (isAttachmentKind(cur)) attachments.push(cur);
+			else assistants.push(cur);
 			if (cur.turnId > 0) {
 				while (i + 1 < filtered.length) {
 					const next = filtered[i + 1];
-					if (next.role !== "assistant" || isDigestKind(next) || next.turnId !== cur.turnId) break;
+					if (isDigestKind(next) || next.role !== "assistant" || next.turnId !== cur.turnId) break;
+					if (isAttachmentKind(next)) attachments.push(next);
+					else assistants.push(next);
+					i += 1;
+				}
+			} else if (isAttachmentKind(cur)) {
+				while (i + 1 < filtered.length && isAttachmentKind(filtered[i + 1])) {
+					attachments.push(filtered[i + 1]);
+					i += 1;
+				}
+				const next = filtered[i + 1];
+				if (next && next.role === "assistant" && !isDigestKind(next) && !isAttachmentKind(next)) {
 					assistants.push(next);
 					i += 1;
 				}
 			}
-			groups.push({ user: null, assistants });
+			groups.push({ user: null, assistants, attachments });
 		}
 	}
 
@@ -284,8 +320,50 @@ export function buildMirrorTurnEvents(
 			});
 			continue;
 		}
-		const assistants = Array.isArray(group.assistants) ? group.assistants : [];
-		const startTs = mono(group.user?.time ?? assistants[0]?.time ?? defaultTimeMs);
+		const rawAssistants = Array.isArray(group.assistants) ? group.assistants : [];
+		const rawAttachments = Array.isArray(group.attachments) ? group.attachments : [];
+		const presentedFiles = [];
+		const seenPresented = new Set();
+		const urlFallbackLines = [];
+		for (const att of rawAttachments) {
+			const p = att.attachmentPath;
+			const u = att.attachmentUrl;
+			if (p && !/^https?:\/\//i.test(p)) {
+				if (seenPresented.has(p)) continue;
+				seenPresented.add(p);
+				const baseAt = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+				const base = baseAt === -1 ? p : p.slice(baseAt + 1);
+				let desc = att.description;
+				if (!desc && att.fileName && att.fileName !== base) desc = att.fileName;
+				presentedFiles.push(desc ? { path: p, description: desc } : { path: p });
+			} else if (u && /^https?:\/\//i.test(u)) {
+				const lbl = (att.fileName || u).replaceAll("\\", "\\\\").replaceAll("[", "\\[").replaceAll("]", "\\]");
+				urlFallbackLines.push(`- [${lbl}](${u})`);
+			}
+		}
+
+		const assistants = rawAssistants.map((a) => ({ ...a }));
+		if (urlFallbackLines.length > 0) {
+			const suffix = `**附件链接：**\n${urlFallbackLines.join("\n")}`;
+			if (assistants.length > 0) {
+				const last = assistants[assistants.length - 1];
+				last.text = last.text.trim() ? `${last.text}\n\n${suffix}` : suffix;
+			} else {
+				assistants.push({
+					role: "assistant",
+					text: suffix,
+					time: rawAttachments[0]?.time ?? defaultTimeMs,
+				});
+			}
+		} else if (presentedFiles.length > 0 && assistants.length === 0) {
+			assistants.push({
+				role: "assistant",
+				text: `已交付 ${presentedFiles.length} 个文件。`,
+				time: rawAttachments[0]?.time ?? defaultTimeMs,
+			});
+		}
+
+		const startTs = mono(group.user?.time ?? assistants[0]?.time ?? rawAttachments[0]?.time ?? defaultTimeMs);
 		events.push({
 			type: "turn/start",
 			seq: seq++,
@@ -334,6 +412,7 @@ export function buildMirrorTurnEvents(
 		for (let idx = 0; idx < assistants.length; idx += 1) {
 			const assistant = assistants[idx];
 			const step = idx + 1;
+			const isLastStep = idx === assistants.length - 1;
 			const stepStartTs = mono(idx === 0 ? (group.user?.time ?? assistant.time) : assistant.time);
 			events.push({
 				type: "step/start",
@@ -354,6 +433,20 @@ export function buildMirrorTurnEvents(
 						source: { kind: "user" },
 					},
 					surfaceOp: "append",
+				});
+			}
+			/* 必须在末条 closing assistant/message 之前落库，满足 ui-deliverables 的 file.seq < owner.seq。 */
+			if (isLastStep && presentedFiles.length > 0) {
+				const delivTs = mono(assistant.time);
+				events.push({
+					type: "deliverables/presented",
+					seq: seq++,
+					time: delivTs,
+					data: {
+						turn,
+						callId: `mbot-deliver-mirror-${turn}-${step}`,
+						files: presentedFiles,
+					},
 				});
 			}
 			const assistantTs = mono(assistant.time);

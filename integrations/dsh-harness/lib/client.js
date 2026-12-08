@@ -762,6 +762,142 @@ header[class*="_header"]:has(> [role="tablist"]) {
 	align-items: center;
 	gap: 8px;
 }
+/* ── 侧边栏图片预览：默认自适应容器完整展示，点击切换 1:1 原尺寸 ── */
+[data-image-preview] {
+	width: 100% !important;
+	height: 100% !important;
+	min-width: 0 !important;
+	min-height: 100% !important;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+}
+[data-image-preview] img {
+	max-width: 100% !important;
+	max-height: 100% !important;
+	width: auto !important;
+	height: auto !important;
+	object-fit: contain;
+	cursor: zoom-in;
+}
+[data-image-preview][data-mbot-zoom="actual"] {
+	width: max-content !important;
+	height: max-content !important;
+}
+[data-image-preview][data-mbot-zoom="actual"] img {
+	max-width: none !important;
+	max-height: none !important;
+	cursor: zoom-out;
+}
+/* ── 交付卡片：隐藏云端无头主机「无桌面」告警与置灰桌面下拉箭头，改放浏览器下载按钮 ── */
+div:has(> [data-presented-files-row="true"]) > span:not([data-presented-files-row]):first-child {
+	display: none !important;
+}
+[data-presented-file="true"] button[aria-haspopup="menu"][disabled],
+[data-presented-file="true"] div:has(> button[aria-haspopup="menu"][disabled]) {
+	display: none !important;
+}
+.mbot-deliv-dl {
+	position: relative;
+	z-index: 2;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 4px;
+	height: 28px;
+	padding: 0 9px;
+	margin-left: 6px;
+	border-radius: 6px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+	background: transparent;
+	color: var(--dsw-alias-label-secondary, inherit);
+	font-size: 12px;
+	font-weight: 500;
+	line-height: 1;
+	text-decoration: none;
+	white-space: nowrap;
+	cursor: pointer;
+	transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.mbot-deliv-dl:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+	color: var(--dsw-alias-label-primary, inherit);
+	border-color: var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.42));
+}
+/* ── 侧边栏非文本/Office 二进制文件信息卡 ── */
+.mbot-binary-wrap {
+	box-sizing: border-box;
+	width: 100%;
+	min-height: 100%;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	padding: 28px 20px;
+}
+.mbot-binary-card {
+	box-sizing: border-box;
+	width: 100%;
+	max-width: 380px;
+	padding: 24px 22px;
+	border-radius: 12px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
+	background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.06));
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	text-align: center;
+	gap: 10px;
+}
+.mbot-binary-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 3px 10px;
+	border-radius: 6px;
+	border: 0.5px solid var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.04em;
+}
+.mbot-binary-name {
+	margin: 2px 0 0;
+	font-size: 15px;
+	font-weight: 600;
+	color: var(--dsw-alias-label-primary, inherit);
+	word-break: break-all;
+}
+.mbot-binary-meta {
+	font-size: 12px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	word-break: break-all;
+}
+.mbot-binary-hint {
+	margin: 4px 0 6px;
+	font-size: 12.5px;
+	line-height: 1.55;
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-binary-btn {
+	appearance: none;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	height: 34px;
+	padding: 0 16px;
+	border-radius: 8px;
+	border: 0.5px solid var(--mbot-ws-border);
+	background: var(--mbot-ws-bg);
+	color: var(--mbot-ws-fg);
+	font: inherit;
+	font-size: 13px;
+	font-weight: 500;
+	cursor: pointer;
+	transition: filter 0.12s ease, opacity 0.12s ease;
+}
+.mbot-binary-btn:hover { filter: brightness(1.06); }
 .macchiato-mark { display: block; flex: none; }
 .macchiato-brand { display: inline-flex; align-items: center; color: inherit; }
 .macchiato-word {
@@ -1440,6 +1576,8 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			topic: { label: "话题结论" },
 			cron: { label: "定时任务" },
 			job: { label: "后台任务" },
+			wake: { label: "定时唤醒" },
+			subagent: { label: "子任务" },
 			email: { label: "邮件" },
 			space: { label: "群聊" },
 		};
@@ -1483,8 +1621,19 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			const status = String(meta.status || (node.outcome?.kind === "error" ? "failed" : "finished"))
 				.trim()
 				.toLowerCase();
-			const isError = node.outcome?.kind === "error" || (Boolean(status) && !["finished", "ok", "success", "completed", "archived", "updated"].includes(status));
-			const statusLabel = isError ? "失败" : status === "archived" ? "已归档" : status === "updated" ? "已更新" : "";
+			const isError = node.outcome?.kind === "error" || (Boolean(status) && !["finished", "ok", "success", "completed", "archived", "updated", "cancelled"].includes(status));
+			const statusLabel =
+				status === "timed_out"
+					? "超时"
+					: status === "cancelled"
+						? "已取消"
+						: isError
+							? "失败"
+							: status === "archived"
+								? "已归档"
+								: status === "updated"
+									? "已更新"
+									: "";
 			const sourceThreadId = String(meta.sourceThreadId || "").trim();
 			const sourceRef = String(meta.sourceRef || "").trim();
 			const time = Number(meta.time ?? node.time ?? 0) || 0;
@@ -1513,6 +1662,35 @@ header[class*="_header"]:has(> [role="tablist"]) {
 					children: [
 						jsxRuntime.jsx("circle", { cx: 8, cy: 8, r: 5.75, stroke: "currentColor", strokeWidth: 1.3 }),
 						jsxRuntime.jsx("path", { d: "M8 4.8V8.2L10.3 9.6", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" }),
+					],
+				});
+			}
+			if (category === "wake") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("circle", { cx: 8, cy: 8.6, r: 4.9, stroke: "currentColor", strokeWidth: 1.3 }),
+						jsxRuntime.jsx("path", { d: "M8 6V8.8L9.9 9.9M3.2 4.2L5 2.7M12.8 4.2L11 2.7", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" }),
+					],
+				});
+			}
+			if (category === "job") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("rect", { x: 2.2, y: 3, width: 11.6, height: 10, rx: 1.8, stroke: "currentColor", strokeWidth: 1.3 }),
+						jsxRuntime.jsx("path", { d: "M5 6.4L7.2 8.2L5 10M8.4 10H11", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round" }),
+					],
+				});
+			}
+			if (category === "subagent") {
+				return jsxRuntime.jsxs("svg", {
+					width: 13, height: 13, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+					children: [
+						jsxRuntime.jsx("circle", { cx: 4.5, cy: 4, r: 1.6, stroke: "currentColor", strokeWidth: 1.25 }),
+						jsxRuntime.jsx("circle", { cx: 11.5, cy: 4, r: 1.6, stroke: "currentColor", strokeWidth: 1.25 }),
+						jsxRuntime.jsx("circle", { cx: 8, cy: 12, r: 1.6, stroke: "currentColor", strokeWidth: 1.25 }),
+						jsxRuntime.jsx("path", { d: "M4.5 5.6V7.5C4.5 8.6 8 8.8 8 10.4M11.5 5.6V7.5C11.5 8.6 8 8.8 8 10.4", stroke: "currentColor", strokeWidth: 1.25, strokeLinecap: "round" }),
 					],
 				});
 			}
@@ -3547,6 +3725,329 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			);
 		}
 
+		const BINARY_PREVIEW_ID = "@lab/dsh-agent-mbot/binary";
+		const BINARY_PREVIEW_EXTENSIONS = [
+			"pptx", "ppt", "docx", "doc", "xlsx", "xls",
+			"key", "pages", "numbers",
+			"zip", "tar", "gz", "tgz", "7z", "rar",
+			"dmg", "pkg", "epub", "whl", "bin",
+		];
+		const FILE_ADDRESS_PREFIX = "dsh-resource://file/";
+
+		function parseSessionFileAddress(address) {
+			if (typeof address !== "string" || !address.startsWith(FILE_ADDRESS_PREFIX)) return null;
+			try {
+				const end = address.search(/[?#]/);
+				const [scope, ...rest] = address.slice(FILE_ADDRESS_PREFIX.length, end === -1 ? undefined : end).split("/");
+				if (scope === "session") {
+					const [id, ...segments] = rest;
+					if (!id || segments.length === 0) return null;
+					return {
+						sessionId: decodeURIComponent(id),
+						path: segments.map(decodeURIComponent).join("/"),
+					};
+				}
+			} catch {
+				return null;
+			}
+			return null;
+		}
+
+		function formatByteSize(bytes) {
+			const n = Number(bytes);
+			if (!Number.isFinite(n) || n < 0) return "";
+			if (n < 1024) return `${n} B`;
+			if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+			return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+		}
+
+		function buildFileDownloadUrl(sessionId, filePath) {
+			const sid = String(sessionId || "").trim();
+			const p = String(filePath || "").trim();
+			if (!sid || !p) return "";
+			const qs = new URLSearchParams({ sessionId: sid, path: p });
+			return `/mbot-auth/file-download?${qs.toString()}`;
+		}
+
+		/** 注册 Office / 压缩包等二进制文件的右侧边栏信息与下载视图，替代「是二进制文件」报错。 */
+		function installBinaryDocumentPreview(ctx) {
+			function BinaryFileBody({ resourceAddress, content }) {
+				const parsed = react.useMemo(() => parseSessionFileAddress(resourceAddress), [resourceAddress]);
+				const filePath = parsed?.path || "";
+				const fileName = mentionBasename(filePath) || "文件";
+				const dot = fileName.lastIndexOf(".");
+				const ext = dot > 0 && dot < fileName.length - 1 ? fileName.slice(dot + 1).toUpperCase() : "FILE";
+				const data = content?.kind === "bytes" ? content.data : undefined;
+				const sizeText = data ? formatByteSize(data.byteLength ?? data.length ?? 0) : "";
+
+				const onDownload = () => {
+					if (data && typeof Blob !== "undefined" && typeof URL !== "undefined") {
+						try {
+							const blob = new Blob([data], { type: "application/octet-stream" });
+							const blobUrl = URL.createObjectURL(blob);
+							const a = document.createElement("a");
+							a.href = blobUrl;
+							a.download = fileName;
+							document.body.appendChild(a);
+							a.click();
+							a.remove();
+							setTimeout(() => URL.revokeObjectURL(blobUrl), 5_000);
+							return;
+						} catch {
+							/* fall back to server route */
+						}
+					}
+					const dlUrl = buildFileDownloadUrl(parsed?.sessionId || "", filePath);
+					if (dlUrl) window.location.assign(dlUrl);
+				};
+
+				return jsxRuntime.jsx("div", {
+					className: "mbot-binary-wrap",
+					"data-mbot-binary-preview": true,
+					children: jsxRuntime.jsxs("div", {
+						className: "mbot-binary-card",
+						children: [
+							jsxRuntime.jsx("span", { className: "mbot-binary-badge", children: ext }),
+							jsxRuntime.jsx("div", { className: "mbot-binary-name", children: fileName }),
+							(sizeText || filePath) &&
+								jsxRuntime.jsx("div", {
+									className: "mbot-binary-meta",
+									children: [sizeText, filePath].filter(Boolean).join(" / "),
+								}),
+							jsxRuntime.jsx("p", {
+								className: "mbot-binary-hint",
+								children: `浏览器侧边栏暂不支持直接渲染 ${ext} 文件，请下载到本地打开查看。`,
+							}),
+							jsxRuntime.jsxs("button", {
+								type: "button",
+								className: "mbot-binary-btn",
+								onClick: onDownload,
+								children: [
+									jsxRuntime.jsx("svg", {
+										width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", "aria-hidden": true,
+										children: jsxRuntime.jsx("path", {
+											d: "M8 2.5V10.2M8 10.2L5 7.3M8 10.2L11 7.3M3 12.8H13",
+											stroke: "currentColor", strokeWidth: 1.4, strokeLinecap: "round", strokeLinejoin: "round",
+										}),
+									}),
+									jsxRuntime.jsx("span", { children: "下载到本地" }),
+								],
+							}),
+						],
+					}),
+				});
+			}
+
+			ctx.inject(["documentPreviews"], (inner) => {
+				try {
+					const previews = inner.get("documentPreviews");
+					if (!previews || typeof previews.register !== "function") return;
+					inner.effect(
+						() =>
+							previews.register({
+								id: BINARY_PREVIEW_ID,
+								extensions: BINARY_PREVIEW_EXTENSIONS,
+								priority: "external",
+								title: () => "文件",
+								loading: "bytes-complete",
+								wrap: false,
+							}),
+						"lab-mbot: binary document preview metadata",
+					);
+				} catch {
+					/* ignore */
+				}
+			});
+			ctx.effect(
+				() =>
+					ctx.slots.inject("sidebar.right.tab.document", () =>
+						ctx.slots.register(
+							{
+								name: "sidebar.right.tab.document",
+								key: BINARY_PREVIEW_ID,
+							},
+							BinaryFileBody,
+						),
+					),
+				"lab-mbot: binary document preview body",
+			);
+		}
+
+		/** 提取交付卡片 `PresentedFileCard` 绑定的精确工作区路径（优先 React fiber `file.path`，回退 `button[title]`）。 */
+		function resolvePresentedCardPath(card) {
+			if (!card || typeof card !== "object") return "";
+			try {
+				const keys = Object.keys(card);
+				const fiberKey = keys.find(
+					(k) => k.startsWith("__reactFiber$") || k.startsWith("__reactInternalInstance$"),
+				);
+				let cur = fiberKey ? card[fiberKey] : null;
+				for (let hops = 0; hops < 12 && cur; hops += 1) {
+					const p = cur.memoizedProps?.file?.path;
+					if (typeof p === "string" && p.trim()) return p.trim();
+					cur = cur.return;
+				}
+			} catch {
+				/* ignore */
+			}
+			const previewBtn = card.querySelector?.("button[title]");
+			const rawTitle = previewBtn?.getAttribute?.("title") || "";
+			return rawTitle.trim();
+		}
+
+		/**
+		 * 交付卡片下载按钮 + 图片预览点击缩放 + 同路径文件覆盖后自动重读：
+		 *   1. 给每张 `[data-presented-file="true"]` 注入浏览器下载按钮（走 `/mbot-auth/file-download`）；
+		 *   2. 点击 `[data-image-preview] img` 切换自适应 / 1:1 原尺寸；
+		 *   3. 记录当前会话已经打开过的侧栏预览 URL，再次点击同名交付卡片时主动触发一次刷新，
+		 *      避免远程文件被覆盖写后仍显示旧缓存图像。
+		 */
+		function installDeliverableAndPreviewPolish() {
+			if (typeof document === "undefined") return () => {};
+
+			const activeSessionId = () => {
+				try {
+					const m = (window.location?.pathname || "").match(/\/(session-[^/?#]+)/);
+					return m ? decodeURIComponent(m[1]) : "";
+				} catch {
+					return "";
+				}
+			};
+
+			const seenPreviewUrls = new Set();
+			let lastReloadAt = 0;
+
+			const recordVisiblePreviews = () => {
+				const nodes = document.querySelectorAll?.("[data-textpreview-url]");
+				if (!nodes) return;
+				for (const node of nodes) {
+					const u = node.getAttribute("data-textpreview-url");
+					if (u) seenPreviewUrls.add(u);
+				}
+			};
+
+			const syncPresentedCards = () => {
+				const sid = activeSessionId();
+				if (!sid) return;
+				const cards = document.querySelectorAll?.('[data-presented-file="true"]');
+				if (!cards || cards.length === 0) return;
+				for (const card of cards) {
+					const filePath = resolvePresentedCardPath(card);
+					if (!filePath) continue;
+					const dlUrl = buildFileDownloadUrl(sid, filePath);
+					if (!dlUrl) continue;
+					let dl = card.querySelector(":scope [data-mbot-deliv-dl='true']");
+					if (!dl) {
+						const buttons = card.querySelectorAll("button");
+						const openBtn = buttons.length > 1 ? buttons[1] : null;
+						const host = openBtn?.parentElement;
+						if (!host) continue;
+						dl = document.createElement("a");
+						dl.className = "mbot-deliv-dl";
+						dl.dataset.mbotDelivDl = "true";
+						dl.setAttribute("download", mentionBasename(filePath) || "download");
+						dl.setAttribute("title", `下载 ${mentionBasename(filePath) || filePath}`);
+						dl.setAttribute("aria-label", `下载 ${mentionBasename(filePath) || filePath}`);
+						dl.innerHTML =
+							'<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
+							'<path d="M8 2.5V10.2M8 10.2L5 7.3M8 10.2L11 7.3M3 12.8H13" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+							"</svg><span>下载</span>";
+						dl.addEventListener("click", (ev) => {
+							ev.stopPropagation();
+						});
+						host.appendChild(dl);
+					}
+					if (dl.getAttribute("href") !== dlUrl) {
+						dl.setAttribute("href", dlUrl);
+						dl.setAttribute("download", mentionBasename(filePath) || "download");
+					}
+				}
+			};
+
+			const onDocumentClick = (event) => {
+				const target = event?.target;
+				if (!target || typeof target.closest !== "function") return;
+
+				/* 1. 点击图片预览切换自适应 / 1:1 原尺寸 */
+				const imgWrap = target.closest("[data-image-preview]");
+				if (imgWrap && target.tagName === "IMG") {
+					if (imgWrap.getAttribute("data-mbot-zoom") === "actual") {
+						imgWrap.removeAttribute("data-mbot-zoom");
+					} else {
+						imgWrap.setAttribute("data-mbot-zoom", "actual");
+					}
+					return;
+				}
+
+				/* 2. 点击交付卡片打开文件时，若该文件标签页此前已打开过，触发一次重读 */
+				if (target.closest("[data-mbot-deliv-dl='true']")) return;
+				const card = target.closest('[data-presented-file="true"]');
+				if (!card) return;
+				const clickedPath = resolvePresentedCardPath(card);
+				if (!clickedPath) return;
+				const clickedBase = mentionBasename(clickedPath);
+				const wasSeenBefore = Array.from(seenPreviewUrls).some((u) => {
+					const parsed = parseSessionFileAddress(u);
+					if (!parsed) return false;
+					return parsed.path === clickedPath || (clickedBase && mentionBasename(parsed.path) === clickedBase);
+				});
+				const hasExistingTabChip = (() => {
+					const sidebar = document.querySelector("[data-sidebar-right-panel]");
+					if (!sidebar || !clickedBase) return false;
+					for (const el of sidebar.querySelectorAll("button, [role='tab']")) {
+						const txt = (el.textContent || "").trim();
+						if (txt === clickedBase || txt.startsWith(`${clickedBase}`)) return true;
+					}
+					return false;
+				})();
+				if (!wasSeenBefore && !hasExistingTabChip) return;
+				setTimeout(() => {
+					const now = Date.now();
+					if (now - lastReloadAt < 500) return;
+					const panel = document.querySelector("[data-textpreview-state='text']");
+					if (!panel) return;
+					const pathEl = panel.querySelector("[data-textpreview-path]");
+					const shownPath = (pathEl?.getAttribute("title") || "").trim();
+					const panelUrl = panel.getAttribute("data-textpreview-url") || "";
+					const parsed = parseSessionFileAddress(panelUrl);
+					const matches =
+						shownPath === clickedPath ||
+						parsed?.path === clickedPath ||
+						(clickedBase && (mentionBasename(shownPath) === clickedBase || mentionBasename(parsed?.path || "") === clickedBase));
+					if (!matches) return;
+					const reloadBtn = panel.querySelector('[data-textpreview-tool="reload"]');
+					if (reloadBtn && typeof reloadBtn.click === "function") {
+						lastReloadAt = now;
+						reloadBtn.click();
+					}
+				}, 120);
+			};
+
+			let scheduled = false;
+			const scheduleSync = () => {
+				if (scheduled) return;
+				scheduled = true;
+				const run = () => {
+					scheduled = false;
+					recordVisiblePreviews();
+					syncPresentedCards();
+				};
+				if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+				else setTimeout(run, 16);
+			};
+
+			scheduleSync();
+			const obs = typeof MutationObserver === "function" ? new MutationObserver(scheduleSync) : null;
+			if (obs && document.body) {
+				obs.observe(document.body, { childList: true, subtree: true });
+			}
+			document.addEventListener("click", onDocumentClick, true);
+			return () => {
+				obs?.disconnect();
+				document.removeEventListener("click", onDocumentClick, true);
+			};
+		}
+
 		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
@@ -3557,6 +4058,7 @@ header[class*="_header"]:has(> [role="tablist"]) {
 			installCommandViewCleanup(ctx);
 			installCompactToolCalls(ctx);
 			installChatFileMentions(ctx);
+			installBinaryDocumentPreview(ctx);
 			const wsStore = createWorkspaceTagStore(ctx);
 			notifyWorkspaceSwitched = () => wsStore.scheduleAfterSwitch();
 			ctx.effect(
@@ -3577,6 +4079,13 @@ header[class*="_header"]:has(> [role="tablist"]) {
 					return undefined;
 				}
 			}, "lab-mbot: workspace root header label");
+			ctx.effect(() => {
+				try {
+					return installDeliverableAndPreviewPolish();
+				} catch {
+					return undefined;
+				}
+			}, "lab-mbot: deliverable downloads, image zoom, and preview auto-reload");
 		}
 
 		exports._deriveMbotToolModel = deriveMbotToolModel;
@@ -3586,6 +4095,10 @@ header[class*="_header"]:has(> [role="tablist"]) {
 		exports._parseDigestCommandNode = parseDigestCommandNode;
 		exports._extractChannelBadgeFromId = extractChannelBadgeFromId;
 		exports._pickDefaultSessionId = pickMostRecentRealSession;
+		exports._parseSessionFileAddress = parseSessionFileAddress;
+		exports._formatByteSize = formatByteSize;
+		exports._buildFileDownloadUrl = buildFileDownloadUrl;
+		exports._BINARY_PREVIEW_EXTENSIONS = BINARY_PREVIEW_EXTENSIONS;
 
 		exports.apply = apply;
 		exports.inject = inject;

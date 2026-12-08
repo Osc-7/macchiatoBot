@@ -517,3 +517,178 @@ def test_agent_core_begin_thread_turn_propagates_inbox_wake_flag(
     assert len(ev2) == 1
     assert "inbox_wake" not in ev2[0].payload
     store.close()
+
+
+def test_inbox_wake_digest_cards_and_persisted_reply_attachments(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from agent_core.agent.agent import AgentCore
+    from agent_core.agent.media_helpers import mark_attachment_delivered
+    from agent_core.thread.context_builder import ContextBuilder
+    from agent_core.thread.models import ThreadCheckpoint, ThreadState, TurnInput
+    from agent_core.thread.turn_buffer import TurnBuffer
+    from agent_core.tools.base import ToolResult
+    from system.automation.auth.models import AuthContext
+    from system.automation.auth.store import AuthStore
+    from system.automation.endpoint import AgentEndpoint
+    from system.automation.thread_coordinator import ThreadCoordinator
+    from system.automation.thread_session import summarize_inbox_items_for_display
+    from system.automation.thread_titler import collect_title_messages
+    from system.automation.topic_digest_worker import collect_unsynced_topic_dialogue
+
+    # 1. summarize_inbox_items_for_display formats bash_job / agent_wake / subagent and skips topic_digest
+    cards = summarize_inbox_items_for_display(
+        [
+            SimpleNamespace(
+                kind="bash_job",
+                payload={
+                    "job_id": "job_d2c267182090",
+                    "status": "finished",
+                    "remote": True,
+                    "remote_login": "macbook",
+                    "exit_code": 0,
+                    "duration_seconds": 12.4,
+                    "command": "fc-list : family | grep -i pingfang",
+                    "log_path": "/tmp/job.log",
+                },
+            ),
+            SimpleNamespace(
+                kind="agent_wake",
+                payload={
+                    "wake_id": "wake-123",
+                    "label": "autocanvas-下课查签",
+                    "text": "[定时唤醒] autocanvas-下课查签\n检查 autocanvas status\n(wake_id=wake-123)",
+                },
+            ),
+            SimpleNamespace(
+                kind="topic_digest",
+                payload={"title": "应跳过", "summary": "非唤醒摘要"},
+            ),
+        ]
+    )
+    assert [c["category"] for c in cards] == ["job", "wake"]
+    assert cards[0]["title"] == "fc-list : family | grep -i pingfang"
+    assert "远程(macbook)" in cards[0]["summary"]
+    assert "exit=0" in cards[0]["summary"]
+    assert cards[1]["title"] == "autocanvas-下课查签"
+    assert cards[1]["summary"] == "检查 autocanvas status"
+    assert "[定时唤醒]" not in cards[1]["summary"]
+
+    # 2. Persist wake inbox_items + reply_attachment (even when already inline-delivered by Feishu!)
+    auth_store = AuthStore(str(tmp_path / "principals.db"))
+    mem_dir = tmp_path / "mem"
+    mem_dir.mkdir()
+    principal = auth_store.ensure_principal(
+        display_name="tester2",
+        memory_dir=str(mem_dir),
+        role="admin",
+    )
+    store = ThreadStore(str(mem_dir / "threads.db"), owner_ref=principal.principal_id)
+    ep = AgentEndpoint(
+        auth_store=auth_store,
+        coordinator=ThreadCoordinator(),
+        store_for=lambda _owner: store,
+        runner=AsyncMock(),
+    )
+    auth = AuthContext(
+        principal_id=principal.principal_id,
+        binding_id="b2",
+        owner_ref=principal.principal_id,
+        author_ref=principal.principal_id,
+        role="admin",
+        channel_id="dsh",
+        endpoint_id="d2",
+        memory_dir=str(mem_dir),
+    )
+    th = store.create_thread(title="主对话", kind="chat")
+
+    t1 = store.enqueue_turn(
+        th.thread_id,
+        TurnInput(text=INBOX_WAKE_CUE, metadata={"inbox_wake": True}),
+        kind="system",
+        channel_id="system",
+    )
+    b1 = store.start_turn(th.thread_id, t1.turn_id)
+
+    core = AgentCore.__new__(AgentCore)
+    core._thread_store = store
+    core._thread_id = th.thread_id
+    core._owner_ref = principal.principal_id
+    core._thread_content_refs = []
+    core._outgoing_attachments = []
+    core.begin_thread_turn(turn_id=t1.turn_id, base_seq=b1, channel_id="dsh", inbox_wake=True)
+    core._thread_inbox_display_items = cards
+    core._turn_buffer.add_user_input(
+        INBOX_WAKE_CUE,
+        inbox_wake=True,
+        inbox_items=cards,
+    )
+    # Simulate Feishu already inline-delivering a remote PPTX attachment (marked delivered + content_base64)
+    feishu_att = {
+        "type": "file",
+        "path": "/tmp/macchiato_remote_media_0/slides-abcdef1234.pptx",
+        "workspace_path": "/Users/osc7/Desktop/致远传承.pptx",
+        "file_name": "致远传承.pptx",
+        "content_base64": "AAAA",
+    }
+    mark_attachment_delivered(feishu_att)
+    core._collect_outgoing_attachment(
+        ToolResult(
+            success=True,
+            message="ok",
+            metadata={"outgoing_attachment": feishu_att},
+        )
+    )
+    # Feishu inline-delivered attachment should NOT duplicate into _outgoing_attachments,
+    # yet MUST still persist cleanly into TurnBuffer without content_base64!
+    assert core._outgoing_attachments == []
+    core._turn_buffer.add_assistant("查完字体，已重新生成 PPT。")
+    events_to_commit = core._turn_buffer.drain()
+    att_evs = [ev for ev in events_to_commit if ev.kind == "reply_attachment"]
+    assert len(att_evs) == 1
+    assert "content_base64" not in att_evs[0].payload
+    assert att_evs[0].payload["workspace_path"] == "/Users/osc7/Desktop/致远传承.pptx"
+
+    store.commit_turn(
+        th.thread_id,
+        t1.turn_id,
+        base_seq=b1,
+        events=events_to_commit,
+        checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=b1 + len(events_to_commit)),
+    )
+
+    # ContextBuilder ignores reply_attachment and keeps alternating user/assistant messages for LLM
+    loaded = store.load_state(th.thread_id)
+    llm_msgs = ContextBuilder().build(
+        ThreadState(
+            thread=loaded.thread,
+            checkpoint=ThreadCheckpoint(thread_id=th.thread_id, upto_seq=0),
+            tail_events=store.events_after(th.thread_id, 0),
+            pending_inbox=[],
+        )
+    )
+    assert [m["role"] for m in llm_msgs] == ["user", "assistant"]
+
+    # list_messages emits digest_card rows (job + wake), reply_attachment with workspace_path, and assistant reply
+    visible = ep.list_messages(auth, thread_id=th.thread_id, limit=20)
+    assert [(m["role"], m.get("kind"), m.get("category")) for m in visible] == [
+        ("assistant", "digest_card", "job"),
+        ("assistant", "digest_card", "wake"),
+        ("assistant", "reply_attachment", None),
+        ("assistant", None, None),
+    ]
+    assert visible[0]["title"] == "fc-list : family | grep -i pingfang"
+    assert visible[1]["title"] == "autocanvas-下课查签"
+    assert visible[2]["path"] == "/Users/osc7/Desktop/致远传承.pptx"
+    assert visible[2]["turn_id"] == t1.turn_id
+    assert visible[3]["content"] == "查完字体，已重新生成 PPT。"
+
+    # Title & digest collectors skip both internal wake prompts and reply_attachment rows
+    assert collect_title_messages(store, th.thread_id) == [("assistant", "查完字体，已重新生成 PPT。")]
+    pairs, _, u_cnt, a_cnt = collect_unsynced_topic_dialogue(store, th.thread_id)
+    assert u_cnt == 0 and a_cnt == 1
+    assert pairs == [("assistant", "查完字体，已重新生成 PPT。")]
+    store.close()

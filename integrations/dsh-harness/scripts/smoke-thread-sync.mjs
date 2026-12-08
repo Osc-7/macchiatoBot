@@ -440,6 +440,71 @@ try {
 	];
 	assert.deepEqual(filterAlreadyMirroredTail(incomingWithWake, existing).map((r) => r.seq), [32]);
 
+	/* 13. Mirrored background-job digest bar + persisted reply_attachment emits deliverables/presented before closing reply */
+	const wakeAndAttach = buildMirrorTurnEvents(
+		[
+			{
+				seq: 200,
+				turn_id: 212,
+				role: "assistant",
+				kind: "digest_card",
+				category: "job",
+				title: "fc-list : family | grep -i pingfang",
+				summary: "远程(macbook) 已完成 exit=0 1.2s",
+				status: "finished",
+				content: "- 任务 ID：`job_1`",
+				timestamp: "2026-12-08T11:36:35+00:00",
+			},
+			{
+				seq: 201,
+				turn_id: 212,
+				role: "assistant",
+				kind: "reply_attachment",
+				attachment_type: "file",
+				path: "/Users/osc7/Desktop/致远传承.pptx",
+				file_name: "致远传承.pptx",
+				timestamp: "2026-12-08T11:39:07+00:00",
+			},
+			{
+				seq: 202,
+				turn_id: 212,
+				role: "assistant",
+				content: "已更新 PPT 并附上最新版本。",
+				timestamp: "2026-12-08T11:39:10+00:00",
+			},
+		],
+		{ startSeq: 0, startTurn: 1 },
+	);
+	assert.equal(wakeAndAttach[0].type, "command/run");
+	assert.equal(wakeAndAttach[0].data.name, "mbot-digest");
+	assert.equal(JSON.parse(wakeAndAttach[0].data.args).category, "job");
+	assert.equal(wakeAndAttach.filter((e) => e.type === "user/message").length, 0);
+	const presentedEv = wakeAndAttach.find((e) => e.type === "deliverables/presented");
+	const closingAssistantEv = wakeAndAttach.find((e) => e.type === "assistant/message");
+	assert.ok(presentedEv && closingAssistantEv);
+	assert.ok(presentedEv.seq < closingAssistantEv.seq, "deliverables/presented must precede closing assistant/message");
+	assert.equal(presentedEv.data.turn, closingAssistantEv.data.turn);
+	assert.deepEqual(presentedEv.data.files, [{ path: "/Users/osc7/Desktop/致远传承.pptx" }]);
+
+	/* Attachment-only turn synthesizes a minimal closing assistant message so deliverables card renders */
+	const attachOnly = buildMirrorTurnEvents(
+		[
+			{
+				seq: 210,
+				turn_id: 213,
+				role: "assistant",
+				kind: "reply_attachment",
+				attachment_type: "image",
+				path: "/Users/osc7/.macchiato/scratch/iclr_submissions.png",
+				timestamp: "2026-12-08T11:40:00+00:00",
+			},
+		],
+		{ startSeq: 0, startTurn: 1 },
+	);
+	const aoDeliv = attachOnly.find((e) => e.type === "deliverables/presented");
+	const aoMsg = attachOnly.find((e) => e.type === "assistant/message");
+	assert.ok(aoDeliv && aoMsg && aoDeliv.seq < aoMsg.seq);
+
 	console.log("smoke-thread-sync: PASS");
 } finally {
 	rmSync(tempHome, { recursive: true, force: true });

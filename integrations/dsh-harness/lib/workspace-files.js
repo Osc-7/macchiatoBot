@@ -170,6 +170,33 @@ export async function describeWorkspaceTarget(sessionId, { refresh = false } = {
 	};
 }
 
+/** 供 `/mbot-auth/file-download` 读取本机隔离工作区或远程 worker 文件原始字节。 */
+export async function readWorkspaceFileBytes(sessionId, requestedPath, { maxBytes = 64 * 1024 * 1024 } = {}) {
+	const sid = String(sessionId ?? "").trim();
+	const rawPath = String(requestedPath ?? "").trim();
+	if (!sid || !rawPath) {
+		throw new RemoteError("workspace-file/not-found", "缺少会话或文件路径", {});
+	}
+	const workspace = await resolveWorkspaceTarget(sid);
+	if (!workspace) {
+		throw new RemoteError("workspace-file/unavailable", "工作区文件服务不可用", {});
+	}
+	const target = mapTargetPath(null, rawPath, workspace);
+	const res = await runScript(sid, workspace, buildReadAllScript(target, maxBytes), 90_000);
+	if (!res?.ok) throwForScriptError(res, rawPath, workspace, maxBytes);
+	const absolutePath = String(res.absolutePath || target);
+	const slashAt = Math.max(absolutePath.lastIndexOf("/"), absolutePath.lastIndexOf("\\"));
+	const fileName = slashAt === -1 ? absolutePath : absolutePath.slice(slashAt + 1);
+	const bytes = Buffer.from(String(res.data ?? ""), "base64");
+	return {
+		absolutePath,
+		fileName: fileName || "download.bin",
+		bytes,
+		size: Number(res.size) || bytes.length,
+		mtime: Number(res.mtime) || 0,
+	};
+}
+
 function assertWorkspaceAvailable(workspace) {
 	if (workspace.mode === "none") {
 		throw new RemoteError("workspace-file/unavailable", "请先发送一条消息创建会话后再浏览工作区文件", {});

@@ -372,17 +372,17 @@ class AttachImageToReplyTool(BaseTool):
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
             name="attach_image_to_reply",
-            description="""将一张图片随本轮回复一起发给用户。
+            description="""将一张图片随本轮回复一起交付给用户。
 
 当你要**向用户展示**某张图片时（例如截图、示意图、错误界面截图），使用本工具：
-- 提供本地图片路径（如 bash 命令或浏览器自动化保存的截图路径），或一张图片的 URL
-- 工具会将该图片登记为本轮回复的附件；回复发送时用户会在对话中看到这张图（飞书等会收到图片消息）
+- 提供当前工作区的图片路径（如 bash 命令或浏览器自动化保存的截图路径），或一张图片的 URL
+- 工具会将该图片登记为本轮回复的交付附件，由查看该对话的前端按自身能力展示或发送
 
 **重要**：用户说「发给我」「发图给我」「把截图/图发过来」「试一下发图」等，都是要求把图**发给用户看**，必须用本工具 attach_image_to_reply，不要用 attach_media。
 
 与 attach_media 的区别：
 - attach_media：把图片挂载为**下一轮你（LLM）的输入**，供你分析，用户看不到
-- attach_image_to_reply：把图片**发给用户看**，会随你的文字回复一起出现在对话里
+- attach_image_to_reply：把图片**发给用户看**，会随你的文字回复一起交付到对话里
 """,
             parameters=[
                 ToolParameter(
@@ -410,9 +410,9 @@ class AttachImageToReplyTool(BaseTool):
             ],
             usage_notes=[
                 "image_path 与 image_url 必须且只能提供一个。",
-                "本地路径会经解析后传给前端；飞书会话会在工具返回时立即尝试上传并发送，仅发送成功才返回 success。",
+                "支持当前本地或远程工作区路径；需要实时上传的渠道会在工具返回时立即发送，仅发送成功才返回 success。",
             ],
-            tags=["多模态", "回复", "图片", "飞书"],
+            tags=["多模态", "回复", "图片", "附件"],
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:
@@ -452,6 +452,7 @@ class AttachImageToReplyTool(BaseTool):
                 attachment = {
                     "type": "image",
                     "path": blob["path"],
+                    "workspace_path": str(image_path).strip(),
                     "content_type": blob["mime_type"],
                 }
                 if blob.get("file_name"):
@@ -511,11 +512,11 @@ class AttachFileToReplyTool(BaseTool):
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
             name="attach_file_to_reply",
-            description="""将一个文件随本轮回复一起发给用户。
+            description="""将一个文件随本轮回复一起交付给用户。
 
-当用户明确要“发文件/把文件给我”时，使用本工具：
-- 提供本地文件路径（推荐）或 http(s) 下载地址
-- 工具会将文件登记为本轮回复附件；前端（如飞书）会上传并发送文件消息
+当用户明确要“发文件/把文件给我”或需要交付生成的文档、图表、数据文件时，使用本工具：
+- 提供当前工作区文件路径（推荐）或 http(s) 下载地址
+- 工具会将文件登记为本轮回复的交付附件，由查看该对话的前端按自身能力呈现（如文件卡片、预览、下载或文件消息）
 """,
             parameters=[
                 ToolParameter(
@@ -552,10 +553,10 @@ class AttachFileToReplyTool(BaseTool):
             ],
             usage_notes=[
                 "file_path 与 file_url 必须且只能提供一个。",
-                "建议优先使用 file_path，避免远程下载失败导致发送失败。",
-                "飞书会话会在工具返回时立即尝试上传并发送，仅发送成功才返回 success。",
+                "建议优先使用 file_path，支持当前本地或远程工作区路径，避免远程下载失败。",
+                "需要实时上传的渠道会在工具返回时立即尝试发送，仅发送成功才返回 success。",
             ],
-            tags=["附件", "回复", "文件", "飞书"],
+            tags=["附件", "回复", "文件"],
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:
@@ -621,6 +622,7 @@ class AttachFileToReplyTool(BaseTool):
                     attachment = {
                         "type": "file",
                         "path": blob["path"],
+                        "workspace_path": str(file_path).strip(),
                         "mime_type": blob.get("mime_type")
                         or "application/octet-stream",
                         "file_name": file_name
@@ -630,6 +632,7 @@ class AttachFileToReplyTool(BaseTool):
                 else:
                     attachment = {
                         "type": "file",
+                        "workspace_path": str(file_path).strip(),
                         "content_base64": blob["content_base64"],
                         "mime_type": blob.get("mime_type")
                         or "application/octet-stream",

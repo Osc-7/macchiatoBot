@@ -1684,4 +1684,86 @@ for (const order of ["deliv-first", "lab-first"]) {
 	console.log("ok: failed tool error precedence, llm_retry trace & final error formatting");
 }
 
+/* ── 11. workspace_path preference, binary preview plugin registration, download URL & wake/job digest categories ── */
+{
+	/* partitionReplyAttachments prefers explicit workspace_path over remote cloud cache path */
+	const res = partitionReplyAttachments([
+		{
+			type: "file",
+			path: "/tmp/macchiato_remote_media_0/slides-0123456789.pptx",
+			workspace_path: "/Users/osc7/Desktop/致远传承.pptx",
+			file_name: "致远传承.pptx",
+		},
+	]);
+	assert.deepEqual(res.presented, [{ path: "/Users/osc7/Desktop/致远传承.pptx" }]);
+	assert.deepEqual(res.fallbackLines, []);
+
+	/* Client plugin registers binary document previewer (PPTX/DOCX/ZIP) and parses wake/job digest categories */
+	const previewDefs = [];
+	const docSlots = [];
+	const root = new Context();
+	root.provide("slots", {
+		inject: (_n, fn) => fn(),
+		register: (opts, comp) => {
+			docSlots.push({ opts, comp });
+			return () => {};
+		},
+	});
+	root.provide("sessions", { list: { getSnapshot: () => ({ current: "session-1", byId: {} }), subscribe: () => () => {} } });
+	root.provide("documentPreviews", {
+		register: (def) => {
+			previewDefs.push(def);
+			return () => {};
+		},
+	});
+	const plugin = loadClientPlugin();
+	const fork = root.plugin({ name: "@lab/dsh-agent-mbot", ...plugin });
+	await new Promise((r) => setTimeout(r, 20));
+
+	assert.ok(plugin._BINARY_PREVIEW_EXTENSIONS.includes("pptx"));
+	assert.equal(previewDefs.length, 1);
+	assert.equal(previewDefs[0].id, "@lab/dsh-agent-mbot/binary");
+	assert.equal(previewDefs[0].priority, "external");
+	assert.equal(previewDefs[0].loading, "bytes-complete");
+
+	const binSlot = docSlots.find(
+		(s) => s.opts?.name === "sidebar.right.tab.document" && s.opts?.key === "@lab/dsh-agent-mbot/binary",
+	);
+	assert.ok(binSlot);
+	const renderedBin = binSlot.comp({
+		resourceAddress: "dsh-resource://file/session/session-1/Users/osc7/Desktop/%E8%87%B4%E8%BF%9C%E4%BC%A0%E6%89%BF.pptx",
+		content: { kind: "bytes", data: new Uint8Array(2048) },
+	});
+	assert.equal(renderedBin.props["data-mbot-binary-preview"], true);
+
+	const parsedAddr = plugin._parseSessionFileAddress("dsh-resource://file/session/session-1/Users/osc7/Desktop/demo.pptx");
+	assert.equal(parsedAddr.sessionId, "session-1");
+	assert.equal(parsedAddr.path, "Users/osc7/Desktop/demo.pptx");
+	assert.equal(plugin._formatByteSize(512), "512 B");
+	assert.equal(plugin._formatByteSize(2048), "2.0 KB");
+	assert.equal(plugin._formatByteSize(2 * 1024 * 1024), "2.00 MB");
+	assert.equal(
+		plugin._buildFileDownloadUrl("session-1", "/Users/osc7/Desktop/slides.pptx"),
+		"/mbot-auth/file-download?sessionId=session-1&path=%2FUsers%2Fosc7%2FDesktop%2Fslides.pptx",
+	);
+
+	const wakeDigest = plugin._parseDigestCommandNode({
+		args: JSON.stringify({ category: "wake", title: "autocanvas-下课查签", summary: "检查状态", status: "finished" }),
+		outcome: { kind: "success", text: "检查状态" },
+	});
+	assert.equal(wakeDigest.badge, "定时唤醒");
+	assert.equal(wakeDigest.statusLabel, "");
+
+	const timedOutJob = plugin._parseDigestCommandNode({
+		args: JSON.stringify({ category: "job", title: "pytest", summary: "已超时", status: "timed_out" }),
+		outcome: { kind: "error", text: "timed out" },
+	});
+	assert.equal(timedOutJob.badge, "后台任务");
+	assert.equal(timedOutJob.statusLabel, "超时");
+	assert.equal(timedOutJob.isError, true);
+
+	await fork.dispose();
+	console.log("ok: binary previewer, download URLs, workspace_path & wake/job digest categories");
+}
+
 process.exit(0);

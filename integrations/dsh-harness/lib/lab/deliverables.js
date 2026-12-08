@@ -158,11 +158,14 @@ export function partitionReplyAttachments(
 		const kind = String(att.type || "file").trim() || "file";
 		const label = String(att.file_name || att.name || "").trim();
 		const explicitDesc = String(att.description || att.caption || "").trim();
+		const rawWorkspacePath = String(att.workspace_path || "").trim();
 		const rawPath = String(att.path || "").trim();
 		const rawUrl = String(att.url || "").trim();
 
 		let effectivePath = "";
-		if (rawPath && !HTTP_URL_RE.test(rawPath)) {
+		if (rawWorkspacePath && !HTTP_URL_RE.test(rawWorkspacePath)) {
+			effectivePath = rawWorkspacePath;
+		} else if (rawPath && !HTTP_URL_RE.test(rawPath)) {
 			if (isRemoteMediaCachePath(rawPath, customCacheDir)) {
 				effectivePath = claimRequestedPath(pool, { cachePath: rawPath, label });
 			} else {

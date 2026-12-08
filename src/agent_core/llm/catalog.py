@@ -261,7 +261,7 @@ class ModelCatalog:
 
 
 def catalog_watch_paths(config_path: Optional[Path] = None) -> List[Path]:
-    """模型目录涉及的磁盘文件：主配置 + provider_include 文件 + providers_dir 下全部 yaml。
+    """模型目录涉及的磁盘文件：主配置 + providers_dir 下全部 yaml。
 
     供 daemon watcher 计算 mtime 指纹；目录里新增/删除文件也会引起指纹变化。
     """
@@ -279,14 +279,6 @@ def catalog_watch_paths(config_path: Optional[Path] = None) -> List[Path]:
     llm_raw = raw.get("llm") if isinstance(raw, dict) else None
     if not isinstance(llm_raw, dict):
         return out
-
-    for rel in llm_raw.get("provider_include") or []:
-        rel_s = str(rel or "").strip()
-        if not rel_s:
-            continue
-        p = config_mod.resolve_llm_provider_file(rel_s, cfg_path)
-        if p is not None:
-            out.append(p)
 
     pd = str(llm_raw.get("providers_dir") or "").strip()
     if pd:

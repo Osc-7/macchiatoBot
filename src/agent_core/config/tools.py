@@ -8,23 +8,15 @@ from .base import StrictConfigModel
 
 
 class FileToolsConfig(StrictConfigModel):
-    """文件读写工具配置"""
+    """文件读写工具配置（read_file / write_file / modify_file）。"""
 
     enabled: bool = Field(
         default=True,
-        description="是否启用文件读写工具",
+        description="是否注册文件工具",
     )
-    allow_read: bool = Field(
-        default=True,
-        description="是否允许读取文件",
-    )
-    allow_write: bool = Field(
+    read_only: bool = Field(
         default=False,
-        description="是否允许写入/创建文件（需显式启用）",
-    )
-    allow_modify: bool = Field(
-        default=False,
-        description="是否允许修改/追加现有文件（需显式启用）",
+        description="只读模式：为 True 时 write_file / modify_file 拒绝执行（含 Canvas 下载落盘）",
     )
     base_dir: str = Field(
         default=".",
@@ -37,11 +29,7 @@ class CommandToolsConfig(StrictConfigModel):
 
     enabled: bool = Field(
         default=True,
-        description="是否启用 bash 工具",
-    )
-    allow_run: bool = Field(
-        default=True,
-        description="是否允许执行终端命令",
+        description="是否启用 bash 工具（持久化 Bash 会话）",
     )
     allow_run_for_subagent: bool = Field(
         default=False,
@@ -256,7 +244,9 @@ def _default_tool_templates() -> Dict[str, "ToolTemplateConfig"]:
                 "shuiyuan_get_categories",
                 "shuiyuan_get_category_topics",
                 "shuiyuan_post_retort",
+                "shuiyuan_post_reply",
                 "attach_image_to_reply",
+                "notify_owner",
             ],
         ),
         "cron": ToolTemplateConfig(
@@ -310,11 +300,30 @@ class ToolsConfig(StrictConfigModel):
             "modify_file",
             "extract_web_content",
             "attach_media",
+            "attach_image_to_reply",
+            "attach_file_to_reply",
             "memory_search",
             "memory_store",
             "memory_update",
             "list_scheduled_jobs",
             "delete_scheduled_job",
+            "schedule_wake",
+            "list_scheduled_wakes",
+            "cancel_scheduled_wake",
+            "create_subagent",
+            "create_parallel_subagents",
+            "list_agents",
+            "send_message_to_agent",
+            "reply_to_message",
+            "get_subagent_status",
+            "cancel_subagent",
+            "wait_subagent",
+            "wait_for_agent_message",
+            "goal_create",
+            "goal_update",
+            "goal_complete",
+            "goal_cancel",
+            "goal_list",
             "switch_workspace",
         ],
         description="默认模板在 exposure=pinned 时额外始终暴露给 LLM 的工具名列表",

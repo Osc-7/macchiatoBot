@@ -42,9 +42,6 @@ def _make_config(tmp_path: Path, *, isolated: bool = True) -> Config:
         llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test-key", model="test-model")}, active="default"),
         file_tools=FileToolsConfig(
             enabled=True,
-            allow_read=True,
-            allow_write=True,
-            allow_modify=True,
             base_dir=str(tmp_path),
         ),
         command_tools={

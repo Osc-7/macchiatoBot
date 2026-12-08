@@ -17,7 +17,7 @@ from agent_core.config import (
     LLMConfig,
     MCPConfig,
     MCPServerConfig,
-    MultimodalConfig,
+    MemoryConfig,
     PlanningConfig,
     PlanningWeightsConfig,
     ProviderEntry,
@@ -103,19 +103,33 @@ class TestConfigModels:
         with pytest.raises(ValidationError):
             TimeConfig(sleep_start="23:00")  # type: ignore[call-arg]
 
-    def test_feishu_and_shuiyuan_ipc_timeout_defaults(self):
-        assert FeishuConfig().automation_ipc_timeout_seconds == 1800.0
-        assert ShuiyuanConfig().automation_ipc_timeout_seconds == 1800.0
-
-    def test_multimodal_config_defaults(self):
-        mm = MultimodalConfig()
-        assert mm.enabled is False
+    def test_frontend_ipc_timeout_is_single_agent_field(self):
+        assert AgentConfig().frontend_ipc_timeout_seconds == 1800.0
         with pytest.raises(ValidationError):
-            MultimodalConfig(model="qwen-vl")  # type: ignore[call-arg]
+            FeishuConfig(automation_ipc_timeout_seconds=1)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            ShuiyuanConfig(automation_ipc_timeout_seconds=1)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            ShuiyuanConfig(user_api_key="k")  # type: ignore[call-arg]
+
+    def test_removed_top_level_and_legacy_fields_are_rejected(self):
+        with pytest.raises(ValidationError):
+            Config(llm=_llm(), multimodal={"enabled": True})  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            MemoryConfig(idle_timeout_minutes=30)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            MCPConfig(inject_builtin_schedule_mcp=True)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            LLMConfig(providers={"d": {"base_url": "x", "model": "m"}}, provider_include=["a.yaml"])  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            CommandToolsConfig(allow_run=True)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            FileToolsConfig(allow_write=True)  # type: ignore[call-arg]
+        with pytest.raises(ValidationError):
+            PlanningConfig(timezone="UTC")  # type: ignore[call-arg]
 
     def test_planning_config_defaults(self):
         planning = PlanningConfig()
-        assert planning.timezone == "Asia/Shanghai"
         assert planning.lookahead_days == 7
         assert planning.min_block_minutes == 30
         assert planning.working_hours == []
@@ -167,12 +181,10 @@ class TestConfigModels:
         assert cfg.llm.providers["default"].api_key == "test-key"
         assert cfg.time.timezone == "Asia/Shanghai"
         assert cfg.agent.max_iterations == 300
-        assert cfg.multimodal.enabled is False
         assert cfg.canvas.enabled is False
         assert cfg.file_tools.enabled is True
-        assert cfg.file_tools.allow_write is False
+        assert cfg.file_tools.read_only is False
         assert cfg.command_tools.enabled is True
-        assert cfg.command_tools.allow_run is True
         assert cfg.command_tools.agent_wake_inject_enabled is True
         assert cfg.mcp.enabled is False
         assert cfg.planning.working_hours == []
@@ -197,7 +209,6 @@ class TestConfigModels:
     def test_mcp_server_and_config(self):
         mcp = MCPConfig()
         assert mcp.enabled is False
-        assert mcp.inject_builtin_schedule_mcp is False
         assert mcp.call_timeout_seconds == 30
         assert mcp.servers == []
 
@@ -248,7 +259,6 @@ agent:
   turn_timeout_seconds: 1200
 
 planning:
-  timezone: "Asia/Shanghai"
   lookahead_days: 7
   min_block_minutes: 30
   working_hours:
@@ -435,33 +445,17 @@ llm:
         cfg = load_config(config_file)
         assert cfg.llm.providers["sjtu"].api_key == "env-sjtu-key"
 
-    def test_provider_include_merges_before_providers_dir(self, tmp_path):
-        (tmp_path / "inc.yaml").write_text(
-            "dup:\n  base_url: https://inc/v1\n  api_key: i\n  model: m-inc\n",
-            encoding="utf-8",
-        )
-        prov_dir = tmp_path / "prov.d"
-        prov_dir.mkdir()
-        (prov_dir / "01.yaml").write_text(
-            "dup:\n  base_url: https://dir/v1\n  api_key: d\n  model: m-dir\n",
-            encoding="utf-8",
-        )
-        main = tmp_path / "config.yaml"
-        main.write_text(
-            "llm:\n  provider_include:\n    - inc.yaml\n  providers_dir: prov.d\n",
-            encoding="utf-8",
-        )
-        cfg = load_config(main)
-        assert cfg.llm.providers["dup"].model == "m-dir"
-
     def test_provider_fragment_with_top_level_providers_key(self, tmp_path):
         (tmp_path / "wrap.yaml").write_text(
             "providers:\n  wrapped:\n    base_url: https://w/v1\n    api_key: w\n    model: mw\n",
             encoding="utf-8",
         )
         main = tmp_path / "config.yaml"
+        prov_dir = tmp_path / "prov.d"
+        prov_dir.mkdir()
+        (tmp_path / "wrap.yaml").rename(prov_dir / "wrap.yaml")
         main.write_text(
-            "llm:\n  provider_include:\n    - wrap.yaml\n",
+            "llm:\n  providers_dir: prov.d\n",
             encoding="utf-8",
         )
         cfg = load_config(main)

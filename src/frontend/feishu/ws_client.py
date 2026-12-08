@@ -333,7 +333,7 @@ async def _handle_im_message_event_async(data: Any) -> None:
                 session_id=session_id,
                 text=text,
                 socket_path=None,
-                timeout_seconds=feishu_cfg.automation_ipc_timeout_seconds,
+                timeout_seconds=cfg.agent.frontend_ipc_timeout_seconds,
                 feishu_chat_type=feishu_message.chat_type,
                 feishu_chat_id=feishu_message.chat_id,
                 feishu_open_id=feishu_sender.sender_id.open_id or "",
@@ -368,7 +368,7 @@ async def _handle_im_message_event_async(data: Any) -> None:
         metadata["content_refs"] = [r.to_dict() for r in merged_refs]
 
     ipc = FeishuIPCBridge(
-        ipc_timeout_seconds=feishu_cfg.automation_ipc_timeout_seconds,
+        ipc_timeout_seconds=cfg.agent.frontend_ipc_timeout_seconds,
     )
     try:
         result = await ipc.send_message(

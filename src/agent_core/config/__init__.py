@@ -25,7 +25,6 @@ from .llm import (
     CapabilitiesModel,
     LLMConfig,
     ModelPricingConfig,
-    MultimodalConfig,
     PricingTierConfig,
     ProviderEntry,
 )
@@ -38,7 +37,6 @@ from .loader import (
     load_llm_catalog_snapshot,
     persist_runtime_provider,
     reset_config,
-    resolve_llm_provider_file,
     resolve_llm_providers_dir,
     resolve_runtime_providers_path,
 )
@@ -68,7 +66,6 @@ __all__ = [
     "ModelPricingConfig",
     "ProviderEntry",
     "LLMConfig",
-    "MultimodalConfig",
     "CanvasIntegrationConfig",
     "SjtuJwConfig",
     "MCPServerConfig",
@@ -99,7 +96,6 @@ __all__ = [
     "Config",
     "RUNTIME_PROVIDERS_FILENAME",
     "expand_env_vars_in_providers",
-    "resolve_llm_provider_file",
     "resolve_llm_providers_dir",
     "find_config_file",
     "load_config",

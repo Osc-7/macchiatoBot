@@ -44,7 +44,6 @@ from system.automation import (
     AutomationIPCServer,
     AutomationScheduler,
     IPCServerPolicy,
-    SessionCutPolicy,
     UsageStatsDB,
     default_socket_path,
     set_usage_stats_db,
@@ -417,7 +416,7 @@ async def _consume_loop(
 
             if mode == "full":
                 # full 模式下对齐 cli/feishu 主对话的权限策略：
-                # - 是否允许 bash 命令由 config.command_tools.allow_run 决定
+                # - 是否允许 bash 命令由 config.command_tools.enabled 决定
                 # - 其余参数复用 agent 配置
                 cfg = get_config()
                 profile = CoreProfile.full_from_config(
@@ -929,7 +928,7 @@ async def _model_catalog_watch_loop(
 ) -> None:
     """daemon 后台 watcher：轮询模型目录文件 mtime，变化时重载 llm.providers 并同步到存活 Core。
 
-    只覆盖模型层（config.yaml 的 llm 段 + providers_dir + provider_include + _runtime.yaml）；
+    只覆盖模型层（config.yaml 的 llm 段 + providers_dir + _runtime.yaml）；
     其它 bootstrap 配置仍需重启。重载失败保留上一代目录。
     """
     from agent_core.llm.catalog import catalog_files_fingerprint, get_model_catalog
@@ -1065,10 +1064,6 @@ async def _main() -> None:
 
     gateway = AutomationCoreGateway(
         kernel_scheduler=scheduler_runtime,
-        policy=SessionCutPolicy(
-            idle_timeout_minutes=int(cfg.memory.idle_timeout_minutes or 30),
-            daily_cutoff_hour=4,
-        ),
         owner_id=owner_id,
         source=source,
     )

@@ -40,15 +40,11 @@ class ShuiyuanConfig(StrictConfigModel):
 
     enabled: bool = Field(
         default=False,
-        description="是否启用水源社区工具；需配置 user_api_key / user_api_keys 或环境变量 SHUIYUAN_USER_API_KEY",
-    )
-    user_api_key: Optional[str] = Field(
-        default=None,
-        description="水源社区 User-Api-Key，用于 API 认证；优先使用环境变量 SHUIYUAN_USER_API_KEY",
+        description="是否启用水源社区工具；需配置 user_api_keys（值可写 ${ENV_VAR} 引用 .env）",
     )
     user_api_keys: List[str] = Field(
         default_factory=list,
-        description="可选：多个水源社区 User-Api-Key；当某个 Key 触发日级限流时，自动切换到下一把 Key",
+        description="水源社区 User-Api-Key 列表（可只填一把）；某把 Key 触发日级限流时自动切换到下一把；值可写 ${ENV_VAR}",
     )
     site_url: str = Field(
         default="https://shuiyuan.sjtu.edu.cn",
@@ -77,14 +73,6 @@ class ShuiyuanConfig(StrictConfigModel):
     allowed_topic_ids: List[int] = Field(
         default_factory=list,
         description="仅在这些话题中响应 @。非空时使用 topic 监控模式（解析正文 @owner+trigger），不依赖 user_actions/notifications；为空时使用 user_actions+notifications 模式",
-    )
-    automation_ipc_timeout_seconds: float = Field(
-        default=1800.0,
-        gt=0,
-        description=(
-            "水源 connector 与 automation_daemon 之间 Unix socket 流式 IPC 的单次读超时（秒）。"
-            "每次等待下一行 JSON（含长工具执行期间无输出）不得超过此时长；与 llm.request_timeout_seconds（LLM HTTP）无关。"
-        ),
     )
 
 
@@ -122,14 +110,6 @@ class FeishuConfig(StrictConfigModel):
         default=10.0,
         gt=0,
         description="调用飞书开放平台 API 的默认超时时间（秒）。",
-    )
-    automation_ipc_timeout_seconds: float = Field(
-        default=1800.0,
-        gt=0,
-        description=(
-            "飞书网关/HTTP 回调与 automation_daemon 之间 Unix socket 流式 IPC 的单次读超时（秒）。"
-            "每次等待下一行 JSON（含长工具执行期间无输出）不得超过此时长；与 llm.request_timeout_seconds（LLM HTTP）无关。"
-        ),
     )
     automation_activity_enabled: bool = Field(
         default=False,

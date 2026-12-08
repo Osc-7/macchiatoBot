@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -13,7 +12,7 @@ from agent_core.interfaces import (
     AgentRunResult,
     InjectMessageCommand,
 )
-from system.automation import AutomationCoreGateway, SessionCutPolicy
+from system.automation import AutomationCoreGateway
 from system.kernel import CorePool
 
 
@@ -112,21 +111,6 @@ async def test_gateway_dispatches_run_turn_via_scheduler(tmp_path):
     scheduler.wait_result.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_gateway_expire_flow_calls_evict(tmp_path):
-    scheduler = _make_mock_scheduler()
-    gateway = _make_gateway(
-        tmp_path,
-        kernel_scheduler=scheduler,
-        policy=SessionCutPolicy(idle_timeout_minutes=0, daily_cutoff_hour=4),
-    )
-    changed = await gateway.expire_session_if_needed(reason="idle_timeout")
-
-    assert changed is True
-    scheduler.core_pool.evict.assert_awaited_once_with(
-        "thread:p_test:t_main", release_remote=True
-    )
-
 
 @pytest.mark.asyncio
 async def test_gateway_expire_session_calls_evict(tmp_path):
@@ -139,37 +123,6 @@ async def test_gateway_expire_session_calls_evict(tmp_path):
     )
 
 
-@pytest.mark.asyncio
-async def test_gateway_expired_session_not_repeated_until_activity(tmp_path):
-    scheduler = _make_mock_scheduler()
-    gateway = _make_gateway(
-        tmp_path,
-        kernel_scheduler=scheduler,
-        policy=SessionCutPolicy(idle_timeout_minutes=0, daily_cutoff_hour=4),
-    )
-    changed_1 = await gateway.expire_session_if_needed(reason="idle")
-    changed_2 = await gateway.expire_session_if_needed(reason="idle")
-    assert changed_1 is True
-    assert changed_2 is False
-
-    await gateway.mark_activity("thread:p_test:t_main")
-    changed_3 = await gateway.expire_session_if_needed(reason="idle")
-    assert changed_3 is True
-    await gateway.close()
-
-
-@pytest.mark.asyncio
-async def test_gateway_should_expire_uses_last_activity_timestamp(tmp_path):
-    scheduler = _make_mock_scheduler()
-    gateway = _make_gateway(
-        tmp_path,
-        kernel_scheduler=scheduler,
-        policy=SessionCutPolicy(idle_timeout_minutes=30, daily_cutoff_hour=4),
-    )
-    gateway._last_activity["thread:p_test:t_stale"] = datetime.now() - timedelta(minutes=120)
-    assert await gateway.should_expire_session("thread:p_test:t_stale") is True
-    assert await gateway.should_expire_session("thread:p_test:t_unknown") is False
-    await gateway.close()
 
 
 @pytest.mark.asyncio

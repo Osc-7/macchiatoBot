@@ -198,18 +198,10 @@ class LLMConfig(StrictConfigModel):
             "覆盖全局 llm.active。"
         ),
     )
-    provider_include: List[str] = Field(
-        default_factory=list,
-        description=(
-            "YAML 路径列表（相对主配置文件目录）。每个文件为 "
-            "`provider 名 -> ProviderEntry` 或顶层 `providers:`。"
-            "按顺序合并进 llm.providers，先于 providers_dir 合并，同名以后者为准。"
-        ),
-    )
     providers_dir: Optional[str] = Field(
         default=None,
         description=(
-            "目录路径（解析规则同 provider_include）；合并目录内全部 *.yaml / *.yml"
+            "目录路径（相对主配置文件目录或绝对路径）；合并目录内全部 *.yaml / *.yml"
             "（按文件名排序），同名 provider 以后加载的文件为准。"
         ),
     )
@@ -217,7 +209,7 @@ class LLMConfig(StrictConfigModel):
         default=30.0,
         ge=0,
         description=(
-            "daemon 轮询模型目录文件（config.yaml / providers_dir / provider_include / _runtime.yaml）"
+            "daemon 轮询模型目录文件（config.yaml / providers_dir / _runtime.yaml）"
             "mtime 的间隔（秒）；变化时自动重载 llm.providers 并同步到存活 Core。0 关闭。"
         ),
     )
@@ -228,17 +220,3 @@ class LLMConfig(StrictConfigModel):
             raise ValueError("LLMConfig 必须提供非空的 providers 映射。")
         return self
 
-
-class MultimodalConfig(StrictConfigModel):
-    """多模态（识图）配置。
-
-    现在推荐的用法是：
-    - 使用 attach_media 工具声明需要在下一轮对话中附带的图片/视频
-    - 由运行时在下一次 LLM 调用前，将这些媒体编码为多模态 messages 的一部分，
-      让当前主模型在同一条推理链中同时理解文字与图像/视频内容。
-    """
-
-    enabled: bool = Field(
-        default=False,
-        description="是否启用多模态识图工具",
-    )

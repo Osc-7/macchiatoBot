@@ -8,7 +8,7 @@ from .automation import AutomationConfig, PlanningConfig, TimeConfig
 from .base import StrictConfigModel
 from .channels import FeishuConfig, ShuiyuanConfig
 from .integrations import CanvasIntegrationConfig, MCPConfig, SjtuJwConfig
-from .llm import LLMConfig, MultimodalConfig
+from .llm import LLMConfig
 from .memory import MemoryConfig
 from .tools import CommandToolsConfig, FileToolsConfig, SkillsConfig, ToolsConfig
 
@@ -80,6 +80,14 @@ class AgentConfig(StrictConfigModel):
         default=3600.0,
         ge=0,
         description="单轮 turn IPC 执行超时（秒）；<= 0 表示不设超时。",
+    )
+    frontend_ipc_timeout_seconds: float = Field(
+        default=1800.0,
+        gt=0,
+        description=(
+            "飞书网关 / 水源 connector 与 automation daemon 之间 Unix socket 流式 IPC 的单次读超时（秒）。"
+            "每次等待下一行 JSON（含长工具执行期间无输出）不得超过此时长；与 llm.request_timeout_seconds 无关。"
+        ),
     )
 
 
@@ -269,10 +277,6 @@ class Config(StrictConfigModel):
         description="运行时错误上报与兜底回复配置",
     )
     llm: LLMConfig
-    multimodal: MultimodalConfig = Field(
-        default_factory=MultimodalConfig,
-        description="多模态识图配置",
-    )
     canvas: CanvasIntegrationConfig = Field(
         default_factory=CanvasIntegrationConfig,
         description="Canvas 集成配置",

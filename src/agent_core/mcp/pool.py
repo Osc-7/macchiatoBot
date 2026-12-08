@@ -5,8 +5,7 @@
 分桶键为 transport + command + args + cwd + env（见 mcp_pool_identity_key），
 因此在 yaml 里新增任意 stdio MCP（npx、uvx、自定义命令等），只要配置相同即自动共用一套进程。
 
-本地 schedule_tools（mcp_server.py）不参与池化；内置日程能力由 Agent 进程内 ToolRegistry 提供，
-无需为每个 AgentCore 再起 mcp_server.py（参见 MCPConfig.inject_builtin_schedule_mcp）。
+内置日程能力由 Agent 进程内 ToolRegistry 提供；根目录 mcp_server.py 仅供 Claude Desktop 等外部 MCP 宿主单独使用。
 """
 
 from __future__ import annotations

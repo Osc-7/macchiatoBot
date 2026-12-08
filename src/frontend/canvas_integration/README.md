@@ -22,9 +22,6 @@
 ```bash
 export CANVAS_API_KEY="你的 API Key"
 export CANVAS_BASE_URL="https://sjtu.instructure.com/api/v1"
-export CANVAS_SYNC_ENABLED="true"
-export CANVAS_SYNC_INTERVAL_HOURS="6"
-export CANVAS_DEFAULT_DAYS_AHEAD="60"
 ```
 
 ### 2. 基本使用
@@ -106,9 +103,6 @@ config = CanvasConfig.from_env()
 **属性：**
 - `api_key`: Canvas API 密钥
 - `base_url`: API 基础 URL
-- `sync_enabled`: 是否启用同步
-- `sync_interval_hours`: 同步间隔（小时）
-- `default_days_ahead`: 默认同步未来多少天
 
 ### CanvasClient
 

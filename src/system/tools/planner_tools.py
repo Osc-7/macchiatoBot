@@ -311,6 +311,7 @@ class PlanTasksTool(BaseTool):
         event_repository: Optional[EventRepository] = None,
         task_repository: Optional[TaskRepository] = None,
         planning_config: Optional[PlanningConfig] = None,
+        timezone: str = "Asia/Shanghai",
         sleep_start_hour: int = 23,
         sleep_start_minute: int = 0,
         sleep_end_hour: int = 8,
@@ -319,6 +320,7 @@ class PlanTasksTool(BaseTool):
         self._event_repository = event_repository or EventRepository()
         self._task_repository = task_repository or TaskRepository()
         self._planning_config = planning_config or PlanningConfig()
+        self._timezone = timezone
         # 兼容旧构造参数（一期不使用睡眠窗口作为主规划约束）
         self._sleep_start_hour = sleep_start_hour
         self._sleep_start_minute = sleep_start_minute
@@ -520,7 +522,7 @@ Planner 会：
                 )
             ]
 
-        engine = PlannerEngine(self._planning_config)
+        engine = PlannerEngine(self._planning_config, timezone=self._timezone)
         plan_result = engine.plan(
             tasks=tasks_to_plan,
             events=events,

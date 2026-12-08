@@ -39,18 +39,14 @@ from agent_core.tools.base import ToolDefinition
 
 
 def _make_config(
-    allow_read: bool = True,
-    allow_write: bool = False,
-    allow_modify: bool = False,
+    read_only: bool = False,
     base_dir: str = ".",
 ) -> Config:
     return Config(
         llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         file_tools=FileToolsConfig(
             enabled=True,
-            allow_read=allow_read,
-            allow_write=allow_write,
-            allow_modify=allow_modify,
+            read_only=read_only,
             base_dir=base_dir,
         ),
         command_tools=CommandToolsConfig(
@@ -64,9 +60,7 @@ def _make_workspace_sandbox_config(
     tmp_path,
     *,
     source: str = "cli",
-    allow_read: bool = True,
-    allow_write: bool = True,
-    allow_modify: bool = True,
+    read_only: bool = False,
 ) -> Config:
     """通用工作区沙箱：相对路径落在 data/workspace/{frontend}/{user}/。"""
     ws_parent = tmp_path / "workspace_parent"
@@ -76,9 +70,7 @@ def _make_workspace_sandbox_config(
         memory=MemoryConfig(memory_base_dir=str(mem_base)),
         file_tools=FileToolsConfig(
             enabled=True,
-            allow_read=allow_read,
-            allow_write=allow_write,
-            allow_modify=allow_modify,
+            read_only=read_only,
             base_dir=str(tmp_path),
         ),
         command_tools=CommandToolsConfig(
@@ -144,7 +136,7 @@ class TestReadFileTool:
     @pytest.mark.asyncio
     async def test_read_file_success(self, tmp_path):
         (tmp_path / "hello.txt").write_text("hello world", encoding="utf-8")
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="hello.txt")
         assert result.success
@@ -185,7 +177,6 @@ class TestReadFileTool:
             memory=MemoryConfig(memory_base_dir=str(pr / "data" / "memory")),
             file_tools=FileToolsConfig(
                 enabled=True,
-                allow_read=True,
                 base_dir=str(pr),
             ),
             command_tools=CommandToolsConfig(
@@ -216,7 +207,6 @@ class TestReadFileTool:
             memory=MemoryConfig(memory_base_dir=str(tmp_path / "legacy-memory")),
             file_tools=FileToolsConfig(
                 enabled=True,
-                allow_read=True,
                 base_dir=str(tmp_path),
             ),
             command_tools=CommandToolsConfig(
@@ -340,9 +330,6 @@ class TestReadFileTool:
             memory=MemoryConfig(memory_base_dir=str(tmp_path / "memory_parent")),
             file_tools=FileToolsConfig(
                 enabled=True,
-                allow_read=True,
-                allow_write=True,
-                allow_modify=True,
                 base_dir=str(tmp_path),
             ),
             command_tools=CommandToolsConfig(
@@ -368,21 +355,11 @@ class TestReadFileTool:
 
     @pytest.mark.asyncio
     async def test_read_file_not_found(self, tmp_path):
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="nonexistent.txt")
         assert not result.success
         assert result.error == "FILE_NOT_FOUND"
-
-    @pytest.mark.asyncio
-    async def test_read_file_permission_denied(self, tmp_path):
-        (tmp_path / "f.txt").write_text("x", encoding="utf-8")
-        config = _make_config(allow_read=False, base_dir=str(tmp_path))
-        tool = ReadFileTool(config=config)
-        result = await tool.execute(path="f.txt")
-        assert not result.success
-        assert result.error == "PERMISSION_DENIED"
-        assert "allow_read" in result.message
 
     @pytest.mark.asyncio
     async def test_read_file_allow_absolute_path(self, tmp_path):
@@ -390,7 +367,7 @@ class TestReadFileTool:
         external = tmp_path.parent / "external_read_test.txt"
         external.write_text("external content", encoding="utf-8")
         try:
-            config = _make_config(allow_read=True, base_dir=str(tmp_path))
+            config = _make_config(base_dir=str(tmp_path))
             tool = ReadFileTool(config=config)
             result = await tool.execute(path=str(external))
             assert result.success
@@ -411,7 +388,7 @@ class TestReadFileTool:
         (tmp_path / "multi.txt").write_text(
             "line1\nline2\nline3\nline4\n", encoding="utf-8"
         )
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="multi.txt", max_lines=2)
         assert result.success
@@ -425,7 +402,7 @@ class TestReadFileTool:
     @pytest.mark.asyncio
     async def test_read_file_with_start_line_and_max_lines(self, tmp_path):
         (tmp_path / "multi.txt").write_text("a\nb\nc\nd\n", encoding="utf-8")
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="multi.txt", start_line=2, max_lines=2)
         assert result.success
@@ -438,7 +415,7 @@ class TestReadFileTool:
     @pytest.mark.asyncio
     async def test_read_file_with_start_line_past_end_returns_empty(self, tmp_path):
         (tmp_path / "multi.txt").write_text("x\ny\n", encoding="utf-8")
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="multi.txt", start_line=10)
         assert result.success
@@ -450,7 +427,7 @@ class TestReadFileTool:
     @pytest.mark.asyncio
     async def test_read_file_invalid_start_line(self, tmp_path):
         (tmp_path / "f.txt").write_text("x", encoding="utf-8")
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="f.txt", start_line=0)
         assert not result.success
@@ -459,7 +436,7 @@ class TestReadFileTool:
     @pytest.mark.asyncio
     async def test_read_file_invalid_max_lines(self, tmp_path):
         (tmp_path / "f.txt").write_text("x", encoding="utf-8")
-        config = _make_config(allow_read=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ReadFileTool(config=config)
         result = await tool.execute(path="f.txt", max_lines=0)
         assert not result.success
@@ -482,7 +459,7 @@ class TestWriteFileTool:
 
     @pytest.mark.asyncio
     async def test_write_file_success(self, tmp_path):
-        config = _make_config(allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = WriteFileTool(config=config)
         result = await tool.execute(path="new.txt", content="new content")
         assert result.success
@@ -491,7 +468,7 @@ class TestWriteFileTool:
     @pytest.mark.asyncio
     async def test_write_file_overwrite(self, tmp_path):
         (tmp_path / "existing.txt").write_text("old", encoding="utf-8")
-        config = _make_config(allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = WriteFileTool(config=config)
         result = await tool.execute(path="existing.txt", content="new")
         assert result.success
@@ -499,17 +476,17 @@ class TestWriteFileTool:
 
     @pytest.mark.asyncio
     async def test_write_file_permission_denied(self, tmp_path):
-        config = _make_config(allow_write=False, base_dir=str(tmp_path))
+        config = _make_config(read_only=True, base_dir=str(tmp_path))
         tool = WriteFileTool(config=config)
         result = await tool.execute(path="x.txt", content="x")
         assert not result.success
         assert result.error == "PERMISSION_DENIED"
-        assert "allow_write" in result.message
+        assert "read_only" in result.message
 
     @pytest.mark.asyncio
     async def test_write_file_permission_provider_denied(self, tmp_path):
         provider = AsyncMock(return_value=False)
-        config = _make_config(allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = WriteFileTool(config=config, permission_provider=provider)
         result = await tool.execute(path="x.txt", content="x")
         assert not result.success
@@ -522,7 +499,7 @@ class TestWriteFileTool:
     @pytest.mark.asyncio
     async def test_write_file_permission_provider_allowed(self, tmp_path):
         provider = AsyncMock(return_value=True)
-        config = _make_config(allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = WriteFileTool(config=config, permission_provider=provider)
         result = await tool.execute(path="ok.txt", content="ok")
         assert result.success
@@ -532,7 +509,7 @@ class TestWriteFileTool:
     @pytest.mark.asyncio
     async def test_write_file_sub_mode_denied(self, tmp_path):
         """sub 模式下统一禁止 write_file。"""
-        config = _make_config(allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = WriteFileTool(config=config)
         result = await tool.execute(
             path="x.txt",
@@ -548,7 +525,7 @@ class TestWriteFileTool:
     async def test_write_file_workspace_ok(self, tmp_path):
         """开启工作区隔离时，可写入当前 frontend/user 工作区。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_write=True
+            tmp_path, source="feishu"
         )
         tool = WriteFileTool(config=config)
         result = await tool.execute(
@@ -564,7 +541,7 @@ class TestWriteFileTool:
     async def test_write_file_tilde_is_user_cell_root_like_bash(self, tmp_path):
         """隔离模式下 ``~/.agents/...`` 与 bash 一致，落在用户单元格根下（无 .sandbox_home 嵌套）。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_write=True
+            tmp_path, source="feishu"
         )
         tool = WriteFileTool(config=config)
         result = await tool.execute(
@@ -592,7 +569,7 @@ class TestWriteFileTool:
     ):
         """工作区外路径经审批后同一次 write_file 调用完成写入。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_write=True
+            tmp_path, source="feishu"
         )
         tool = WriteFileTool(config=config)
         outside = tmp_path / "approved.txt"
@@ -615,7 +592,7 @@ class TestWriteFileTool:
     async def test_write_file_tmp_dir_allowed(self, tmp_path):
         """允许写入 frontend/user 专属临时目录。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_write=True
+            tmp_path, source="feishu"
         )
         tool = WriteFileTool(config=config)
         temp_file = str(tmp_macchiato_base_dir() / "feishu" / "wbzd" / "script.py")
@@ -634,7 +611,7 @@ class TestWriteFileTool:
     async def test_write_file_remote_data_includes_workspace_and_resolved_path(
         self, monkeypatch
     ):
-        config = _make_config(allow_write=True, base_dir=".")
+        config = _make_config(base_dir=".")
         tool = WriteFileTool(config=config)
         activate_remote_workspace(
             session_id="feishu:u_remote",
@@ -666,7 +643,7 @@ class TestWriteFileTool:
     async def test_write_file_remote_absolute_path_keeps_host_absolute(
         self, monkeypatch
     ):
-        config = _make_config(allow_write=True, base_dir=".")
+        config = _make_config(base_dir=".")
         tool = WriteFileTool(config=config)
         activate_remote_workspace(
             session_id="feishu:u_remote_abs",
@@ -698,7 +675,7 @@ class TestWriteFileTool:
     async def test_write_file_remote_working_directory_applies_to_relative_path(
         self, monkeypatch
     ):
-        config = _make_config(allow_write=True, base_dir=".")
+        config = _make_config(base_dir=".")
         tool = WriteFileTool(config=config)
         activate_remote_workspace(
             session_id="feishu:u_remote_wd",
@@ -733,7 +710,7 @@ class TestWriteFileTool:
     async def test_write_file_local_working_directory_applies_to_relative_path(
         self, tmp_path
     ):
-        config = _make_config(allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = WriteFileTool(config=config)
         wd = tmp_path / "subdir"
         result = await tool.execute(
@@ -766,7 +743,7 @@ class TestModifyFileTool:
     async def test_modify_file_sub_mode_denied(self, tmp_path):
         """sub 模式下统一禁止 modify_file。"""
         (tmp_path / "f.txt").write_text("old", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(
             path="f.txt",
@@ -784,7 +761,7 @@ class TestModifyFileTool:
     async def test_modify_file_workspace_ok(self, tmp_path):
         """开启工作区隔离时，可修改当前 frontend/user 工作区内文件。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_modify=True
+            tmp_path, source="feishu"
         )
         ws_file = tmp_path / "workspace_parent" / "feishu" / "u2" / "app.py"
         ws_file.parent.mkdir(parents=True)
@@ -806,7 +783,7 @@ class TestModifyFileTool:
     ):
         """工作区外路径经审批后同一次 modify_file 调用完成修改。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_modify=True
+            tmp_path, source="feishu"
         )
         outside = tmp_path / "outside.py"
         outside.write_text("old", encoding="utf-8")
@@ -832,7 +809,7 @@ class TestModifyFileTool:
     async def test_modify_file_tmp_dir_allowed(self, tmp_path):
         """允许修改 frontend/user 专属临时目录内文件。"""
         config = _make_workspace_sandbox_config(
-            tmp_path, source="feishu", allow_modify=True
+            tmp_path, source="feishu"
         )
         temp_file = tmp_macchiato_base_dir() / "feishu" / "u2" / "app.py"
         temp_file.parent.mkdir(parents=True, exist_ok=True)
@@ -854,7 +831,7 @@ class TestModifyFileTool:
     @pytest.mark.asyncio
     async def test_modify_file_search_replace_exact_success(self, tmp_path):
         (tmp_path / "app.py").write_text("def foo():\n    pass\n", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(
             path="app.py",
@@ -868,7 +845,7 @@ class TestModifyFileTool:
     @pytest.mark.asyncio
     async def test_modify_file_search_replace_line_trimmed_fallback(self, tmp_path):
         (tmp_path / "f.py").write_text("def bar():  \n    x = 1  \n", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(
             path="f.py",
@@ -882,7 +859,7 @@ class TestModifyFileTool:
     @pytest.mark.asyncio
     async def test_modify_file_search_replace_failure_suggests_fallback(self, tmp_path):
         (tmp_path / "f.txt").write_text("actual content", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(
             path="f.txt",
@@ -897,7 +874,7 @@ class TestModifyFileTool:
     @pytest.mark.asyncio
     async def test_modify_file_append_success(self, tmp_path):
         (tmp_path / "log.txt").write_text("line1\n", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(path="log.txt", content="line2\n", mode="append")
         assert result.success
@@ -906,7 +883,7 @@ class TestModifyFileTool:
     @pytest.mark.asyncio
     async def test_modify_file_overwrite_success(self, tmp_path):
         (tmp_path / "f.txt").write_text("old", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(path="f.txt", content="new", mode="overwrite")
         assert result.success
@@ -914,16 +891,16 @@ class TestModifyFileTool:
 
     @pytest.mark.asyncio
     async def test_modify_file_permission_denied(self, tmp_path):
-        config = _make_config(allow_modify=False, base_dir=str(tmp_path))
+        config = _make_config(read_only=True, base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(path="x.txt", content="x", mode="append")
         assert not result.success
         assert result.error == "PERMISSION_DENIED"
-        assert "allow_modify" in result.message
+        assert "read_only" in result.message
 
     @pytest.mark.asyncio
     async def test_modify_file_invalid_mode(self, tmp_path):
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(path="x.txt", content="x", mode="invalid")
         assert not result.success
@@ -932,7 +909,7 @@ class TestModifyFileTool:
     @pytest.mark.asyncio
     async def test_modify_file_search_replace_missing_params(self, tmp_path):
         (tmp_path / "f.txt").write_text("x", encoding="utf-8")
-        config = _make_config(allow_modify=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         tool = ModifyFileTool(config=config)
         result = await tool.execute(path="f.txt", mode="search_replace", old_text="x")
         assert not result.success
@@ -947,7 +924,7 @@ class TestModifyFileTool:
 class TestFileToolsIntegration:
     @pytest.mark.asyncio
     async def test_read_after_write(self, tmp_path):
-        config = _make_config(allow_read=True, allow_write=True, base_dir=str(tmp_path))
+        config = _make_config(base_dir=str(tmp_path))
         w = WriteFileTool(config=config)
         r = ReadFileTool(config=config)
         await w.execute(path="test.txt", content="hello")
@@ -968,7 +945,7 @@ def test_principal_home_stays_inside_when_channel_label_differs(tmp_path) -> Non
     config = Config(
         llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test", model="test")}, active="default"),
         memory=MemoryConfig(enabled=False, memory_base_dir=str(tmp_path / "memory")),
-        file_tools=FileToolsConfig(enabled=True, allow_read=True, base_dir=str(tmp_path)),
+        file_tools=FileToolsConfig(enabled=True, base_dir=str(tmp_path)),
         command_tools=CommandToolsConfig(
             base_dir=str(tmp_path),
             workspace_base_dir=str(tmp_path / "w"),

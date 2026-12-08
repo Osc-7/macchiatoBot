@@ -24,7 +24,6 @@ def _ws_config(tmp_path):
         memory=MemoryConfig(memory_base_dir=str(tmp_path / "mem")),
         file_tools=FileToolsConfig(
             enabled=True,
-            allow_read=True,
             base_dir=str(tmp_path),
         ),
         command_tools=CommandToolsConfig(

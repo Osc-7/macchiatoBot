@@ -57,9 +57,7 @@ def config(tmp_path):
             workspace_base_dir=str(tmp_path / "workspaces"),
             acl_base_dir=str(tmp_path / "acl"),
         ),
-        file_tools=FileToolsConfig(
-            allow_read=True, allow_write=True, allow_modify=True
-        ),
+        file_tools=FileToolsConfig(),
     )
 
 

@@ -39,8 +39,9 @@ def _overlap(
 class PlannerEngine:
     """规划引擎：将任务安排到工作时段空档。"""
 
-    def __init__(self, config: PlanningConfig):
+    def __init__(self, config: PlanningConfig, *, timezone: str = "Asia/Shanghai"):
         self._config = config
+        self._timezone = timezone
 
     def _build_working_slots(self, start_date: date, days: int) -> list[TimeSlot]:
         slots: list[TimeSlot] = []
@@ -79,8 +80,8 @@ class PlannerEngine:
                 continue
             if not event.is_blocking:
                 continue
-            start = _to_naive_local(event.start_time, self._config.timezone)
-            end = _to_naive_local(event.end_time, self._config.timezone)
+            start = _to_naive_local(event.start_time, self._timezone)
+            end = _to_naive_local(event.end_time, self._timezone)
             if end <= start:
                 continue
             if _overlap(start, end, window_start, window_end):

@@ -36,9 +36,8 @@ class PlanningWeightsConfig(StrictConfigModel):
 
 
 class PlanningConfig(StrictConfigModel):
-    """任务规划配置。"""
+    """任务规划配置（时区统一使用 time.timezone）。"""
 
-    timezone: str = Field(default="Asia/Shanghai", description="规划时区")
     lookahead_days: int = Field(
         default=7,
         ge=1,

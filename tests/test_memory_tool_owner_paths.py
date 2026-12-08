@@ -30,8 +30,7 @@ def _isolated_config(tmp_path: Path) -> Config:
             qmd_enabled=False,
         ),
         command_tools=CommandToolsConfig(
-            enabled=True,
-            allow_run=False,
+            enabled=False,
             workspace_isolation_enabled=True,
             bash_os_user_enabled=True,
             bash_os_tenant_user_prefix="m_",
@@ -120,8 +119,7 @@ def test_memory_docs_and_file_redirect_honor_owner_dir_and_os_user(
             qmd_enabled=False,
         ),
         command_tools=CommandToolsConfig(
-            enabled=True,
-            allow_run=False,
+            enabled=False,
             workspace_isolation_enabled=False,
             bash_os_user_enabled=False,
         ),

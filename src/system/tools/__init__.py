@@ -122,7 +122,10 @@ def _build_schedule_tools(config: Config) -> List[BaseTool]:
         UpdateTaskTool(),
         DeleteScheduleDataTool(),
         GetFreeSlotsTool(),
-        PlanTasksTool(planning_config=getattr(config, "planning", None)),
+        PlanTasksTool(
+            planning_config=getattr(config, "planning", None),
+            timezone=config.time.timezone,
+        ),
     ]
     try:
         sjtu_cfg = getattr(config, "sjtu_jw", None)
@@ -193,11 +196,9 @@ def _build_memory_tools(
 
 def _build_multimodal_tools(config: Config) -> List[BaseTool]:
     tools: List[BaseTool] = []
-    mm_cfg = getattr(config, "multimodal", None)
-    if mm_cfg and getattr(mm_cfg, "enabled", False):
-        tools.append(AttachMediaTool())
-        tools.append(AttachImageToReplyTool(config=config))
-        tools.append(AttachFileToReplyTool(config=config))
+    tools.append(AttachMediaTool())
+    tools.append(AttachImageToReplyTool(config=config))
+    tools.append(AttachFileToReplyTool(config=config))
     return tools
 
 
@@ -394,13 +395,7 @@ def build_tool_registry(
 
     agent_cfg = getattr(cfg, "agent", None)
     tools_cfg = getattr(cfg, "tools", None)
-    pinned = list(
-        getattr(tools_cfg, "core_tools", None)
-        or ["search_tools", "call_tool", "bash", "request_permission", "ask_user"]
-    )
-    for core in ["search_tools", "call_tool", "bash", "request_permission", "ask_user"]:
-        if core not in pinned:
-            pinned.append(core)
+    pinned = list(getattr(tools_cfg, "core_tools", None) or [])
     if profile is not None:
         template_name = getattr(profile, "tool_template", "default")
         template = tools_cfg.get_template(template_name) if tools_cfg else None

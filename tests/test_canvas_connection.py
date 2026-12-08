@@ -72,8 +72,6 @@ async def test_connection():
         print("✓ 配置加载成功")
         print(f"  - Base URL: {config.base_url}")
         print(f"  - API Key: {config.api_key[:10]}...{config.api_key[-5:]}")
-        print(f"  - Sync Enabled: {config.sync_enabled}")
-        print(f"  - Days Ahead: {config.default_days_ahead}")
     except ValueError as e:
         print(f"✗ 配置加载失败：{e}")
         print("  请确保在 .env 文件中设置了 CANVAS_API_KEY")

@@ -463,7 +463,7 @@ async def test_download_canvas_file_writes_bytes(monkeypatch, tmp_path):
     config = Config(
         llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
         canvas=CanvasIntegrationConfig(enabled=True, api_key="dummy_canvas_key_12345"),
-        file_tools=FileToolsConfig(allow_write=True),
+        file_tools=FileToolsConfig(),
     )
     tool = DownloadCanvasFileTool(config=config)
     monkeypatch.setattr("system.tools.canvas_tools.CanvasConfig", _FakeCanvasConfig)

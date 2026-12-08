@@ -49,18 +49,6 @@ def _resolve_llm_rel_path(rel: str, config_path: Path) -> Optional[Path]:
     return config_path.resolve().parent / rel_s
 
 
-def resolve_llm_provider_file(rel: str, config_path: Path) -> Optional[Path]:
-    """解析 ``provider_include`` 中的文件路径，不存在返回 ``None``。"""
-    cand = _resolve_llm_rel_path(rel, config_path)
-    if cand is None:
-        return None
-    try:
-        resolved = cand.resolve()
-    except OSError:
-        return None
-    return resolved if resolved.is_file() else None
-
-
 def resolve_llm_providers_dir(rel: str, config_path: Path) -> Optional[Path]:
     """解析 ``providers_dir`` 目录路径，不存在返回 ``None``。"""
     cand = _resolve_llm_rel_path(rel, config_path)
@@ -94,23 +82,23 @@ def expand_env_vars_in_providers(providers_map: Any) -> None:
             providers_map[name] = _replace(entry)
 
 
-def _expand_mcp_env_vars(obj: Any) -> Any:
-    """递归替换字符串中的 ``${ENV_VAR}`` 或 ``${env:ENV_VAR}``。"""
+def _expand_env_vars(obj: Any) -> Any:
+    """递归替换字符串中的 ``${ENV_VAR}`` 或 ``${env:ENV_VAR}``；未定义的变量原样保留。"""
     if isinstance(obj, str):
         return _MCP_ENV_PATTERN.sub(
             lambda m: os.environ.get(m.group(1), m.group(0)), obj
         )
     if isinstance(obj, list):
-        return [_expand_mcp_env_vars(item) for item in obj]
+        return [_expand_env_vars(item) for item in obj]
     if isinstance(obj, dict):
-        return {k: _expand_mcp_env_vars(v) for k, v in obj.items()}
+        return {k: _expand_env_vars(v) for k, v in obj.items()}
     return obj
 
 
 def _merge_llm_provider_files(raw_config: dict, config_path: Path) -> None:
-    """将 ``provider_include`` 与 ``providers_dir`` 中的片段合并进 ``llm.providers``。
+    """将 ``providers_dir`` 中的片段合并进 ``llm.providers``。
 
-    合并顺序：内联 ``llm.providers`` -> ``provider_include`` -> ``providers_dir``，同名以后者为准。
+    合并顺序：内联 ``llm.providers`` -> ``providers_dir``（按文件名排序），同名以后者为准。
     """
     llm = raw_config.get("llm")
     if not isinstance(llm, dict):
@@ -142,18 +130,6 @@ def _merge_llm_provider_files(raw_config: dict, config_path: Path) -> None:
             return dict(frag)
         logger.warning("provider 片段顶层应为 dict 或含 providers: %s", path)
         return None
-
-    for rel in llm.get("provider_include") or []:
-        rel_s = str(rel).strip()
-        if not rel_s:
-            continue
-        path = resolve_llm_provider_file(rel_s, config_path)
-        if path is None:
-            logger.warning("llm.provider_include 未找到文件: %s", rel_s)
-            continue
-        frag = _load_fragment(path)
-        if frag:
-            merged.update(frag)
 
     providers_dir = llm.get("providers_dir")
     if providers_dir:
@@ -217,9 +193,8 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         raise ValueError(f"配置文件顶层必须为映射: {config_path}")
 
     _merge_llm_provider_files(raw_config, config_path)
-    llm_raw = raw_config.get("llm")
-    if isinstance(llm_raw, dict) and isinstance(llm_raw.get("providers"), dict):
-        expand_env_vars_in_providers(llm_raw["providers"])
+    # 全量 ${ENV_VAR} / ${env:ENV_VAR} 展开（含 providers.d 片段、MCP、飞书、水源等任意字段）
+    raw_config = _expand_env_vars(raw_config)
 
     # Canvas 环境变量覆盖
     env_canvas_api_key = os.environ.get("CANVAS_API_KEY")
@@ -249,18 +224,6 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         feishu_raw = raw_config.setdefault("feishu", {})
         if isinstance(feishu_raw, dict):
             feishu_raw.update(feishu_overrides)
-
-    # 水源社区环境变量覆盖
-    env_shuiyuan_key = os.environ.get("SHUIYUAN_USER_API_KEY")
-    if env_shuiyuan_key:
-        shuiyuan_raw = raw_config.setdefault("shuiyuan", {})
-        if isinstance(shuiyuan_raw, dict):
-            shuiyuan_raw["user_api_key"] = env_shuiyuan_key
-
-    # MCP servers 环境变量展开（支持 ${ENV_VAR} 与 ${env:ENV_VAR}）
-    mcp_raw = raw_config.get("mcp")
-    if isinstance(mcp_raw, dict) and "servers" in mcp_raw:
-        mcp_raw["servers"] = _expand_mcp_env_vars(mcp_raw["servers"])
 
     cfg = Config(**raw_config)
 

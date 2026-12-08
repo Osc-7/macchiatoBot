@@ -254,11 +254,7 @@ class CoreProfile:
         """cli/feishu 主对话：按模板限制可用工具，危险命令按配置放行。"""
         agent_cfg = getattr(config, "agent", None)
         cmd_cfg = getattr(config, "command_tools", None)
-        allow_dangerous = bool(
-            cmd_cfg
-            and getattr(cmd_cfg, "enabled", False)
-            and getattr(cmd_cfg, "allow_run", False)
-        )
+        allow_dangerous = bool(cmd_cfg and getattr(cmd_cfg, "enabled", False))
         resolved_template, exposure, _ = _resolve_tool_template_config(
             tool_template=tool_template,
             tools_config=getattr(config, "tools", None),

@@ -13,7 +13,8 @@ def compute_pinned_tool_names_for_core(
     source: str,
 ) -> List[str]:
     """
-    与 AgentCore.__init__ 一致：按模板与 mode 拼装常驻 pinned 列表（含 search/call/bash 等必需项）。
+    按模板拼装常驻 pinned 列表：tools.core_tools（+ pinned_tools，当 exposure=pinned）+ 模板 extra。
+    以 config.yaml 为准，不再在代码里硬塞额外工具；仅 switch_workspace 按会话权限动态增删。
     """
     tools_cfg = config.tools
     template_name = (
@@ -33,16 +34,6 @@ def compute_pinned_tool_names_for_core(
         norm = str(name).strip()
         if norm and norm not in deduped_pinned:
             deduped_pinned.append(norm)
-    _required_in_working_set = ("search_tools", "call_tool", "bash")
-    for req in _required_in_working_set:
-        if req not in deduped_pinned:
-            deduped_pinned.append(req)
-    _mode = getattr(core_profile, "mode", None) if core_profile is not None else None
-    if _mode != "background":
-        if "request_permission" not in deduped_pinned:
-            deduped_pinned.append("request_permission")
-        if "ask_user" not in deduped_pinned:
-            deduped_pinned.append("ask_user")
     from agent_core.kernel_interface.profile import may_switch_workspace
 
     allow_ws_switch = may_switch_workspace(core_profile, source=source) and (

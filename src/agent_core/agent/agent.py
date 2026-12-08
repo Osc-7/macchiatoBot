@@ -9,8 +9,6 @@ import asyncio
 import inspect
 import json
 import logging
-import os
-import sys
 import time
 import uuid
 from datetime import datetime
@@ -18,7 +16,7 @@ from datetime import timezone as dt_timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
 
-from agent_core.config import Config, MCPServerConfig, MemoryConfig, get_config
+from agent_core.config import Config, MemoryConfig, get_config
 from agent_core.context import ConversationContext, apply_user_message_time_prefix
 from agent_core.llm import (
     LLMClient,
@@ -3109,7 +3107,7 @@ class AgentCore:
         """异步上下文管理器入口"""
         # 启动持久化 Bash 会话并注册 BashTool
         cmd_cfg = self._config.command_tools
-        if cmd_cfg.enabled and cmd_cfg.allow_run:
+        if cmd_cfg.enabled:
             from agent_core.agent.memory_paths import resolve_memory_owner_paths
             from agent_core.agent.session_capabilities import (
                 resolve_session_capabilities,
@@ -3280,7 +3278,7 @@ class AgentCore:
                 )
 
         if self._config.mcp.enabled and not self._mcp_connected:
-            runtime_servers = self._build_runtime_mcp_servers(self._config.mcp.servers)
+            runtime_servers = [s.model_copy(deep=True) for s in self._config.mcp.servers]
             # 不写回全局共享 Config 单例（self._config.mcp.servers），
             # 用 model_copy 创建副本，避免多 AgentCore 并发时服务器列表重复追加。
             try:
@@ -3336,60 +3334,6 @@ class AgentCore:
             if not server_name:
                 continue
             overlay.setdefault(str(server_name), set()).add(tool.name)
-
-    def _build_runtime_mcp_servers(
-        self, servers: List[MCPServerConfig]
-    ) -> List[MCPServerConfig]:
-        """
-        构建运行期 MCP servers：
-        - 保留用户配置
-        - 仅当 mcp.inject_builtin_schedule_mcp 为 True 且未显式配置本地 mcp_server.py 时，自动追加 schedule_tools
-        """
-        runtime_servers = [s.model_copy(deep=True) for s in servers]
-
-        if not self._config.mcp.inject_builtin_schedule_mcp:
-            return runtime_servers
-
-        script_path = Path(__file__).resolve().parents[4] / "mcp_server.py"
-        script_path_str = str(script_path)
-        project_root = str(script_path.parent)
-        project_src = str(script_path.parent / "src")
-
-        has_local_server = any(
-            (
-                server.name == "schedule_tools"
-                or (
-                    server.command in {"python", "python3", sys.executable}
-                    and script_path_str in server.args
-                )
-                or ("mcp_server.py" in server.args)
-            )
-            for server in runtime_servers
-        )
-
-        if not has_local_server:
-            runtime_servers.append(
-                MCPServerConfig(
-                    name="schedule_tools",
-                    enabled=True,
-                    transport="stdio",
-                    command=sys.executable,
-                    args=[script_path_str],
-                    env={
-                        "PYTHONPATH": (
-                            f"{project_src}:{os.environ.get('PYTHONPATH', '')}"
-                            if os.environ.get("PYTHONPATH")
-                            else project_src
-                        )
-                    },
-                    cwd=project_root,
-                    tool_name_prefix="mcp_local",
-                    init_timeout_seconds=15,
-                    call_timeout_seconds=self._config.mcp.call_timeout_seconds,
-                )
-            )
-
-        return runtime_servers
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         """异步上下文管理器退出"""

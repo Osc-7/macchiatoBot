@@ -454,9 +454,7 @@ async def _run_via_daemon(
     """通过 daemon IPC 运行，使用 per-user 受限 Core。成功返回 str（可为空），daemon 不可用时返回 None。"""
     cfg = config or get_config()
     try:
-        ipc_timeout = float(
-            getattr(cfg.shuiyuan, "automation_ipc_timeout_seconds", 1800.0) or 1800.0
-        )
+        ipc_timeout = float(cfg.agent.frontend_ipc_timeout_seconds)
         ipc = AutomationIPCClient(
             owner_id=username,
             source="shuiyuan",
@@ -661,7 +659,7 @@ async def run_shuiyuan_reply(
 
     client = get_shuiyuan_client_from_config(cfg)
     if not client:
-        return "水源社区未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或 SHUIYUAN_USER_API_KEY"
+        return "水源社区未配置 User-Api-Key，请设置 shuiyuan.user_api_keys"
 
     db = get_shuiyuan_db_for_user(cfg, username)
     record_user_message(username, topic_id, user_message, db=db)

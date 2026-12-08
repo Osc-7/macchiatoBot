@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import random
 import time
 from pathlib import Path
@@ -242,20 +241,11 @@ def get_shuiyuan_client_from_config(
     """从 config 构建 ShuiyuanClient 或 ShuiyuanClientPool（支持多 Key 轮询与限流切换）。"""
     cfg = config.shuiyuan
 
-    # 1. 优先使用配置中的 user_api_keys 列表
-    keys: List[str] = []
-    if getattr(cfg, "user_api_keys", None):
-        keys = [
-            k.strip()
-            for k in cfg.user_api_keys
-            if k and isinstance(k, str) and k.strip()
-        ]
-
-    # 2. 回退到单个 user_api_key / 环境变量
-    if not keys:
-        single = cfg.user_api_key or os.environ.get("SHUIYUAN_USER_API_KEY")
-        if single:
-            keys = [single.strip()]
+    keys: List[str] = [
+        k.strip()
+        for k in (cfg.user_api_keys or [])
+        if k and isinstance(k, str) and k.strip()
+    ]
 
     if not keys:
         return None

@@ -93,7 +93,6 @@ def test_shuiyuan_users_provision_isolated_principals(
             agent=SimpleNamespace(max_context_tokens=500000, session_expired_seconds=3600),
             command_tools=SimpleNamespace(
                 enabled=True,
-                allow_run=True,
                 workspace_admin_memory_owners=[ctx_osc7.owner_ref],
                 bash_os_tenant_user_prefix="m_",
                 acl_base_dir=str(tmp_path / "acl"),

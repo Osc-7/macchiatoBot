@@ -1,7 +1,7 @@
 """
 文件读写工具 - 提供 read_file, write_file, modify_file
 
-读取受 allow_read 配置控制；写入和修改需要 allow_write/allow_modify 权限。
+file_tools.read_only=true 时写入与修改被拒绝；读取始终可用。
 开启工作区隔离时，相对路径默认落在当前 frontend/user 的工作区；
 ``~/`` 与单独的 ``~`` 与 bash 一致，解析为**用户单元格根目录**（与 ``MACCHIATO_WORKSPACE_ROOT`` 相同，不嵌套 ``.sandbox_home``）。
 写入/修改允许发生在该工作区、临时目录 `/tmp/macchiato/{frontend}/{user}/`、
@@ -491,13 +491,6 @@ class ReadFileTool(BaseTool):
             )
         working_directory = kwargs.get("working_directory")
 
-        if not self._ft_config.allow_read:
-            return ToolResult(
-                success=False,
-                error="PERMISSION_DENIED",
-                message="文件读取功能未启用，请在配置中设置 file_tools.allow_read: true",
-            )
-
         encoding = kwargs.get("encoding", "utf-8")
         start_line = kwargs.get("start_line")
         max_lines = kwargs.get("max_lines")
@@ -849,7 +842,7 @@ class WriteFileTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "写入和覆盖需要配置允许：file_tools.allow_write: true",
+                "file_tools.read_only: true 时不可用",
                 "开启工作区隔离时，仅允许写入当前 frontend/user 的工作区或 `/tmp/macchiato/{frontend}/{user}/`；其他路径保持只读",
                 "工作区隔离下 ``~/`` 与 bash 一致，指向该用户单元格根目录（与 ``MACCHIATO_WORKSPACE_ROOT`` 一致）",
                 "会完全覆盖已存在的文件",
@@ -882,11 +875,11 @@ class WriteFileTool(BaseTool):
             )
         working_directory = kwargs.get("working_directory")
 
-        if not self._ft_config.allow_write:
+        if self._ft_config.read_only:
             return ToolResult(
                 success=False,
                 error="PERMISSION_DENIED",
-                message="文件写入功能未启用。请在配置中设置 file_tools.allow_write: true",
+                message="文件工具处于只读模式（file_tools.read_only: true），无法写入",
             )
 
         remote_sess, remote_err = await _resolve_remote_workspace_session(exec_ctx)
@@ -1251,7 +1244,7 @@ class ModifyFileTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "修改需要配置允许：file_tools.allow_modify: true",
+                "file_tools.read_only: true 时不可用",
                 "开启工作区隔离时，仅允许修改当前 frontend/user 的工作区或 `/tmp/macchiato/{frontend}/{user}/`；其他路径保持只读",
                 "search_replace 时 old_text 需与文件内容完全一致；失败时建议 read_file + write_file",
                 "append 模式下文件不存在会先创建",
@@ -1277,11 +1270,11 @@ class ModifyFileTool(BaseTool):
             )
         working_directory = kwargs.get("working_directory")
 
-        if not self._ft_config.allow_modify:
+        if self._ft_config.read_only:
             return ToolResult(
                 success=False,
                 error="PERMISSION_DENIED",
-                message="文件修改功能未启用。请在配置中设置 file_tools.allow_modify: true",
+                message="文件工具处于只读模式（file_tools.read_only: true），无法修改",
             )
 
         mode = kwargs.get("mode", "search_replace")

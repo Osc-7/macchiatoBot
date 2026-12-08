@@ -18,7 +18,6 @@ from agent_core.config import (
     Config,
     FileToolsConfig,
     LLMConfig,
-    MultimodalConfig,
 )
 from agent_core.interfaces import AgentRunResult
 from agent_core.tools import BaseTool
@@ -72,7 +71,7 @@ class TestBuildToolRegistry:
         """当 file_tools.enabled 时，应包含 read_file, write_file, modify_file"""
         config = Config(
             llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
-            file_tools=FileToolsConfig(enabled=True, allow_read=True),
+            file_tools=FileToolsConfig(enabled=True),
         )
         tool_names = [t.name for t in self._tools(config)]
         assert "read_file" in tool_names
@@ -83,17 +82,16 @@ class TestBuildToolRegistry:
         """BashTool 由 AgentCore 自注册，不在 build_tool_registry 返回中"""
         config = Config(
             llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
-            command_tools=CommandToolsConfig(enabled=True, allow_run=True),
+            command_tools=CommandToolsConfig(enabled=True),
         )
         tool_names = [t.name for t in self._tools(config)]
         assert "bash" not in tool_names
         assert "run_command" not in tool_names
 
     def test_build_tool_registry_includes_attach_media_when_enabled(self):
-        """当 multimodal.enabled 时，应包含 attach_media"""
+        """附件工具始终注册：应包含 attach_media"""
         config = Config(
             llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
-            multimodal=MultimodalConfig(enabled=True),
         )
         tool_names = [t.name for t in self._tools(config)]
         assert "attach_media" in tool_names
@@ -101,10 +99,9 @@ class TestBuildToolRegistry:
     def test_build_tool_registry_includes_attach_image_to_reply_when_multimodal_enabled(
         self,
     ):
-        """当 multimodal.enabled 时，应包含 attach_image_to_reply"""
+        """附件工具始终注册：应包含 attach_image_to_reply"""
         config = Config(
             llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="x", model="x")}, active="default"),
-            multimodal=MultimodalConfig(enabled=True),
         )
         tool_names = [t.name for t in self._tools(config)]
         assert "attach_image_to_reply" in tool_names
@@ -298,9 +295,8 @@ class TestRunInteractiveLoop:
                 "total_tokens": 0,
             }
         )
-        agent.config = SimpleNamespace(memory=SimpleNamespace(idle_timeout_minutes=30))
+        agent.config = SimpleNamespace(memory=SimpleNamespace())
         agent.mark_activity = MagicMock()
-        agent.expire_session_if_needed = AsyncMock(return_value=False)
         agent.active_session_id = "cli:root"
         _sessions = ["cli:root"]
 
@@ -355,9 +351,8 @@ class TestRunInteractiveLoop:
                 "total_tokens": 0,
             }
         )
-        agent.config = SimpleNamespace(memory=SimpleNamespace(idle_timeout_minutes=30))
+        agent.config = SimpleNamespace(memory=SimpleNamespace())
         agent.mark_activity = MagicMock()
-        agent.expire_session_if_needed = AsyncMock(return_value=False)
         agent.active_session_id = "cli:root"
         agent.list_sessions = MagicMock(return_value=["cli:root"])
         agent.switch_session = AsyncMock()
@@ -386,9 +381,8 @@ class TestRunInteractiveLoop:
                 "total_tokens": 0,
             }
         )
-        agent.config = SimpleNamespace(memory=SimpleNamespace(idle_timeout_minutes=30))
+        agent.config = SimpleNamespace(memory=SimpleNamespace())
         agent.mark_activity = MagicMock()
-        agent.expire_session_if_needed = AsyncMock(return_value=False)
         agent.active_session_id = "cli:root"
         agent.owner_id = "root"
         agent.source = "cli"

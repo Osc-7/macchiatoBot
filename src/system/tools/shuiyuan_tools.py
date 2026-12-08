@@ -111,7 +111,7 @@ class ShuiyuanSearchTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key（或环境变量 SHUIYUAN_USER_API_KEY）",
+                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_keys",
                 "获取 User-Api-Key：运行 python -m frontend.shuiyuan_integration.user_api_key",
             ],
             tags=["水源", "水源社区", "搜索", "Discourse"],
@@ -124,7 +124,7 @@ class ShuiyuanSearchTool(BaseTool):
                 return ToolResult(
                     success=False,
                     error="SHUIYUAN_API_KEY_MISSING",
-                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY。获取方式：运行 python -m frontend.shuiyuan_integration.user_api_key",
+                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_keys。获取方式：运行 python -m frontend.shuiyuan_integration.user_api_key",
                 )
             return ToolResult(
                 success=False,
@@ -210,7 +210,7 @@ class ShuiyuanGetTopicTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需配置 shuiyuan.enabled=true 和 user_api_key（或 SHUIYUAN_USER_API_KEY）",
+                "需配置 shuiyuan.enabled=true 和 user_api_keys",
             ],
             tags=["水源", "水源社区", "话题", "Discourse"],
         )
@@ -222,7 +222,7 @@ class ShuiyuanGetTopicTool(BaseTool):
                 return ToolResult(
                     success=False,
                     error="SHUIYUAN_API_KEY_MISSING",
-                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY",
+                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_keys",
                 )
             return ToolResult(
                 success=False,
@@ -349,7 +349,7 @@ post_id 可从 shuiyuan_get_topic 返回的 posts 中的 id 字段获取。""",
                 },
             ],
             usage_notes=[
-                "需配置 shuiyuan.enabled=true 和 user_api_key（或 SHUIYUAN_USER_API_KEY）",
+                "需配置 shuiyuan.enabled=true 和 user_api_keys",
                 "支持水源自定义表情，如 sjtu、shuiyuan 等",
             ],
             tags=["水源", "水源社区", "贴表情", "Retort", "Discourse"],
@@ -362,7 +362,7 @@ post_id 可从 shuiyuan_get_topic 返回的 posts 中的 id 字段获取。""",
                 return ToolResult(
                     success=False,
                     error="SHUIYUAN_API_KEY_MISSING",
-                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或 SHUIYUAN_USER_API_KEY",
+                    message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_keys",
                 )
             return ToolResult(
                 success=False,
@@ -595,7 +595,7 @@ class ShuiyuanGetLatestTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key",
+                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_keys",
                 "返回结果默认最多30条，避免上下文过长",
             ],
             tags=["水源", "水源社区", "最新", "首页", "浏览", "Discourse"],
@@ -709,7 +709,7 @@ class ShuiyuanGetTopTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key",
+                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_keys",
                 "返回结果默认最多30条",
             ],
             tags=["水源", "水源社区", "热门", "置顶", "top", "Discourse"],
@@ -820,7 +820,7 @@ class ShuiyuanGetCategoriesTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key",
+                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_keys",
                 "获取类别ID后，可用 shuiyuan_get_category_topics 查看该类别下的话题",
             ],
             tags=["水源", "水源社区", "类别", "板块", "分类", "Discourse"],
@@ -932,7 +932,7 @@ class ShuiyuanGetCategoryTopicsTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key",
+                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_keys",
                 "先用 shuiyuan_get_categories 获取类别ID",
                 "返回结果默认最多30条",
             ],
@@ -1082,7 +1082,7 @@ class ShuiyuanBrowseTopicTool(BaseTool):
                 },
             ],
             usage_notes=[
-                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_key",
+                "需在 config.yaml 中配置 shuiyuan.enabled=true 和 user_api_keys",
                 "适合长帖翻页阅读场景",
                 "返回结果包含帖子楼层号，便于用户定位",
             ],
@@ -1168,7 +1168,7 @@ def _shuiyuan_disabled_result(config: Optional[Config]) -> ToolResult:
         return ToolResult(
             success=False,
             error="SHUIYUAN_API_KEY_MISSING",
-            message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_key 或环境变量 SHUIYUAN_USER_API_KEY。获取方式：运行 python -m frontend.shuiyuan_integration.user_api_key",
+            message="水源社区已启用但未配置 User-Api-Key，请设置 shuiyuan.user_api_keys。获取方式：运行 python -m frontend.shuiyuan_integration.user_api_key",
         )
     return ToolResult(
         success=False,

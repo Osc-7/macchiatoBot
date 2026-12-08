@@ -366,12 +366,6 @@ class _QueuedPush:
     leased_frontend: str = ""
 
 
-@dataclass
-class SessionCutPolicy:
-    idle_timeout_minutes: int = 30
-    daily_cutoff_hour: int = 4
-
-
 class AutomationCoreGateway:
     """
     进程内 Automation 网关。
@@ -388,7 +382,6 @@ class AutomationCoreGateway:
         *,
         kernel_scheduler: "KernelScheduler",
         session_id: str = "",
-        policy: Optional[SessionCutPolicy] = None,
         session_factory: Optional[CoreSessionFactory] = None,
         owner_id: str = "root",
         source: str = "cli",
@@ -400,7 +393,6 @@ class AutomationCoreGateway:
         self._active_session_id = (session_id or "").strip()
         self._owner_id = owner_id.strip() or "root"
         self._source = source.strip() or "cli"
-        self._policy = policy or SessionCutPolicy()
         self._last_activity: Dict[str, datetime] = {}
         if self._active_session_id:
             self._last_activity[self._active_session_id] = datetime.now()
@@ -913,29 +905,6 @@ class AutomationCoreGateway:
         if sid:
             self._last_activity[sid] = datetime.now()
 
-    async def should_expire_session(self, session_id: Optional[str] = None) -> bool:
-        sid = session_id or self._active_session_id
-        if not sid:
-            return False
-        now = datetime.now()
-        last_activity = self._last_activity.get(sid)
-        if last_activity is None:
-            return False
-        idle_seconds = (now - last_activity).total_seconds()
-        if idle_seconds >= self._policy.idle_timeout_minutes * 60:
-            return True
-        if (
-            last_activity.date() < now.date()
-            and now.hour >= self._policy.daily_cutoff_hour
-        ):
-            return True
-        if (
-            last_activity.date() == now.date()
-            and last_activity.hour < self._policy.daily_cutoff_hour <= now.hour
-        ):
-            return True
-        return False
-
     async def expire_session(
         self, reason: str = "session_expire", *, session_id: Optional[str] = None
     ) -> None:
@@ -952,13 +921,6 @@ class AutomationCoreGateway:
                 exc,
             )
         self._last_activity.pop(sid, None)
-
-    async def expire_session_if_needed(self, reason: str = "session_expire") -> bool:
-        sid = self._active_session_id
-        if not await self.should_expire_session(sid):
-            return False
-        await self.expire_session(reason=reason, session_id=sid)
-        return True
 
     async def clear_context_for_session(self, session_id: str) -> None:
         entry = self._kernel_scheduler.core_pool.get_entry(session_id)

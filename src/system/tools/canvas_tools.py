@@ -1595,7 +1595,7 @@ class DownloadCanvasFileTool(BaseTool):
     def get_definition(self) -> ToolDefinition:
         return ToolDefinition(
             name="download_canvas_file",
-            description="""从 Canvas 下载文件到本地工作区（二进制，需开启 file_tools.allow_write）。
+            description="""从 Canvas 下载文件到本地工作区（二进制；file_tools.read_only 为 true 时不可用）。
 
 适用场景：
 - 已用 fetch_canvas_assignment_attachments 或课程文件列表拿到 file_id
@@ -1638,7 +1638,7 @@ class DownloadCanvasFileTool(BaseTool):
                 ),
             ],
             usage_notes=[
-                "必须在 config 中启用 file_tools.allow_write；sub Core 禁止写入。",
+                "file_tools.read_only 为 true 时不可用；sub Core 禁止写入。",
                 "超大文件会拒绝下载以免占满磁盘；需要更大上限可传 max_size_bytes。",
             ],
             tags=["canvas", "下载", "文件"],
@@ -1660,11 +1660,11 @@ class DownloadCanvasFileTool(BaseTool):
 
         cfg = self._config
         ft_cfg = getattr(cfg, "file_tools", None) if cfg else None
-        if ft_cfg is None or not getattr(ft_cfg, "allow_write", False):
+        if ft_cfg is None or getattr(ft_cfg, "read_only", False):
             return ToolResult(
                 success=False,
                 error="PERMISSION_DENIED",
-                message="下载到本地需要 file_tools.allow_write: true",
+                message="文件工具处于只读模式（file_tools.read_only: true），无法下载到本地",
             )
 
         file_id_raw = kwargs.get("file_id")

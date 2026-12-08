@@ -76,7 +76,7 @@ def _save_to_cache(url: str, raw: bytes, mime: str) -> Optional[Path]:
 
 
 def _get_api_key() -> str:
-    """从配置或环境变量中获取 User-Api-Key。"""
+    """从配置 shuiyuan.user_api_keys 取第一把 User-Api-Key。"""
     try:
         from agent_core.config import get_config
 
@@ -85,11 +85,9 @@ def _get_api_key() -> str:
             keys = getattr(cfg.shuiyuan, "user_api_keys", None) or []
             if keys:
                 return str(keys[0]).strip()
-            single = getattr(cfg.shuiyuan, "user_api_key", None) or ""
-            return str(single).strip()
     except Exception:
         pass
-    return os.environ.get("SHUIYUAN_USER_API_KEY", "")
+    return ""
 
 
 class ShuiyuanContentResolver(ContentResolver):

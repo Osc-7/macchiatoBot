@@ -70,20 +70,13 @@ class MemoryConfig(StrictConfigModel):
     )
 
     # 短期记忆
-    memory_md_inject_chars: Optional[int] = Field(
-        default=None,
+    memory_md_inject_chars: int = Field(
+        default=0,
         ge=0,
         description=(
-            "MEMORY.md 注入 system prompt 的字符上限；None 或 0 表示全量注入（不截断）。"
+            "MEMORY.md 注入 system prompt 的字符上限；0 表示全量注入（不截断）。"
             "超限时只注入前 N 字符并附提示，其余内容需 read_file 查看。"
         ),
-    )
-
-    # Session 切分
-    idle_timeout_minutes: int = Field(
-        default=30,
-        ge=1,
-        description="用户无操作超过此分钟数后，下次输入前自动切分 session",
     )
 
     # 检索策略

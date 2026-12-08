@@ -38,7 +38,6 @@ def task_repo(temp_dir):
 @pytest.fixture
 def planning_config():
     return PlanningConfig(
-        timezone="Asia/Shanghai",
         lookahead_days=7,
         min_block_minutes=30,
         working_hours=[
@@ -291,7 +290,6 @@ class TestPlannerIntegration:
     async def test_break_between_tasks(self, event_repo, task_repo):
         """休息权重：任务间应有休息间隔"""
         config = PlanningConfig(
-            timezone="Asia/Shanghai",
             working_hours=[
                 PlanningWorkingHoursConfig(weekday=i, start="09:00", end="22:00")
                 for i in range(1, 8)
@@ -322,7 +320,6 @@ class TestPlannerIntegration:
     async def test_prefer_weekday_slots(self, event_repo, task_repo):
         """周末权重：优先工作日排程，周末作补充"""
         config = PlanningConfig(
-            timezone="Asia/Shanghai",
             working_hours=[
                 PlanningWorkingHoursConfig(weekday=i, start="09:00", end="18:00")
                 for i in range(1, 8)

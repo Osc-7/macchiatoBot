@@ -15,16 +15,10 @@ class CanvasConfig:
     Attributes:
         api_key: Canvas API 密钥
         base_url: Canvas API 基础 URL
-        sync_enabled: 是否启用同步
-        sync_interval_hours: 同步间隔（小时）
-        default_days_ahead: 默认同步未来多少天的事件
     """
 
     api_key: str
     base_url: str = DEFAULT_BASE_URL
-    sync_enabled: bool = True
-    sync_interval_hours: int = 6
-    default_days_ahead: int = 60
 
     @classmethod
     def from_env(cls) -> "CanvasConfig":
@@ -46,9 +40,6 @@ class CanvasConfig:
         return cls(
             api_key=api_key,
             base_url=os.getenv("CANVAS_BASE_URL", DEFAULT_BASE_URL),
-            sync_enabled=os.getenv("CANVAS_SYNC_ENABLED", "true").lower() == "true",
-            sync_interval_hours=int(os.getenv("CANVAS_SYNC_INTERVAL_HOURS", "6")),
-            default_days_ahead=int(os.getenv("CANVAS_DEFAULT_DAYS_AHEAD", "60")),
         )
 
     def validate(self) -> bool:

@@ -2,8 +2,8 @@
 # Put secrets in repo-root .env; use ${ENV_VAR} in values where noted.
 # LLM providers live in llm/providers.d/*.yaml. Set llm.active to one of those keys.
 # CLI /model lists providers; switch using the same label or key shown in the list.
-# Optional provider_include merges YAML BEFORE providers_dir; duplicate keys use the later file (providers_dir wins).
-# Daemon polls config.yaml / providers_dir / provider_include mtimes and hot-reloads llm.providers.
+# Any string value may reference ${ENV_VAR} (or ${env:ENV_VAR}); unresolved references are kept verbatim.
+# Daemon polls config.yaml / providers_dir mtimes and hot-reloads llm.providers.
 # /model add persists to providers_dir/_runtime.yaml. catalog_watch_seconds: 0 disables the watcher.
 
 llm:
@@ -19,10 +19,6 @@ llm:
   # frontend_providers:
   #   shuiyuan: deepseek_flash
 
-# Multimodal: use attach_media so images attach on the next LLM turn.
-multimodal:
-  enabled: true
-
 # Optional Canvas LMS integration (CANVAS_API_KEY / CANVAS_BASE_URL env vars override).
 canvas:
   enabled: false
@@ -35,9 +31,10 @@ canvas:
 sjtu_jw:
   cookies_path: "./data/sjtu_jw_cookies.json"
 
-# Optional Shuiyuan (Discourse) community integration (SHUIYUAN_USER_API_KEY overrides).
+# Optional Shuiyuan (Discourse) community integration.
 shuiyuan:
   enabled: false
+  user_api_keys: []          # e.g. ["${SHUIYUAN_KEY_1}", "${SHUIYUAN_KEY_2}"]; rotates on rate limit
   site_url: "https://shuiyuan.sjtu.edu.cn"
   db_base_dir: "./data/shuiyuan"
   owner_username: ""
@@ -52,7 +49,6 @@ shuiyuan:
 # Optional MCP client servers (supports ${ENV_VAR} and ${env:ENV_VAR} expansion).
 mcp:
   enabled: false
-  inject_builtin_schedule_mcp: false
   call_timeout_seconds: 30
   servers: []
 
@@ -83,9 +79,8 @@ automation:
 time:
   timezone: Asia/Shanghai
 
-# Required for plan_tasks. Weekday hours below are a real uneven schedule; edit them.
+# Required for plan_tasks (timezone follows time.timezone). Weekday hours below are a real uneven schedule; edit them.
 planning:
-  timezone: Asia/Shanghai
   lookahead_days: 7
   min_block_minutes: 30
   break_minutes_after_task: 15   # minutes between tasks
@@ -121,14 +116,11 @@ planning:
 
 file_tools:
   enabled: true
-  allow_read: true
-  allow_write: true
-  allow_modify: true
+  read_only: false  # true: write_file / modify_file (and Canvas downloads) are refused
   base_dir: .       # relative paths resolve here; absolute paths bypass the jail root
 
 command_tools:
   enabled: true
-  allow_run: true
   default_timeout_seconds: 30
   max_timeout_seconds: 300
   default_output_limit: 12000
@@ -198,7 +190,8 @@ agent:
   subagent_max_context_tokens: null
   subagent_max_iterations: 200
   working_set_size: 30
-  # turn_timeout_seconds: 3600
+  turn_timeout_seconds: 3600          # 单轮 turn 执行上限（秒）；<= 0 不限
+  frontend_ipc_timeout_seconds: 1800  # 飞书/水源 ↔ daemon IPC 单次读超时（秒）
 
 tools:
   core_tools:
@@ -231,7 +224,6 @@ tools:
     - send_message_to_agent
     - reply_to_message
     - get_subagent_status
-    - reap_subagent
     - cancel_subagent
     - wait_subagent
     - wait_for_agent_message
@@ -247,7 +239,18 @@ tools:
       extra: []
     shuiyuan:
       exposure: empty
-      extra: []
+      extra:
+        - shuiyuan_search
+        - shuiyuan_get_topic
+        - shuiyuan_browse_topic
+        - shuiyuan_get_latest
+        - shuiyuan_get_top
+        - shuiyuan_get_categories
+        - shuiyuan_get_category_topics
+        - shuiyuan_post_retort
+        - shuiyuan_post_reply
+        - attach_image_to_reply
+        - notify_owner
     cron:
       exposure: empty
       extra:
@@ -285,13 +288,12 @@ error_reporting:
 
 feishu:
   enabled: false
-  app_id: ""              # 可通过环境变量 FEISHU_APP_ID 覆盖
-  app_secret: ""          # 可通过环境变量 FEISHU_APP_SECRET 覆盖
+  app_id: ${FEISHU_APP_ID}          # 引用 .env；同名环境变量也会直接覆盖
+  app_secret: ${FEISHU_APP_SECRET}
   verification_token: ""  # 可通过环境变量 FEISHU_VERIFICATION_TOKEN 覆盖
   encrypt_key: ""         # 可通过环境变量 FEISHU_ENCRYPT_KEY 覆盖
   base_url: "https://open.feishu.cn"  # Lark international: https://open.larksuite.com
   timeout_seconds: 15
-  automation_ipc_timeout_seconds: 1800
   automation_activity_enabled: true
   automation_activity_chat_id: ""  # 可通过环境变量 FEISHU_AUTOMATION_CHAT_ID 覆盖，如 oc_xxx
   tool_trace_cards_enabled: true
@@ -313,7 +315,6 @@ memory:
   memory_base_dir: ./data/memory
   # MEMORY.md 注入上限（字符）；0/不设 = 全量注入
   memory_md_inject_chars: 0
-  idle_timeout_minutes: 60
   recall_top_n: 15
   recall_score_threshold: 0.3
   force_recall: false

@@ -6,7 +6,7 @@ from .agent_task import (
     TaskStatus,
     make_cron_task,
 )
-from .core_gateway import AutomationCoreGateway, SessionCutPolicy
+from .core_gateway import AutomationCoreGateway
 from .ipc import (
     AutomationIPCClient,
     AutomationIPCServer,
@@ -54,7 +54,6 @@ __all__ = [
     "TaskStatus",
     "make_cron_task",
     "AutomationCoreGateway",
-    "SessionCutPolicy",
     "AutomationIPCClient",
     "AutomationIPCServer",
     "IPCServerPolicy",

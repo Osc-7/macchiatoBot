@@ -281,7 +281,7 @@ class FeishuIPCBridge:
             self._ipc_timeout_seconds = float(ipc_timeout_seconds)
         else:
             self._ipc_timeout_seconds = float(
-                get_config().feishu.automation_ipc_timeout_seconds
+                get_config().agent.frontend_ipc_timeout_seconds
             )
 
     async def send_message(

@@ -35,7 +35,6 @@ def test_feishu_principal_keeps_workspace_admin():
         agent=SimpleNamespace(max_context_tokens=500000, session_expired_seconds=3600),
         command_tools=SimpleNamespace(
             enabled=True,
-            allow_run=True,
             workspace_admin_memory_owners=["feishu:ou_owner"],
         ),
         tools=None,
@@ -68,7 +67,6 @@ def test_thread_prefs_override_config_reviewer(tmp_path):
         agent=SimpleNamespace(max_context_tokens=500000, session_expired_seconds=3600),
         command_tools=SimpleNamespace(
             enabled=True,
-            allow_run=True,
             workspace_admin_memory_owners=[],
         ),
         tools=None,
@@ -115,7 +113,6 @@ def test_admin_role_and_thread_prefs_ignore_legacy_checkpoint_json(tmp_path):
         agent=SimpleNamespace(max_context_tokens=500000, session_expired_seconds=3600),
         command_tools=SimpleNamespace(
             enabled=True,
-            allow_run=True,
             workspace_admin_memory_owners=[],
         ),
         tools=None,

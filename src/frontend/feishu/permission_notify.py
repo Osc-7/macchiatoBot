@@ -111,6 +111,10 @@ def _on_permission_pending(permission_id: str, payload: Dict[str, Any]) -> None:
     loop.create_task(send_permission_feishu_card(permission_id, payload))
 
 
+# 飞书直连兜底仅在 payload 携带 feishu_chat_id 时可达；否则 send_permission_feishu_card 会静默跳过。
+setattr(_on_permission_pending, "_requires_feishu_chat_id", True)
+
+
 def install_feishu_permission_notify_hook() -> None:
     """在 automation_daemon 进程启动时调用，注册全局 permission 通知。"""
     set_permission_notify_hook(_on_permission_pending)

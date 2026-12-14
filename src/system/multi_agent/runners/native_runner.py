@@ -25,6 +25,22 @@ SUBAGENT_COMMUNICATION_TOOLS: tuple[str, ...] = (
     "wait_for_agent_message",
 )
 
+READ_ONLY_DENY_TOOLS: tuple[str, ...] = (
+    "write_file",
+    "modify_file",
+    "delete_file",
+    "switch_workspace",
+    "memory_store",
+    "memory_update",
+    "add_event",
+    "add_task",
+    "update_event",
+    "update_task",
+    "delete_schedule_data",
+    "create_scheduled_job",
+    "delete_scheduled_job",
+)
+
 
 def _merge_allowed_tools(
     allowed_tools: Optional[list[str]],
@@ -116,7 +132,7 @@ def _build_subagent_profile(ctx: RunnerContext) -> CoreProfile:
         max_total_tokens=max_tokens,
         max_context_tokens=max_ctx_tokens,
     )
-    profile.deny_tools = parent_deny
+    profile.deny_tools = list(parent_deny)
     profile.tool_template = parent_template
     profile.permission_mode = perm_mode  # type: ignore[assignment]
     profile.allow_dangerous_commands = allow_dangerous
@@ -124,15 +140,32 @@ def _build_subagent_profile(ctx: RunnerContext) -> CoreProfile:
     profile.approvals_reviewer = approvals_reviewer
     profile.bash_workspace_admin = bash_ws_admin
     profile.allow_workspace_switch = allow_ws_switch
+
+    if ctx.spec.access_mode == "read_only":
+        deny_set = set(profile.deny_tools)
+        for tool_name in READ_ONLY_DENY_TOOLS:
+            if tool_name not in deny_set:
+                profile.deny_tools.append(tool_name)
+                deny_set.add(tool_name)
+        profile.allow_dangerous_commands = False
+        profile.approval_bypass_enabled = False
+        profile.bash_workspace_admin = False
+        profile.allow_workspace_switch = False
     return profile
 
 
 def _format_initial_prompt(ctx: RunnerContext) -> str:
+    mode_line = (
+        "- 访问模式：read_only（技术层只读限制，禁止修改/写入/删除文件或状态）。\n"
+        if ctx.spec.access_mode == "read_only"
+        else ""
+    )
     header = (
         f"[系统说明] 你是一个运行在子 Thread 上的子任务 Agent。\n"
         f"- 你的 Thread ID: {ctx.child_thread_id}\n"
         f"- 你的 Session ID: {ctx.child_session_id}\n"
         f"- 父会话 Session ID: {ctx.parent_session_id}\n"
+        f"{mode_line}"
         f"- 规则：完成任务后直接输出最终结果作为本轮回复，系统会自动把结果投递给父 Thread，**不要**额外调用 `send_message_to_agent` 汇报完成。\n"
         f"- 仅在任务中途确实需要向父会话或兄弟子任务提问/协作时，才调用 `send_message_to_agent`。\n"
     )
@@ -288,6 +321,47 @@ class NativeRunner:
             ctx.scheduler,
         )
 
+        recent_tools: list[dict[str, Any]] = []
+        step_counter = [0]
+
+        def _make_progress_hooks() -> Any:
+            if ctx.on_progress is None:
+                return None
+            from agent_core.interfaces.models import AgentHooks
+
+            cb = ctx.on_progress
+
+            async def _on_trace(ev: dict[str, Any]) -> None:
+                if not isinstance(ev, dict):
+                    return
+                ev_type = str(ev.get("type") or "").strip()
+                name = str(ev.get("name") or ev.get("tool_name") or "").strip()
+                if not name and ev_type not in ("tool_call", "tool_result"):
+                    return
+                step_counter[0] += 1
+                status = "completed" if ev_type == "tool_result" else "in_progress"
+                item = {
+                    "title": name or ev_type,
+                    "status": status,
+                }
+                recent_tools.append(item)
+                if len(recent_tools) > 8:
+                    del recent_tools[:-8]
+                try:
+                    await cb(
+                        {
+                            "phase": "running",
+                            "step_count": step_counter[0],
+                            "current_tool": item["title"],
+                            "current_status": status,
+                            "recent_tools": list(recent_tools),
+                        }
+                    )
+                except Exception:
+                    pass
+
+            return AgentHooks(on_trace_event=_on_trace)
+
         # Attach parent_session_id / task_description metadata to CorePool entry if live
         def _build_metadata(
             *,
@@ -310,6 +384,9 @@ class NativeRunner:
                 "_subagent_parent_session_id": ctx.parent_session_id,
                 "_subagent_task_description": ctx.spec.task,
             }
+            hooks = _make_progress_hooks()
+            if hooks is not None:
+                md["_hooks"] = hooks
             if ctx.caller_os_user:
                 md["_principal_os_user"] = ctx.caller_os_user
             if ctx.caller_memory_dir:

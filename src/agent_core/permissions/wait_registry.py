@@ -67,14 +67,22 @@ def get_permission_notify_hook() -> Optional[Callable[[str, Dict[str, Any]], Non
     return _notify_hook
 
 
-def has_permission_notify_channel(session_id: str = "") -> bool:
-    """Return True if any IPC stream or global hook can deliver a permission prompt."""
+def has_permission_notify_channel(
+    session_id: str = "",
+    *,
+    feishu_chat_id: str = "",
+) -> bool:
+    """Return True if any IPC stream or reachable global hook can deliver a permission prompt."""
     if _permission_ipc_stream_notify.get() is not None:
         return True
     sid = str(session_id or "").strip()
     if sid and sid in _permission_session_stream_notify:
         return True
-    return _notify_hook is not None
+    if _notify_hook is None:
+        return False
+    if getattr(_notify_hook, "_requires_feishu_chat_id", False):
+        return bool(str(feishu_chat_id or "").strip())
+    return True
 
 
 @dataclass

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -57,6 +58,29 @@ def _role_allowed(caller_role: str, allowed_roles: list[str]) -> bool:
     return "*" in allowed or role in allowed
 
 
+def _format_smart_preview(
+    text: str,
+    *,
+    child_thread_id: str,
+    inline_limit: int = 2500,
+    edge_chars: int = 1200,
+) -> tuple[str, bool]:
+    """Return ``(preview, was_truncated)`` keeping both head and tail so conclusions are never lost."""
+    src = (text or "").strip()
+    if len(src) <= inline_limit:
+        return src, False
+    omitted = len(src) - edge_chars * 2
+    head = src[:edge_chars].rstrip()
+    tail = src[-edge_chars:].lstrip()
+    body = (
+        f"{head}\n\n"
+        f"…（中间省略 {omitted} 字符，完整内容请调用 "
+        f"get_subagent_status(thread_id='{child_thread_id}', include_full_result=True)）…\n\n"
+        f"{tail}"
+    )
+    return body, True
+
+
 @dataclass
 class _LiveRun:
     child_thread_id: str
@@ -70,6 +94,24 @@ class _LiveRun:
     wake_on_complete: bool = True
     consumed_by_wait: bool = False
     cancelled_by_parent: bool = False
+    batch_id: Optional[str] = None
+    human_initiated: bool = False
+    followup_prompt: Optional[str] = None
+    progress: dict[str, Any] = field(default_factory=dict)
+    last_progress_persist_monotonic: float = 0.0
+
+
+@dataclass
+class _BatchBarrier:
+    batch_id: str
+    parent_session_id: str
+    parent_thread_id: str
+    owner_ref: str
+    child_ids: list[str]
+    completed: dict[str, SubagentOutcome] = field(default_factory=dict)
+    labels: dict[str, str] = field(default_factory=dict)
+    finalized: bool = True
+    notified: bool = False
 
 
 class SubagentManager:
@@ -95,10 +137,137 @@ class SubagentManager:
         self._runners: dict[RunnerKind, SubagentRunner] = {}
         self._live: dict[str, _LiveRun] = {}
         self._waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
+        self._batches: dict[str, _BatchBarrier] = {}
         # Register built-in Native, Zed ACP, and Linux Foundation A2A runners
         self.register_runner(NativeRunner())
         self.register_runner(ACPRunner(config=config))
         self.register_runner(A2ARunner(config=config))
+
+    def begin_batch(
+        self,
+        *,
+        batch_id: str,
+        parent_session_id: str,
+        parent_thread_id: str,
+        owner_ref: str,
+    ) -> None:
+        """Open a parallel batch barrier before spawning children so fast completions cannot race."""
+        bid = str(batch_id or "").strip()
+        if not bid:
+            return
+        self._batches[bid] = _BatchBarrier(
+            batch_id=bid,
+            parent_session_id=parent_session_id,
+            parent_thread_id=parent_thread_id,
+            owner_ref=owner_ref,
+            child_ids=[],
+            finalized=False,
+        )
+
+    async def finalize_batch(self, batch_id: str, child_ids: list[str]) -> None:
+        bid = str(batch_id or "").strip()
+        batch = self._batches.get(bid)
+        if batch is None:
+            return
+        cleaned = [str(cid).strip() for cid in child_ids if str(cid).strip()]
+        if not cleaned:
+            self._batches.pop(bid, None)
+            return
+        batch.child_ids = cleaned
+        batch.finalized = True
+        if not batch.notified and all(cid in batch.completed for cid in batch.child_ids):
+            batch.notified = True
+            self._batches.pop(bid, None)
+            await self._deliver_batch_inbox(batch)
+
+    def register_batch(
+        self,
+        *,
+        batch_id: str,
+        parent_session_id: str,
+        parent_thread_id: str,
+        owner_ref: str,
+        child_ids: list[str],
+    ) -> None:
+        """Register a parallel batch barrier so parent inbox wakes once when all children finish."""
+        bid = str(batch_id or "").strip()
+        cleaned = [str(cid).strip() for cid in child_ids if str(cid).strip()]
+        if not bid or not cleaned:
+            return
+        self._batches[bid] = _BatchBarrier(
+            batch_id=bid,
+            parent_session_id=parent_session_id,
+            parent_thread_id=parent_thread_id,
+            owner_ref=owner_ref,
+            child_ids=cleaned,
+            finalized=True,
+        )
+
+    def _make_progress_callback(
+        self, live: _LiveRun, store: "ThreadStore"
+    ):
+        async def _on_progress(payload: dict[str, Any]) -> None:
+            if not isinstance(payload, dict):
+                return
+            snap = dict(payload)
+            snap["updated_at"] = _utc_now()
+            live.progress = snap
+            now = time.monotonic()
+            if now - live.last_progress_persist_monotonic >= 1.5:
+                live.last_progress_persist_monotonic = now
+                try:
+                    store.update_thread_meta(live.child_thread_id, {"progress": snap})
+                except Exception:
+                    pass
+
+        return _on_progress
+
+    def notify_parent_query_from_child(
+        self,
+        *,
+        child_session_id: str,
+        parent_session_id: str,
+        message_id: str,
+        content: str,
+    ) -> bool:
+        """If parent is blocked inside ``wait_subagent`` waiting on this child, wake it immediately.
+
+        Prevents deadlock when a running Native subagent sends a ``require_reply=True`` P2P
+        query to its parent while the parent turn is suspended in ``wait_subagent``.
+        """
+        c_parsed = parse_thread_session_id(child_session_id)
+        if c_parsed is None:
+            return False
+        owner_ref, child_tid = c_parsed
+        live = self._live.get(child_tid)
+        if live is None or live.parent_session_id != parent_session_id:
+            return False
+        waiters = self._waiters.pop(child_tid, [])
+        if not waiters:
+            return False
+        store = resolve_thread_store(owner_ref)
+        snapshot: dict[str, Any]
+        if store is not None:
+            try:
+                snapshot = self.format_status_from_store(
+                    store, child_tid, include_full_result=False
+                )
+            except Exception:
+                snapshot = {"thread_id": child_tid, "subagent_id": child_tid}
+        else:
+            snapshot = {"thread_id": child_tid, "subagent_id": child_tid}
+        snapshot["status"] = "waiting_parent_reply"
+        snapshot["pending_query"] = {
+            "message_id": message_id,
+            "sender_session": child_session_id,
+            "content": content,
+        }
+        woke = False
+        for fut in waiters:
+            if not fut.done():
+                fut.set_result(snapshot)
+                woke = True
+        return woke
 
     def attach_runtime(
         self,
@@ -335,7 +504,10 @@ class SubagentManager:
             "external_task_id": None,
             "external_endpoint": None,
             "cwd": spec.cwd,
+            "access_mode": spec.access_mode,
+            "batch_id": spec.batch_id,
             "turn_count": 1,
+            "progress": {"phase": "starting", "step_count": 0, "updated_at": _utc_now()},
         }
         child_meta = store.create_thread(
             kind="subagent",
@@ -357,8 +529,22 @@ class SubagentManager:
             timeout_seconds=spec.timeout_seconds,
             wake_on_complete=spec.wake_on_complete,
             title=title,
+            access_mode=spec.access_mode,
+            batch_id=spec.batch_id,
         )
 
+        live = _LiveRun(
+            child_thread_id=child_tid,
+            child_session_id=child_sid,
+            parent_thread_id=parent_thread_id,
+            parent_session_id=parent_session_id,
+            owner_ref=owner_ref,
+            runner=runner_kind,
+            agent_name=agent_name,
+            wake_on_complete=spec.wake_on_complete,
+            batch_id=spec.batch_id,
+            progress=dict(initial_meta["progress"]),
+        )
         ctx = RunnerContext(
             owner_ref=owner_ref,
             parent_session_id=parent_session_id,
@@ -376,18 +562,9 @@ class SubagentManager:
             scheduler=self._effective_scheduler(),
             coordinator=self._effective_coordinator(),
             config=self.config,
+            on_progress=self._make_progress_callback(live, store),
         )
 
-        live = _LiveRun(
-            child_thread_id=child_tid,
-            child_session_id=child_sid,
-            parent_thread_id=parent_thread_id,
-            parent_session_id=parent_session_id,
-            owner_ref=owner_ref,
-            runner=runner_kind,
-            agent_name=agent_name,
-            wake_on_complete=spec.wake_on_complete,
-        )
         self._live[child_tid] = live
         live.task = asyncio.create_task(
             self._run_lifecycle(live, runner, ctx, turn_seq=1),
@@ -403,6 +580,7 @@ class SubagentManager:
             runner=runner_kind,
             agent_name=agent_name,
             status="running",
+            access_mode=spec.access_mode,
         )
 
     async def _run_lifecycle(
@@ -457,6 +635,28 @@ class SubagentManager:
         if woke_waiters:
             live.consumed_by_wait = True
 
+        # Batch barrier handling (create_parallel_subagents(..., batch_wake_mode="all"))
+        if live.batch_id and live.batch_id in self._batches:
+            batch = self._batches[live.batch_id]
+            label = f"{live.runner}:{live.agent_name}" if live.agent_name else live.runner
+            batch.completed[live.child_thread_id] = outcome
+            batch.labels[live.child_thread_id] = label
+            if (
+                batch.finalized
+                and not batch.notified
+                and batch.child_ids
+                and all(cid in batch.completed for cid in batch.child_ids)
+            ):
+                batch.notified = True
+                self._batches.pop(live.batch_id, None)
+                if not live.consumed_by_wait and not live.cancelled_by_parent:
+                    await self._deliver_batch_inbox(batch)
+            return
+
+        if live.human_initiated and not live.cancelled_by_parent:
+            await self._deliver_human_followup_sync(live, outcome, turn_seq=turn_seq)
+            return
+
         should_notify_parent = (
             live.wake_on_complete
             and not live.consumed_by_wait
@@ -472,6 +672,9 @@ class SubagentManager:
         live: _LiveRun,
         outcome: SubagentOutcome,
     ) -> None:
+        final_progress = dict(live.progress or {})
+        final_progress["phase"] = outcome.status
+        final_progress["updated_at"] = _utc_now()
         patch: dict[str, Any] = {
             "run_status": outcome.status,
             "result_text": outcome.output_text or None,
@@ -480,6 +683,7 @@ class SubagentManager:
             "completed_at": (
                 _utc_now() if outcome.status in TERMINAL_RUN_STATUSES else None
             ),
+            "progress": final_progress,
         }
         if outcome.external_session_id:
             patch["external_session_id"] = outcome.external_session_id
@@ -510,6 +714,101 @@ class SubagentManager:
                 resolved_any = True
         return resolved_any
 
+    async def _deliver_human_followup_sync(
+        self, live: _LiveRun, outcome: SubagentOutcome, *, turn_seq: int
+    ) -> None:
+        """Passively sync a human right-sidebar follow-up into the parent Thread's inbox (wake=False)."""
+        label = (
+            f"{live.runner}:{live.agent_name}" if live.agent_name else live.runner
+        )
+        preview_src = (
+            outcome.output_text.strip()
+            if outcome.output_text
+            else (outcome.error or "")
+        )
+        preview, _ = _format_smart_preview(
+            preview_src,
+            child_thread_id=live.child_thread_id,
+            inline_limit=1600,
+            edge_chars=750,
+        )
+        prompt_snip = (live.followup_prompt or "").strip()[:300]
+        text = (
+            f"[人工在子任务 {live.child_thread_id} ({label}) 补充了一轮交互]\n"
+            f"人工追问：{prompt_snip}\n"
+            f"子任务回复（{outcome.status}）：\n{preview or '（无正文）'}"
+        )
+        payload = {
+            "subagent_id": live.child_thread_id,
+            "thread_id": live.child_thread_id,
+            "session_id": live.child_session_id,
+            "runner": live.runner,
+            "agent": live.agent_name,
+            "status": outcome.status,
+            "summary": preview,
+            "text": text,
+            "human_initiated": True,
+            "artifact_count": len(outcome.artifacts or []),
+        }
+        dedupe_key = f"subagent:human:{live.child_thread_id}:t{turn_seq}:{outcome.status}"
+        deliver_thread_inbox(
+            live.parent_session_id,
+            kind="subagent",
+            payload=payload,
+            wake=False,
+            dedupe_key=dedupe_key,
+            text=text,
+        )
+
+    async def _deliver_batch_inbox(self, batch: _BatchBarrier) -> None:
+        """Deliver one consolidated wake event when all children in a parallel batch finish."""
+        total = len(batch.child_ids)
+        ok_cnt = sum(
+            1
+            for cid in batch.child_ids
+            if batch.completed.get(cid) and batch.completed[cid].status == "completed"
+        )
+        lines = [f"[并行子任务批次完成（{ok_cnt}/{total} 成功）]"]
+        for cid in batch.child_ids:
+            out = batch.completed.get(cid)
+            label = batch.labels.get(cid) or "subagent"
+            if out is None:
+                lines.append(f"- {cid} ({label}): 未知状态")
+                continue
+            raw = (out.output_text or "").strip() or (out.error or "")
+            snip, _ = _format_smart_preview(
+                raw, child_thread_id=cid, inline_limit=700, edge_chars=320
+            )
+            lines.append(f"- {cid} ({label}) [{out.status}]:\n{snip or '（无正文）'}")
+        lines.append(
+            "（如需任意子任务的完整输出或执行轨迹，请调用 get_subagent_status(thread_id=..., include_full_result=True, include_trace=True)）"
+        )
+        text = "\n".join(lines)
+        payload = {
+            "batch_id": batch.batch_id,
+            "thread_ids": list(batch.child_ids),
+            "status": "completed" if ok_cnt == total else "partial",
+            "summary": f"并行批次 {ok_cnt}/{total} 完成",
+            "text": text,
+        }
+        delivered = deliver_thread_inbox(
+            batch.parent_session_id,
+            kind="subagent",
+            payload=payload,
+            wake=True,
+            dedupe_key=f"subagent_batch:{batch.batch_id}",
+            text=text,
+        )
+        if delivered:
+            wake_thread_inbox_if_pending(
+                batch.parent_session_id,
+                scheduler=self._effective_scheduler(),
+                core_pool=self._core_pool,
+                chat_id_hint=feishu_chat_hint_for_thread_session(
+                    batch.parent_session_id
+                ),
+            )
+
     async def _deliver_parent_inbox(
         self, live: _LiveRun, outcome: SubagentOutcome, *, turn_seq: int
     ) -> None:
@@ -521,23 +820,49 @@ class SubagentManager:
             if outcome.output_text
             else (outcome.error or "")
         )
-        preview = preview_src[:600] + ("…" if len(preview_src) > 600 else "")
+        preview, was_truncated = _format_smart_preview(
+            preview_src, child_thread_id=live.child_thread_id
+        )
+        meta_bits: list[str] = []
+        step_cnt = int((live.progress or {}).get("step_count") or 0)
+        if step_cnt > 0:
+            meta_bits.append(f"工具步数 {step_cnt}")
+        perm_decs = (outcome.metadata or {}).get("permission_decisions") or []
+        denied_cnt = sum(
+            1 for p in perm_decs if isinstance(p, dict) and p.get("status") == "denied"
+        )
+        if denied_cnt > 0:
+            meta_bits.append(f"拒权 {denied_cnt} 次")
+        if outcome.artifacts:
+            names = ", ".join(a.name for a in outcome.artifacts[:4] if a.name)
+            meta_bits.append(f"产物: {names}" if names else f"产物 {len(outcome.artifacts)} 项")
+        meta_line = f"[统计: {' | '.join(meta_bits)}]\n" if meta_bits else ""
+
         if outcome.status == "completed":
+            tail_hint = (
+                f"（输出已省略中间部分，如需全文或执行轨迹请调 get_subagent_status(thread_id='{live.child_thread_id}', include_full_result=True, include_trace=True)；"
+                f"如需继续追问请调 send_message_to_agent）"
+                if was_truncated
+                else f"（如需查看工具轨迹请调 get_subagent_status(thread_id='{live.child_thread_id}', include_trace=True)；"
+                f"如需继续追问请调 send_message_to_agent）"
+            )
             text = (
                 f"[子任务 {live.child_thread_id} ({label}) 完成]\n"
+                f"{meta_line}"
                 f"{preview}\n"
-                f"（如需完整输出或产物详情，请调用 get_subagent_status(thread_id='{live.child_thread_id}', include_full_result=True)；"
-                f"如需继续追问，请调用 send_message_to_agent）"
+                f"{tail_hint}"
             )
         elif outcome.status == "waiting_input":
             text = (
                 f"[子任务 {live.child_thread_id} ({label}) 等待输入]\n"
+                f"{meta_line}"
                 f"{preview}\n"
                 f"（请调用 send_message_to_agent(target='{live.child_thread_id}', content=...) 回复该子任务以继续执行）"
             )
         else:
             text = (
                 f"[子任务 {live.child_thread_id} ({label}) {outcome.status}]\n"
+                f"{meta_line}"
                 f"原因: {preview or '未知错误'}"
             )
 
@@ -548,7 +873,7 @@ class SubagentManager:
             "runner": live.runner,
             "agent": live.agent_name,
             "status": outcome.status,
-            "summary": preview,
+            "summary": preview[:240],
             "text": text,
             "artifact_count": len(outcome.artifacts or []),
         }
@@ -577,6 +902,7 @@ class SubagentManager:
         child_thread_id: str,
         *,
         include_full_result: bool = False,
+        include_trace: bool = False,
     ) -> dict[str, Any]:
         meta = store.get_thread(child_thread_id)
         if meta is None:
@@ -595,13 +921,16 @@ class SubagentManager:
             "runner": info.get("runner") or "native",
             "status": run_status,
             "title": meta.title,
-            "task_description": str(info.get("task_description") or "")[:200],
+            "task_description": str(info.get("task_description") or "")[:240],
             "head_seq": meta.head_seq,
+            "turn_count": int(info.get("turn_count") or 1),
             "created_at": info.get("created_at") or meta.created_at,
             "updated_at": meta.updated_at,
         }
         if info.get("agent_name"):
             row["agent"] = info["agent_name"]
+        if info.get("access_mode"):
+            row["access_mode"] = info["access_mode"]
         if info.get("completed_at"):
             row["completed_at"] = info["completed_at"]
         if info.get("external_session_id"):
@@ -610,6 +939,9 @@ class SubagentManager:
             row["external_task_id"] = info["external_task_id"]
         if info.get("error"):
             row["error"] = info["error"]
+        progress = (live.progress if (live is not None and live.progress) else info.get("progress"))
+        if isinstance(progress, dict) and progress:
+            row["progress"] = progress
         artifacts = info.get("artifacts")
         if isinstance(artifacts, list) and artifacts:
             row["artifacts"] = artifacts
@@ -621,6 +953,28 @@ class SubagentManager:
                 row["result_preview"] = (
                     res_text[:500] + ("…" if len(res_text) > 500 else "")
                 )
+        if include_trace:
+            traces: list[dict[str, Any]] = []
+            try:
+                for ev in store.events_after(child_thread_id, 0):
+                    if ev.kind == "tool_trace":
+                        pl = ev.payload if isinstance(ev.payload, dict) else {}
+                        traces.append(
+                            {
+                                "seq": ev.seq,
+                                "text": ev.text,
+                                "type": pl.get("type") or "tool_trace",
+                                "title": pl.get("title") or pl.get("name") or "",
+                                "status": pl.get("status") or "",
+                                "source": pl.get("source") or "",
+                                "reason": pl.get("reason") or "",
+                                "created_at": ev.created_at,
+                            }
+                        )
+            except Exception:
+                pass
+            row["trace"] = traces[-40:]
+            row["trace_count"] = len(traces)
         return row
 
     def get_status(
@@ -630,6 +984,7 @@ class SubagentManager:
         *,
         caller_parent_thread_id: Optional[str] = None,
         include_full_result: bool = False,
+        include_trace: bool = False,
         thread_store: Optional["ThreadStore"] = None,
     ) -> dict[str, Any]:
         store = thread_store if thread_store is not None else self._resolve_store(owner_ref)
@@ -645,8 +1000,88 @@ class SubagentManager:
                 f"子 Thread {child_thread_id} 不属于当前父 Thread {caller_parent_thread_id}"
             )
         return self.format_status_from_store(
-            store, child_thread_id, include_full_result=include_full_result
+            store,
+            child_thread_id,
+            include_full_result=include_full_result,
+            include_trace=include_trace,
         )
+
+    def list_children(
+        self,
+        owner_ref: str,
+        parent_thread_id: str,
+        *,
+        limit: int = 50,
+        thread_store: Optional["ThreadStore"] = None,
+    ) -> list[dict[str, Any]]:
+        """List child subagent threads attached to ``parent_thread_id`` (running first, then newest)."""
+        store = thread_store if thread_store is not None else self._resolve_store(owner_ref)
+        children = store.list_child_threads(
+            parent_thread_id, kinds=["subagent"], include_archived=True, limit=limit
+        )
+        rows = [
+            self.format_status_from_store(
+                store, m.thread_id, include_full_result=False, include_trace=False
+            )
+            for m in children
+        ]
+        rows.sort(
+            key=lambda r: (
+                0 if r.get("status") == "running" else 1,
+                str(r.get("updated_at") or ""),
+            ),
+            reverse=False,
+        )
+        # Running items sorted newest-first, non-running sorted newest-first
+        running = sorted(
+            [r for r in rows if r.get("status") == "running"],
+            key=lambda r: str(r.get("updated_at") or ""),
+            reverse=True,
+        )
+        rest = sorted(
+            [r for r in rows if r.get("status") != "running"],
+            key=lambda r: str(r.get("updated_at") or ""),
+            reverse=True,
+        )
+        return running + rest
+
+    def get_detail(
+        self,
+        owner_ref: str,
+        child_thread_id: str,
+        *,
+        caller_parent_thread_id: Optional[str] = None,
+        thread_store: Optional["ThreadStore"] = None,
+    ) -> dict[str, Any]:
+        """Return full status, progress, artifacts, and chronological events for UI inspection."""
+        store = thread_store if thread_store is not None else self._resolve_store(owner_ref)
+        status = self.get_status(
+            owner_ref,
+            child_thread_id,
+            caller_parent_thread_id=caller_parent_thread_id,
+            include_full_result=True,
+            include_trace=True,
+            thread_store=store,
+        )
+        events_out: list[dict[str, Any]] = []
+        try:
+            for ev in store.events_after(child_thread_id, 0):
+                pl = ev.payload if isinstance(ev.payload, dict) else {}
+                events_out.append(
+                    {
+                        "seq": ev.seq,
+                        "kind": ev.kind,
+                        "role": ev.role,
+                        "text": ev.text,
+                        "author_ref": ev.author_ref,
+                        "created_at": ev.created_at,
+                        "payload": pl,
+                    }
+                )
+        except Exception:
+            pass
+        status["events"] = events_out
+        return status
 
     async def wait(
         self,
@@ -781,6 +1216,7 @@ class SubagentManager:
         caller_os_user: Optional[str] = None,
         caller_memory_dir: Optional[str] = None,
         caller_channel_id: Optional[str] = None,
+        human_initiated: bool = False,
         thread_store: Optional["ThreadStore"] = None,
     ) -> dict[str, Any]:
         """Send a follow-up turn to an existing child Thread (Native, ACP, or A2A)."""
@@ -818,9 +1254,15 @@ class SubagentManager:
             raise RuntimeError(f"未注册 {runner_kind} runner")
 
         next_turn = int(info.get("turn_count") or 1) + 1
+        start_progress = {"phase": "running", "step_count": 0, "updated_at": _utc_now()}
         store.update_thread_meta(
             child_thread_id,
-            {"run_status": "running", "turn_count": next_turn, "error": None},
+            {
+                "run_status": "running",
+                "turn_count": next_turn,
+                "error": None,
+                "progress": start_progress,
+            },
         )
         os_user, mem_dir = self._resolve_owner_paths(
             owner_ref,
@@ -834,13 +1276,29 @@ class SubagentManager:
             or "cli"
         )
         child_sid = make_thread_session_id(owner_ref, child_thread_id)
+        saved_access_mode = info.get("access_mode")
         spec = SubagentSpec(
             task=str(info.get("task_description") or ""),
             runner=runner_kind,
             agent_name=agent_name,
             cwd=info.get("cwd"),
             timeout_seconds=timeout_seconds,
-            wake_on_complete=not require_reply,
+            wake_on_complete=(False if human_initiated else (not require_reply)),
+            access_mode=saved_access_mode if saved_access_mode in ("read_only", "workspace_write", "full") else None,
+        )
+        live = _LiveRun(
+            child_thread_id=child_thread_id,
+            child_session_id=child_sid,
+            parent_thread_id=meta.parent_thread_id or parent_thread_id,
+            parent_session_id=parent_session_id,
+            owner_ref=owner_ref,
+            runner=runner_kind,
+            agent_name=agent_name,
+            wake_on_complete=(False if human_initiated else (not require_reply)),
+            consumed_by_wait=require_reply,
+            human_initiated=human_initiated,
+            followup_prompt=message,
+            progress=dict(start_progress),
         )
         ctx = RunnerContext(
             owner_ref=owner_ref,
@@ -859,6 +1317,7 @@ class SubagentManager:
             scheduler=self._effective_scheduler(),
             coordinator=self._effective_coordinator(),
             config=self.config,
+            on_progress=self._make_progress_callback(live, store),
             extra={
                 "external_session_id": info.get("external_session_id"),
                 "external_task_id": info.get("external_task_id"),
@@ -866,17 +1325,6 @@ class SubagentManager:
             },
         )
 
-        live = _LiveRun(
-            child_thread_id=child_thread_id,
-            child_session_id=child_sid,
-            parent_thread_id=meta.parent_thread_id or parent_thread_id,
-            parent_session_id=parent_session_id,
-            owner_ref=owner_ref,
-            runner=runner_kind,
-            agent_name=agent_name,
-            wake_on_complete=not require_reply,
-            consumed_by_wait=require_reply,
-        )
         self._live[child_thread_id] = live
 
         if require_reply:

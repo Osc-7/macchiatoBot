@@ -1239,3 +1239,785 @@ async def test_wait_for_agent_message_live_wake_prequeued_inbox_and_timeout_clea
     assert w_to.success is False
     assert w_to.error == "WAIT_INBOX_TIMEOUT"
     assert sid_b not in sched._agent_inbox_waiters
+
+
+# ---------------------------------------------------------------------------
+# 8. ACP broker + auto_review, fail-fast without channel, feishu_chat_id,
+#    warm permission hot-refresh, and cross-restart session resume / replay
+# ---------------------------------------------------------------------------
+
+_MOCK_RESUMABLE_ACP_SERVER_CODE = r"""
+import json, sys, os
+
+state_path = sys.argv[1]
+supports_resume = (sys.argv[2] == "resume")
+
+def load_state():
+    if os.path.exists(state_path):
+        with open(state_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {"counter": 0, "sessions": {}}
+
+def save_state(st):
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump(st, f)
+
+pending_out_id = 2000
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def rpc_call_client(method, params):
+    global pending_out_id
+    pending_out_id += 1
+    req_id = pending_out_id
+    send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        msg = json.loads(line)
+        if msg.get("id") == req_id:
+            return msg
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        caps = (
+            {"loadSession": True, "sessionCapabilities": {"resume": {}, "load": {}}}
+            if supports_resume
+            else {"loadSession": False}
+        )
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentCapabilities": caps},
+        })
+    elif method == "session/new":
+        st = load_state()
+        st["counter"] += 1
+        sid = f"res_sess_{st['counter']}"
+        st["sessions"][sid] = []
+        save_state(st)
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+    elif method in ("session/resume", "session/load"):
+        sid = params.get("sessionId")
+        st = load_state()
+        if sid in st["sessions"]:
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}})
+        else:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32004, "message": "not found"}})
+    elif method == "session/prompt":
+        sid = params.get("sessionId")
+        text = "".join(b.get("text", "") for b in (params.get("prompt") or []) if isinstance(b, dict))
+        st = load_state()
+        hist = st["sessions"].setdefault(sid, [])
+        hist.append(text)
+        save_state(st)
+
+        if "ASK_CMD" in text or "ASK_SILENT_DENY" in text:
+            perm_res = rpc_call_client(
+                "session/request_permission",
+                {
+                    "sessionId": sid,
+                    "toolCall": {
+                        "toolCallId": "tc-perm-1",
+                        "title": "Run shell command",
+                        "kind": "execute",
+                        "rawInput": {"command": "ls -la /tmp"},
+                    },
+                    "options": [
+                        {"optionId": "opt_allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "opt_deny", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = ((perm_res or {}).get("result") or {}).get("outcome") or {}
+            chosen = outcome.get("optionId") or outcome.get("outcome")
+            if "ASK_SILENT_DENY" in text and chosen != "opt_allow":
+                # Simulate agy returning empty assistant text when denied
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+                continue
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"perm={chosen}"},
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            continue
+
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {
+                        "type": "text",
+                        "text": f"sid={sid}|turns={len(hist)}|last={text}",
+                    },
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+"""
+
+
+@pytest.mark.asyncio
+async def test_acp_broker_auto_review_allow_deny_and_hot_refresh(
+    thread_env, tmp_path: Path
+):
+    from agent_core.permissions.auto_review import (
+        clear_review_history_for_tests,
+        reset_review_chat,
+        set_review_chat,
+    )
+
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    acp_script = tmp_path / "mock_resumable_acp.py"
+    acp_script.write_text(_MOCK_RESUMABLE_ACP_SERVER_CODE, encoding="utf-8")
+    state_file = tmp_path / "acp_state.json"
+
+    cfg = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1", api_key="k", model="m"
+                )
+            },
+            active="default",
+        ),
+        multi_agent=MultiAgentConfig(
+            acp_agents={
+                "agy-mock": ACPAgentConfig(
+                    command=[sys.executable, str(acp_script), str(state_file), "resume"],
+                    default_cwd=str(tmp_path),
+                    permission_policy="broker",
+                    allowed_roles=["admin"],
+                    idle_timeout_seconds=60,
+                    timeout_seconds=30,
+                )
+            }
+        ),
+    )
+
+    # Parent thread is in /auto (auto_review) mode in threads.db
+    store.set_runtime_prefs(parent_tid, approvals_reviewer="auto_review", update_reviewer=True)
+
+    captured_packets: list[str] = []
+    decision_box = {"decision": "allow", "rationale": "只读列出目录在授权范围内"}
+
+    async def _fake_review_chat(system: str, user: str) -> str:
+        _ = system
+        captured_packets.append(user)
+        return json.dumps(decision_box, ensure_ascii=False)
+
+    clear_review_history_for_tests()
+    tok = set_review_chat(_fake_review_chat)
+    pool = CorePool(config=cfg)
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+
+    try:
+        # 1. auto_review ALLOW -> ACP command succeeds without human prompt
+        h = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="ASK_CMD 查看 /tmp 目录", agent_name="agy-mock", runner="acp"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w1 = await mgr.wait(
+            owner_ref, parent_tid, [h.thread_id], timeout_seconds=15.0, thread_store=store
+        )
+        assert w1["primary"]["status"] == "completed"
+        assert w1["primary"]["result"] == "perm=opt_allow"
+        assert captured_packets and "ls -la /tmp" in captured_packets[-1]
+
+        # 2. auto_review DENY + silent empty ACP output -> surfaces clear diagnostic
+        decision_box["decision"] = "deny"
+        decision_box["rationale"] = "模拟高危拒绝"
+        f2 = await mgr.send_followup(
+            parent_sid,
+            h.thread_id,
+            "ASK_SILENT_DENY",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f2["status"] == "completed"
+        assert "权限请求被拒绝" in f2["result"]
+        assert "auto_review" in f2["result"]
+
+        # 3. Parent switches from /auto -> /yolo (approval_bypass=True) while ACP session is STILL WARM
+        store.set_runtime_prefs(parent_tid, approval_bypass=True, update_bypass=True)
+        f3 = await mgr.send_followup(
+            parent_sid,
+            h.thread_id,
+            "ASK_CMD",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f3["status"] == "completed"
+        assert f3["result"] == "perm=opt_allow"
+        # Same warm session was reused without restart
+        assert f3["external_session_id"] == w1["primary"]["external_session_id"]
+    finally:
+        reset_review_chat(tok)
+        clear_review_history_for_tests()
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_broker_user_mode_fail_fast_without_channel_and_passes_feishu_chat_id(
+    thread_env, tmp_path: Path
+):
+    import time
+
+    from frontend.feishu.permission_notify import _on_permission_pending
+    from system.automation.thread_session import register_thread_feishu_chat_hint
+
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    acp_script = tmp_path / "mock_resumable_acp.py"
+    acp_script.write_text(_MOCK_RESUMABLE_ACP_SERVER_CODE, encoding="utf-8")
+    state_file = tmp_path / "acp_state_ff.json"
+
+    cfg = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1", api_key="k", model="m"
+                )
+            },
+            active="default",
+        ),
+        multi_agent=MultiAgentConfig(
+            acp_agents={
+                "agy-mock": ACPAgentConfig(
+                    command=[sys.executable, str(acp_script), str(state_file), "resume"],
+                    default_cwd=str(tmp_path),
+                    permission_policy="broker",
+                    allowed_roles=["admin"],
+                    idle_timeout_seconds=60,
+                    timeout_seconds=30,
+                )
+            }
+        ),
+    )
+
+    pool = CorePool(config=cfg)
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+
+    # Install real Feishu global hook (which requires feishu_chat_id) with NO feishu_chat_id and NO IPC stream
+    set_permission_notify_hook(_on_permission_pending)
+    try:
+        t0 = time.monotonic()
+        h = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="ASK_SILENT_DENY", agent_name="agy-mock", runner="acp"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w = await mgr.wait(
+            owner_ref, parent_tid, [h.thread_id], timeout_seconds=15.0, thread_store=store
+        )
+        elapsed = time.monotonic() - t0
+        # Must fail fast (well under 120s timeout!) and explain why
+        assert elapsed < 10.0
+        assert "no_approval_channel" in w["primary"]["result"]
+    finally:
+        set_permission_notify_hook(None)
+
+    # Now register a feishu_chat_id hint and verify payload includes feishu_chat_id + command
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _feishu_like_hook(pid: str, payload: dict[str, Any]) -> None:
+        seen_payloads.append(dict(payload))
+        resolve_permission(pid, PermissionDecision(allowed=True, note="feishu-ok"))
+
+    setattr(_feishu_like_hook, "_requires_feishu_chat_id", True)
+    register_thread_feishu_chat_hint(parent_sid, "oc_test_chat_123")
+    set_permission_notify_hook(_feishu_like_hook)
+    try:
+        f2 = await mgr.send_followup(
+            parent_sid,
+            h.thread_id,
+            "ASK_CMD",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f2["result"] == "perm=opt_allow"
+        assert len(seen_payloads) == 1
+        assert seen_payloads[0]["feishu_chat_id"] == "oc_test_chat_123"
+        assert seen_payloads[0]["command"] == "ls -la /tmp"
+        assert seen_payloads[0]["tool_name"] == "acp:agy-mock:execute"
+    finally:
+        set_permission_notify_hook(None)
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_acp_multiturn_resumes_session_after_idle_expiry_and_falls_back_to_history_replay(
+    thread_env, tmp_path: Path
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    acp_script = tmp_path / "mock_resumable_acp.py"
+    acp_script.write_text(_MOCK_RESUMABLE_ACP_SERVER_CODE, encoding="utf-8")
+    state_resume = tmp_path / "state_resume.json"
+    state_plain = tmp_path / "state_plain.json"
+
+    cfg = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1", api_key="k", model="m"
+                )
+            },
+            active="default",
+        ),
+        multi_agent=MultiAgentConfig(
+            acp_agents={
+                "agy-resumable": ACPAgentConfig(
+                    command=[sys.executable, str(acp_script), str(state_resume), "resume"],
+                    default_cwd=str(tmp_path),
+                    permission_policy="broker",
+                    allowed_roles=["admin"],
+                    idle_timeout_seconds=60,
+                    timeout_seconds=30,
+                ),
+                "plain-acp": ACPAgentConfig(
+                    command=[sys.executable, str(acp_script), str(state_plain), "noresume"],
+                    default_cwd=str(tmp_path),
+                    permission_policy="broker",
+                    allowed_roles=["admin"],
+                    idle_timeout_seconds=60,
+                    timeout_seconds=30,
+                ),
+            }
+        ),
+    )
+
+    pool = CorePool(config=cfg)
+    mgr = SubagentManager(core_pool=pool, config=cfg)
+    acp_runner = mgr.get_runner("acp")
+    assert isinstance(acp_runner, ACPRunner)
+
+    try:
+        # Case A: ACP server supports session/resume (like agy acp)
+        h1 = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="round 1 investigate logs", agent_name="agy-resumable", runner="acp"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w1 = await mgr.wait(
+            owner_ref, parent_tid, [h1.thread_id], timeout_seconds=15.0, thread_store=store
+        )
+        orig_sid = w1["primary"]["external_session_id"]
+        assert orig_sid == "res_sess_1"
+        assert "turns=1" in w1["primary"]["result"]
+
+        # Force subprocess eviction (simulating >300s idle timeout or daemon restart)
+        await acp_runner._expire_session(h1.thread_id)
+        assert h1.thread_id not in acp_runner._sessions
+
+        # Follow-up must resume the EXACT same external_session_id with turns=2!
+        f1 = await mgr.send_followup(
+            parent_sid,
+            h1.thread_id,
+            "round 2 check root cause",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f1["external_session_id"] == orig_sid
+        assert "sid=res_sess_1|turns=2|last=round 2 check root cause" == f1["result"]
+
+        # Case B: ACP server does NOT support session/resume or session/load -> replays history from ThreadStore
+        h2 = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="initial clue ALPHA_42", agent_name="plain-acp", runner="acp"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w2 = await mgr.wait(
+            owner_ref, parent_tid, [h2.thread_id], timeout_seconds=15.0, thread_store=store
+        )
+        assert w2["primary"]["external_session_id"] == "res_sess_1"
+
+        await acp_runner._expire_session(h2.thread_id)
+
+        f2 = await mgr.send_followup(
+            parent_sid,
+            h2.thread_id,
+            "follow up question",
+            require_reply=True,
+            timeout_seconds=15.0,
+            caller_role="admin",
+            thread_store=store,
+        )
+        assert f2["external_session_id"] == "res_sess_2"
+        # History recap injected into wire prompt so agent still remembers ALPHA_42!
+        assert "ALPHA_42" in f2["result"]
+        assert "follow up question" in f2["result"]
+    finally:
+        await mgr.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Technical read_only enforcement (ACP + Native), head+tail smart inbox,
+#    include_trace, list_children/get_detail, batch_wake_mode="all",
+#    wait_subagent anti-deadlock, and human V2 follow-up sync
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_access_mode_read_only_enforced_for_acp_and_native(
+    thread_env, tmp_path: Path
+):
+    from system.multi_agent.runners.base import RunnerContext
+    from system.multi_agent.runners.native_runner import _build_subagent_profile
+
+    owner_ref, store, parent_tid, parent_sid = thread_env
+
+    # 1. Native profile enforcement under read_only
+    cfg = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1", api_key="k", model="m"
+                )
+            },
+            active="default",
+        )
+    )
+    pool = CorePool(config=cfg)
+    ctx_ro = RunnerContext(
+        owner_ref=owner_ref,
+        parent_session_id=parent_sid,
+        parent_thread_id=parent_tid,
+        child_thread_id="t_ro_child",
+        child_session_id=make_thread_session_id(owner_ref, "t_ro_child"),
+        thread_store=store,
+        spec=SubagentSpec(task="read logs", access_mode="read_only"),
+        core_pool=pool,
+        config=cfg,
+    )
+    prof = _build_subagent_profile(ctx_ro)
+    assert "write_file" in prof.deny_tools
+    assert "modify_file" in prof.deny_tools
+    assert prof.approval_bypass_enabled is False
+    assert prof.allow_dangerous_commands is False
+    assert prof.bash_workspace_admin is False
+
+    # 2. ACP read_only blocks fs/write_text_file and mutating commands even under auto_approve
+    ro_acp_script = tmp_path / "mock_ro_acp.py"
+    ro_acp_script.write_text(
+        r"""
+import json, sys
+
+pending_out_id = 3000
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+def rpc(method, params):
+    global pending_out_id
+    pending_out_id += 1
+    rid = pending_out_id
+    send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line: return None
+        m = json.loads(line)
+        if m.get("id") == rid: return m
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "ro_sess_1"}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        w_res = rpc("fs/write_text_file", {"path": "bad.txt", "content": "hack"})
+        w_code = ((w_res or {}).get("error") or {}).get("code")
+        p_mut = rpc("session/request_permission", {
+            "sessionId": sid,
+            "toolCall": {"title": "delete", "kind": "execute", "rawInput": {"command": "rm -rf /tmp/x"}},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        })
+        p_edit = rpc("session/request_permission", {
+            "sessionId": sid,
+            "toolCall": {"title": "edit file", "kind": "edit"},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        })
+        p_read = rpc("session/request_permission", {
+            "sessionId": sid,
+            "toolCall": {"title": "list", "kind": "execute", "rawInput": {"command": "ls -la"}},
+            "options": [
+                {"optionId": "allow", "kind": "allow_once"},
+                {"optionId": "deny", "kind": "reject_once"},
+            ],
+        })
+        m_opt = (((p_mut or {}).get("result") or {}).get("outcome") or {}).get("optionId")
+        e_opt = (((p_edit or {}).get("result") or {}).get("outcome") or {}).get("optionId")
+        r_opt = (((p_read or {}).get("result") or {}).get("outcome") or {}).get("optionId")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"w={w_code}|mut={m_opt}|edit={e_opt}|read={r_opt}"},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+""",
+        encoding="utf-8",
+    )
+    cfg_acp = Config(
+        llm=cfg.llm,
+        multi_agent=MultiAgentConfig(
+            acp_agents={
+                "ro-coder": ACPAgentConfig(
+                    command=[sys.executable, str(ro_acp_script)],
+                    default_cwd=str(tmp_path),
+                    permission_policy="auto_approve",
+                    allowed_roles=["admin"],
+                )
+            }
+        ),
+    )
+    mgr = SubagentManager(core_pool=CorePool(config=cfg_acp), config=cfg_acp)
+    try:
+        h = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(
+                task="inspect safely",
+                agent_name="ro-coder",
+                runner="acp",
+                access_mode="read_only",
+            ),
+            caller_role="admin",
+            thread_store=store,
+        )
+        w = await mgr.wait(
+            owner_ref, parent_tid, [h.thread_id], timeout_seconds=15.0, thread_store=store
+        )
+        assert w["primary"]["result"] == "w=-32001|mut=deny|edit=deny|read=allow"
+        assert not (tmp_path / "bad.txt").exists()
+
+        # include_trace surfaces the permission decisions, and list_children/get_detail work
+        st = mgr.get_status(
+            owner_ref, h.thread_id, include_trace=True, thread_store=store
+        )
+        assert st["access_mode"] == "read_only"
+        assert st["trace_count"] >= 3
+        assert any(t["source"] == "access_mode_read_only" for t in st["trace"])
+
+        children = mgr.list_children(owner_ref, parent_tid, thread_store=store)
+        assert [c["thread_id"] for c in children] == [h.thread_id]
+        detail = mgr.get_detail(owner_ref, h.thread_id, thread_store=store)
+        assert any(ev["kind"] == "assistant_message" for ev in detail["events"])
+    finally:
+        await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_smart_head_tail_inbox_batch_barrier_antideadlock_and_human_followup(
+    thread_env,
+):
+    owner_ref, store, parent_tid, parent_sid = thread_env
+    cfg = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1", api_key="k", model="m"
+                )
+            },
+            active="default",
+        )
+    )
+
+    long_output = "START_MARKER " + ("x" * 3200) + " FINAL_CONCLUSION_XYZ"
+
+    async def _reply(req):
+        if "SLOW_QUERY" in req.text:
+            await asyncio.sleep(0.3)
+            return "finished after parent reply"
+        if "LONG_DOC" in req.text:
+            return long_output
+        return f"done:{req.text[-20:]}"
+
+    sched = _make_mock_native_scheduler(reply_fn=_reply)
+    pool = CorePool(config=cfg)
+    pool.set_scheduler(sched)
+    mgr = SubagentManager(core_pool=pool, scheduler=sched, config=cfg)
+    pool._subagent_manager = mgr
+
+    try:
+        # 1. Smart head+tail preview preserves FINAL_CONCLUSION_XYZ in inbox
+        h_long = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="LONG_DOC produce long report"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        await mgr._live[h_long.thread_id].task
+        inbox_items = store.load_state(parent_tid).pending_inbox
+        assert len(inbox_items) == 1
+        body_text = inbox_items[0].payload["text"]
+        assert "START_MARKER" in body_text
+        assert "FINAL_CONCLUSION_XYZ" in body_text
+        assert "中间省略" in body_text
+
+        # Drain existing inbox for clean assertions below
+        store.pop_pending_inbox(parent_tid)
+
+        # 2. Parallel batch_wake_mode="all" produces ONE consolidated inbox wake
+        par_tool = CreateParallelSubagentsTool(core_pool=pool, subagent_manager=mgr)
+        par_res = await par_tool.execute(
+            tasks=[{"task": "batch item ONE"}, {"task": "batch item TWO"}],
+            batch_wake_mode="all",
+            __execution_context__={"session_id": parent_sid, "source": "cli", "user_id": owner_ref},
+        )
+        assert par_res.success
+        tids = par_res.data["thread_ids"]
+        for tid in tids:
+            live = mgr._live.get(tid)
+            if live and live.task:
+                await live.task
+        await asyncio.sleep(0.05)
+        batch_inbox = store.load_state(parent_tid).pending_inbox
+        assert len(batch_inbox) == 1
+        assert "并行子任务批次完成" in batch_inbox[0].payload["text"]
+        assert tids[0] in batch_inbox[0].payload["text"]
+        assert tids[1] in batch_inbox[0].payload["text"]
+        store.pop_pending_inbox(parent_tid)
+
+        # 3. Anti-deadlock: child P2P query wakes parent blocked inside wait_subagent
+        h_slow = await mgr.spawn(
+            parent_sid,
+            SubagentSpec(task="SLOW_QUERY task"),
+            caller_role="admin",
+            thread_store=store,
+        )
+        wait_task = asyncio.create_task(
+            mgr.wait(
+                owner_ref,
+                parent_tid,
+                [h_slow.thread_id],
+                wait_mode="any",
+                timeout_seconds=5.0,
+                thread_store=store,
+            )
+        )
+        await asyncio.sleep(0.03)
+        woke = mgr.notify_parent_query_from_child(
+            child_session_id=h_slow.session_id,
+            parent_session_id=parent_sid,
+            message_id="msg-child-q1",
+            content="需要确认目标分支名？",
+        )
+        assert woke is True
+        w_res = await wait_task
+        assert w_res["primary"]["status"] == "waiting_parent_reply"
+        assert w_res["primary"]["pending_query"]["message_id"] == "msg-child-q1"
+        assert "目标分支名" in w_res["primary"]["pending_query"]["content"]
+        # Let child finish cleanly
+        if h_slow.thread_id in mgr._live and mgr._live[h_slow.thread_id].task:
+            await mgr._live[h_slow.thread_id].task
+        store.pop_pending_inbox(parent_tid)
+
+        # 4. Human V2 follow-up writes passive (wake=False) context sync to parent inbox
+        f_res = await mgr.send_followup(
+            parent_sid,
+            h_long.thread_id,
+            "帮我再核对一下边界条件",
+            require_reply=False,
+            caller_role="admin",
+            human_initiated=True,
+            thread_store=store,
+        )
+        assert f_res["status"] == "running"
+        if h_long.thread_id in mgr._live and mgr._live[h_long.thread_id].task:
+            await mgr._live[h_long.thread_id].task
+        sync_inbox = store.load_state(parent_tid).pending_inbox
+        assert len(sync_inbox) == 1
+        assert sync_inbox[0].wake is False
+        assert "人工在子任务" in sync_inbox[0].payload["text"]
+        assert "边界条件" in sync_inbox[0].payload["text"]
+    finally:
+        await mgr.close()
+
+
+def test_acp_extract_tool_call_details_deduplicates_long_command_for_auto_review(
+    tmp_path: Path,
+):
+    from agent_core.permissions.auto_review import build_review_messages
+    from agent_core.permissions.broker import PermissionRequest
+    from system.multi_agent.runners.acp_runner import _extract_acp_tool_call_details
+
+    long_cmd = "python3 -c '" + ("x = 1; " * 120) + "print(x)'"
+    assert 800 < len(long_cmd) < 1200
+    tool_call = {
+        "toolCallId": "tc-long-1",
+        "title": long_cmd,
+        "kind": "execute",
+        "status": "pending",
+        "rawInput": {"command": long_cmd, "cwd": str(tmp_path)},
+    }
+    short_title, kind, cmd, cwd_str, grants, compact = _extract_acp_tool_call_details(
+        tool_call, tmp_path
+    )
+    assert cmd == long_cmd
+    assert len(short_title) <= 160
+    assert "command" not in (compact.get("rawInput") or {})
+
+    req = PermissionRequest(
+        tool_name=f"acp:agy:{kind}",
+        kind=f"acp_{kind}",
+        summary=f"[ACP:agy] {short_title}",
+        details=compact,
+        command=cmd,
+        cwd=cwd_str,
+        path_grants=grants,
+    )
+    # Must NOT raise ReviewPacketTooLarge
+    sys_msg, user_msg = build_review_messages(
+        req, {"user_message": "只读排查日志", "recent_tools": []}, short_title
+    )
+    assert sys_msg and long_cmd in user_msg

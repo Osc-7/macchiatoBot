@@ -193,7 +193,11 @@ class ACPAgentConfig(StrictConfigModel):
     )
     permission_policy: Literal["broker", "auto_approve", "deny"] = Field(
         default="broker",
-        description="收到 ACP session/request_permission 时的处理策略：broker（桥接人工审批）| auto_approve | deny",
+        description="收到 ACP session/request_permission 时的处理策略：broker（桥接人工审批/自动审查）| auto_approve | deny",
+    )
+    default_access_mode: Optional[Literal["read_only", "workspace_write", "full"]] = Field(
+        default=None,
+        description="可选默认访问模式：read_only（硬禁用写/删/改）| workspace_write | full",
     )
     idle_timeout_seconds: int = Field(
         default=300,

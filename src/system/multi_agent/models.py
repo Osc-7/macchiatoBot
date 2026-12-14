@@ -7,6 +7,7 @@ from typing import Any, Literal, Optional
 
 RunnerKind = Literal["native", "acp", "a2a"]
 RunStatus = Literal["running", "waiting_input", "completed", "failed", "cancelled"]
+AccessMode = Literal["read_only", "workspace_write", "full"]
 
 TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 WAITABLE_DONE_STATUSES: frozenset[str] = frozenset(
@@ -64,6 +65,8 @@ class SubagentSpec:
     timeout_seconds: Optional[float] = None
     wake_on_complete: bool = True
     title: Optional[str] = None
+    access_mode: Optional[AccessMode] = None
+    batch_id: Optional[str] = None
 
 
 @dataclass
@@ -78,6 +81,7 @@ class SubagentHandle:
     runner: RunnerKind
     agent_name: Optional[str] = None
     status: RunStatus = "running"
+    access_mode: Optional[AccessMode] = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -90,6 +94,8 @@ class SubagentHandle:
         }
         if self.agent_name:
             out["agent"] = self.agent_name
+        if self.access_mode:
+            out["access_mode"] = self.access_mode
         return out
 
 

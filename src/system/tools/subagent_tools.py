@@ -224,6 +224,13 @@ class CreateSubagentTool(BaseTool):
                     required=False,
                 ),
                 ToolParameter(
+                    name="access_mode",
+                    type="string",
+                    description="可选：技术层访问权限约束：'read_only'（硬禁止写/删/改）| 'workspace_write' | 'full'",
+                    required=False,
+                    enum=["read_only", "workspace_write", "full"],
+                ),
+                ToolParameter(
                     name="wake_on_complete",
                     type="boolean",
                     description="完成后是否通过父 Thread inbox 自动唤醒主会话（默认 true；若马上调用 wait_subagent 可保持默认，wait 会自动去重）",
@@ -293,6 +300,13 @@ class CreateSubagentTool(BaseTool):
             if isinstance(raw_allowed, list)
             else None
         )
+        raw_access = str(kwargs.get("access_mode") or "").strip().lower() or None
+        if raw_access is not None and raw_access not in ("read_only", "workspace_write", "full"):
+            return ToolResult(
+                success=False,
+                message=f"无效 access_mode={raw_access!r}，可选 read_only / workspace_write / full",
+                error="INVALID_SUBAGENT_SPEC",
+            )
         spec = SubagentSpec(
             task=task,
             runner=(str(kwargs.get("runner") or "native").strip().lower() or "native"),  # type: ignore[arg-type]
@@ -311,6 +325,7 @@ class CreateSubagentTool(BaseTool):
                 else None
             ),
             wake_on_complete=bool(kwargs.get("wake_on_complete", True)),
+            access_mode=raw_access,  # type: ignore[arg-type]
         )
         # If caller supplied agent without explicit runner, let manager infer acp/a2a
         if spec.agent_name and "runner" not in kwargs:
@@ -389,10 +404,21 @@ class CreateParallelSubagentsTool(BaseTool):
                     type="array",
                     description=(
                         "子任务配置列表，每项为对象：{task (必填), agent?, runner?, context?, "
-                        "allowed_tools?, cwd?, max_iterations?, timeout_seconds?, wake_on_complete?}"
+                        "allowed_tools?, access_mode?, cwd?, max_iterations?, timeout_seconds?, wake_on_complete?}"
                     ),
                     required=True,
                     items={"type": "object"},
+                ),
+                ToolParameter(
+                    name="batch_wake_mode",
+                    type="string",
+                    description=(
+                        "异步完成唤醒策略：'each'（默认，每个子任务完成各自唤醒一次）"
+                        "或 'all'（批次全部到达终态后合并唤醒一次）"
+                    ),
+                    required=False,
+                    default="each",
+                    enum=["each", "all"],
                 ),
             ],
             examples=[
@@ -455,6 +481,23 @@ class CreateParallelSubagentsTool(BaseTool):
                 error="MANAGER_UNAVAILABLE",
             )
 
+        batch_wake_mode = str(kwargs.get("batch_wake_mode") or "each").strip().lower()
+        if batch_wake_mode not in ("each", "all"):
+            return ToolResult(
+                success=False,
+                message=f"无效 batch_wake_mode={batch_wake_mode!r}，可选 each / all",
+                error="INVALID_SUBAGENT_SPEC",
+            )
+        batch_id = f"batch-{uuid.uuid4().hex[:10]}" if batch_wake_mode == "all" else None
+        parsed_parent = parse_thread_session_id(parent_sid)
+        if batch_id is not None and parsed_parent is not None:
+            manager.begin_batch(
+                batch_id=batch_id,
+                parent_session_id=parent_sid,
+                parent_thread_id=parsed_parent[1],
+                owner_ref=parsed_parent[0],
+            )
+
         handles: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         for idx, item in enumerate(raw_tasks):
@@ -469,6 +512,10 @@ class CreateParallelSubagentsTool(BaseTool):
             )
             agent_name = str(item.get("agent") or "").strip() or None
             explicit_runner = str(item.get("runner") or "").strip().lower()
+            raw_access = str(item.get("access_mode") or "").strip().lower() or None
+            if raw_access is not None and raw_access not in ("read_only", "workspace_write", "full"):
+                errors.append({"index": idx, "error": f"无效 access_mode={raw_access!r}"})
+                continue
             spec = SubagentSpec(
                 task=str(item["task"]).strip(),
                 runner=(explicit_runner or ("" if agent_name else "native")),  # type: ignore[arg-type]
@@ -487,6 +534,8 @@ class CreateParallelSubagentsTool(BaseTool):
                     else None
                 ),
                 wake_on_complete=bool(item.get("wake_on_complete", True)),
+                access_mode=raw_access,  # type: ignore[arg-type]
+                batch_id=batch_id,
             )
             try:
                 h = await manager.spawn(
@@ -502,6 +551,8 @@ class CreateParallelSubagentsTool(BaseTool):
                 errors.append({"index": idx, "error": str(exc)})
 
         if not handles:
+            if batch_id is not None:
+                await manager.finalize_batch(batch_id, [])
             return ToolResult(
                 success=False,
                 data={"errors": errors},
@@ -509,6 +560,8 @@ class CreateParallelSubagentsTool(BaseTool):
                 error="NO_VALID_TASKS",
             )
         tids = [h["thread_id"] for h in handles]
+        if batch_id is not None:
+            await manager.finalize_batch(batch_id, tids)
         return ToolResult(
             success=True,
             data={
@@ -517,6 +570,7 @@ class CreateParallelSubagentsTool(BaseTool):
                 "items": handles,
                 "count": len(handles),
                 "status": "running",
+                **({"batch_id": batch_id, "batch_wake_mode": batch_wake_mode} if batch_id else {}),
                 **({"errors": errors} if errors else {}),
             },
             message=f"已并行创建 {len(handles)} 个子任务 Thread: {', '.join(tids)}",
@@ -701,6 +755,13 @@ class GetSubagentStatusTool(BaseTool):
                     required=False,
                     default=False,
                 ),
+                ToolParameter(
+                    name="include_trace",
+                    type="boolean",
+                    description="是否返回子任务工具调用与权限裁决轨迹（默认 false）",
+                    required=False,
+                    default=False,
+                ),
             ],
             examples=[
                 {
@@ -755,6 +816,7 @@ class GetSubagentStatusTool(BaseTool):
                 child_tid,
                 caller_parent_thread_id=parent_tid,
                 include_full_result=bool(kwargs.get("include_full_result", False)),
+                include_trace=bool(kwargs.get("include_trace", False)),
             )
             return ToolResult(
                 success=True,
@@ -1309,7 +1371,15 @@ class SendMessageToAgentTool(BaseTool):
                 callable(wake_waiter_fn)
                 and wake_waiter_fn(target_sid, inbox_payload) is True
             )
-            delivered = woke_waiter
+            woke_parent_wait = False
+            if require_reply and manager is not None and not woke_waiter:
+                woke_parent_wait = manager.notify_parent_query_from_child(
+                    child_session_id=sender_sid,
+                    parent_session_id=target_sid,
+                    message_id=message_id,
+                    content=content,
+                )
+            delivered = woke_waiter or woke_parent_wait
             if not delivered and is_thread_session(target_sid):
                 delivered = deliver_thread_inbox(
                     target_sid,

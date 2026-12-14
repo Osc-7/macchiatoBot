@@ -1356,6 +1356,8 @@ class AutomationIPCServer:
             "thread_cancel",
             "thread_main",
             "thread_promote_main",
+            "subagent_followup",
+            "subagent_cancel",
         }:
             if str(getattr(auth, "author_ref", "") or "").startswith("ext:"):
                 raise AuthError("未绑定的外部身份不能修改群 Thread 状态")
@@ -1436,6 +1438,129 @@ class AutomationIPCServer:
                     auth, thread_id=tid or None, limit=limit, after_seq=after_seq
                 )
             }
+        if method in {"subagent_list", "subagent_detail", "subagent_followup", "subagent_cancel"}:
+            from system.automation.thread_session import resolve_thread_store
+
+            pool = getattr(
+                getattr(self._gateway, "_kernel_scheduler", None),
+                "core_pool",
+                None,
+            )
+            if pool is None:
+                raise RuntimeError("CorePool 尚未初始化")
+            mgr = pool.subagent_manager
+            store = resolve_thread_store(auth.owner_ref)
+            if store is None:
+                raise RuntimeError(f"无法解析 ThreadStore: {auth.owner_ref}")
+
+            def _clean_tid(raw: Any) -> str:
+                val = str(raw or "").strip()
+                if val.startswith("thread:"):
+                    parts = val.split(":", 2)
+                    if len(parts) == 3:
+                        val = parts[2].strip()
+                return val
+
+            if method == "subagent_list":
+                parent_tid = _clean_tid(params.get("parent_thread_id") or params.get("thread_id"))
+                if not parent_tid:
+                    parent_tid = str(endpoint.active_thread(auth) or "").strip()
+                raw_limit = params.get("limit")
+                try:
+                    limit = max(1, min(100, int(raw_limit))) if raw_limit is not None else 50
+                except (TypeError, ValueError):
+                    limit = 50
+                rows = (
+                    mgr.list_children(
+                        auth.owner_ref, parent_tid, limit=limit, thread_store=store
+                    )
+                    if parent_tid
+                    else []
+                )
+                parent_busy = False
+                if parent_tid:
+                    try:
+                        from system.automation.thread_session import get_thread_coordinator
+
+                        coord = get_thread_coordinator()
+                        if coord is not None:
+                            parent_busy = bool(
+                                coord.is_running(parent_tid)
+                                or coord.queued_count(parent_tid) > 0
+                            )
+                    except Exception:
+                        parent_busy = False
+                return {
+                    "parent_thread_id": parent_tid,
+                    "parent_busy": parent_busy,
+                    "subagents": rows,
+                }
+
+            child_tid = _clean_tid(params.get("thread_id") or params.get("subagent_id"))
+            if not child_tid:
+                raise ValueError("缺少子任务 thread_id")
+            parent_tid = _clean_tid(params.get("parent_thread_id"))
+
+            if method == "subagent_detail":
+                return mgr.get_detail(
+                    auth.owner_ref,
+                    child_tid,
+                    caller_parent_thread_id=parent_tid or None,
+                    thread_store=store,
+                )
+
+            if method == "subagent_cancel":
+                meta = store.get_thread(child_tid)
+                eff_parent = parent_tid or (meta.parent_thread_id if meta else "") or ""
+                return await mgr.cancel(
+                    auth.owner_ref,
+                    eff_parent,
+                    child_tid,
+                    thread_store=store,
+                )
+
+            # method == "subagent_followup" (human V2 direct follow-up from UI)
+            content = str(params.get("content") or "").strip()
+            if not content:
+                raise ValueError("追问内容不能为空")
+            meta = store.get_thread(child_tid)
+            if meta is None:
+                raise KeyError(f"未找到子任务 Thread: {child_tid}")
+            eff_parent = (
+                parent_tid
+                or (meta.parent_thread_id or "").strip()
+                or str(endpoint.active_thread(auth) or "").strip()
+            )
+            if not eff_parent:
+                raise ValueError("无法解析所属父 Thread")
+            parent_sid = f"thread:{auth.owner_ref}:{eff_parent}"
+            owner_os_user = None
+            owner_mem_dir = None
+            try:
+                if auth.owner_ref.startswith("p_"):
+                    principal = self._auth_store.get_principal(auth.owner_ref)
+                    if principal is not None:
+                        owner_os_user = principal.os_user
+                        owner_mem_dir = principal.memory_dir
+                elif auth.owner_ref.startswith("s_"):
+                    space = self._auth_store.get_space(auth.owner_ref)
+                    if space is not None:
+                        owner_os_user = space.os_user
+                        owner_mem_dir = space.memory_dir
+            except Exception:
+                pass
+            return await mgr.send_followup(
+                parent_sid,
+                child_tid,
+                content,
+                require_reply=False,
+                caller_role=str(getattr(auth, "role", "") or "user"),
+                caller_os_user=owner_os_user,
+                caller_memory_dir=owner_mem_dir,
+                caller_channel_id=str(getattr(auth, "channel_id", "") or "dsh"),
+                human_initiated=True,
+                thread_store=store,
+            )
         if method == "thread_switch":
             thread_id = endpoint.switch_thread(auth, str(params.get("thread_id") or ""))
             return {"thread_id": thread_id}
@@ -1604,6 +1729,10 @@ class AutomationIPCServer:
             "thread_bind_issue",
             "thread_bind_redeem",
             "thread_input",
+            "subagent_list",
+            "subagent_detail",
+            "subagent_followup",
+            "subagent_cancel",
         }:
             return await self._dispatch_thread(method, client_id, params)
 

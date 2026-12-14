@@ -19,11 +19,12 @@ import { fileURLToPath } from "node:url";
 import { createGzip } from "node:zlib";
 import {
 	generateDshExternalId,
+	getPinnedThreadEntry,
 	labConfig,
 	writeDshPrincipalState,
 } from "./lab/config.js";
 import { resolveOfficeVendorAsset } from "./lab/office-vendor.js";
-import { MbotLink, clearDshThreadCache, redeemDshBindCode } from "./lab/wire.js";
+import { MbotLink, authenticateDsh, clearDshThreadCache, redeemDshBindCode } from "./lab/wire.js";
 
 const OFFICE_VENDOR_DIR = join(dirname(fileURLToPath(import.meta.url)), "vendor-office");
 
@@ -972,6 +973,102 @@ export function apply(ctx) {
 							sendJson(res, 500, { ok: false, error: String(error?.message || error) });
 						}
 						return;
+					}
+
+					if (sub.startsWith("subagents/")) {
+						const probeRes = {
+							writeHead() {},
+							end() {},
+						};
+						if (!origAuthorizeIndex(req, probeRes)) {
+							sendJson(res, 401, { ok: false, error: "unauthorized" });
+							return;
+						}
+						const action = sub.slice("subagents/".length);
+						const config = labConfig();
+						const callDaemon = async (sessionId, rpcMethod, rpcParams = {}, timeoutMs = 15_000) => {
+							const sid = String(sessionId || "").trim();
+							const pinned = sid ? getPinnedThreadEntry(sid) : null;
+							const parentTid = String(pinned?.threadId || "").trim();
+							if (!parentTid && rpcMethod === "subagent_list") {
+								return { parent_thread_id: "", subagents: [] };
+							}
+							const clientId = `${config.owner || "dsh"}:subagent-ui`;
+							const link = await MbotLink.open(config.socket, { timeoutMs: 5_000 });
+							try {
+								await authenticateDsh(link, {
+									clientId,
+									config,
+									dshSessionId: sid || undefined,
+									ensureThread: false,
+									timeoutMs: 8_000,
+								});
+								return await link.request(
+									rpcMethod,
+									{
+										client_id: clientId,
+										...(parentTid ? { parent_thread_id: parentTid } : {}),
+										...rpcParams,
+									},
+									{ timeoutMs },
+								);
+							} finally {
+								link.close();
+							}
+						};
+
+						try {
+							if (req.method === "GET" && action === "list") {
+								const sessionId = String(url.searchParams.get("sessionId") || "").trim();
+								const data = await callDaemon(sessionId, "subagent_list", { limit: 50 });
+								sendJson(res, 200, { ok: true, ...data });
+								return;
+							}
+							if (req.method === "GET" && action === "detail") {
+								const sessionId = String(url.searchParams.get("sessionId") || "").trim();
+								const threadId = String(url.searchParams.get("threadId") || "").trim();
+								if (!threadId) {
+									sendJson(res, 400, { ok: false, error: "缺少 threadId" });
+									return;
+								}
+								const data = await callDaemon(sessionId, "subagent_detail", { thread_id: threadId });
+								sendJson(res, 200, { ok: true, detail: data });
+								return;
+							}
+							if (req.method === "POST" && action === "followup") {
+								const body = await readJsonBody(req);
+								const sessionId = String(body?.sessionId || "").trim();
+								const threadId = String(body?.threadId || "").trim();
+								const content = String(body?.content || "").trim();
+								if (!threadId || !content) {
+									sendJson(res, 400, { ok: false, error: "缺少 threadId 或追问内容" });
+									return;
+								}
+								const data = await callDaemon(
+									sessionId,
+									"subagent_followup",
+									{ thread_id: threadId, content },
+									20_000,
+								);
+								sendJson(res, 200, { ok: true, result: data });
+								return;
+							}
+							if (req.method === "POST" && action === "cancel") {
+								const body = await readJsonBody(req);
+								const sessionId = String(body?.sessionId || "").trim();
+								const threadId = String(body?.threadId || "").trim();
+								if (!threadId) {
+									sendJson(res, 400, { ok: false, error: "缺少 threadId" });
+									return;
+								}
+								const data = await callDaemon(sessionId, "subagent_cancel", { thread_id: threadId });
+								sendJson(res, 200, { ok: true, result: data });
+								return;
+							}
+						} catch (error) {
+							sendJson(res, 502, { ok: false, error: String(error?.message || error) });
+							return;
+						}
 					}
 
 					sendJson(res, 404, { ok: false, error: "not found" });

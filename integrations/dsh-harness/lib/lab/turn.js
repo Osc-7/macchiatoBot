@@ -229,12 +229,37 @@ export class LabTurn {
 
 	/**
 	 * DSH 侧选中的模型 → daemon 的 `model_switch`。
-	 * 0.2.x 的 step() 会带 `decision.selection`；0.1.x 没有，就不切（用 daemon 当前模型）。
+	 * 0.2.x 的 step() 会带 `decision.selection`；0.1.x 没有 —— 选择器（installModelSelection）
+	 * 挂在 `agent/request` waterfall 上，而 labStep 不走原生 prepareRequest，那条 waterfall
+	 * 永远不触发，所以以前 0.1.x 下 DSH 选的模型根本传不到 daemon。这里主动跑一次取结果。
 	 */
+	async #resolveSelection() {
+		const fromDecision = this.decision?.selection;
+		if (typeof fromDecision?.model === "string" && fromDecision.model) return fromDecision;
+		const dispatch = this.agent?.dispatch;
+		if (typeof dispatch?.waterfall !== "function") return null;
+		try {
+			const seed = {
+				provider: this.agent.options?.provider ?? "",
+				model: this.agent.options?.model ?? "",
+			};
+			const resolved = await dispatch.waterfall(
+				"agent/request",
+				{ turn: this.turn, step: this.agent.phase?.step ?? 1, signal: this.signal },
+				() => Promise.resolve(seed),
+			);
+			return typeof resolved?.model === "string" && resolved.model ? resolved : null;
+		} catch (error) {
+			this.#log(`解析 DSH 模型选择失败（继续用当前模型）：${String(error?.message || error)}`);
+			return null;
+		}
+	}
+
 	async #switchModel() {
-		const selection = this.decision?.selection;
+		const selection = await this.#resolveSelection();
 		const model = typeof selection?.model === "string" ? selection.model : "";
 		if (!model) return;
+		this.#log(`DSH 选择 provider=${selection.provider ?? ""} model=${model} effort=${selection.reasoningEffort ?? ""}`);
 		const effort = typeof selection?.reasoningEffort === "string" ? selection.reasoningEffort : "";
 		/* daemon 把档位做成了模型变体：<模型>__<档位>；没选档位就用基模型 */
 		const candidates = effort ? [`${model}__${effort}`, model] : [model];

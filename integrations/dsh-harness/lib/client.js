@@ -2247,7 +2247,7 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 													className: "mbot-digest-raw",
 													children: shownRaw,
 												}),
-									(needsCut || targetSid) &&
+									(needsCut || targetSid || (model.category === "subagent" && sourceThreadId)) &&
 										jsxRuntime.jsxs("div", {
 											className: "mbot-digest-foot",
 											children: [
@@ -2257,6 +2257,14 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 														className: "mbot-tool-action",
 														onClick: () => setShowAll(true),
 														children: `显示全部（${rawText.length.toLocaleString("en-US")} 字符）`,
+													}),
+												model.category === "subagent" &&
+													sourceThreadId &&
+													jsxRuntime.jsx("button", {
+														type: "button",
+														className: "mbot-tool-action",
+														onClick: () => openSubagentRightPanel(ctx, sourceThreadId),
+														children: "在右侧查看子任务",
 													}),
 												targetSid &&
 													jsxRuntime.jsx("button", {
@@ -5223,6 +5231,1254 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 			};
 		}
 
+		/* ════════════════════════════════════════════════════════════════════════
+		 * 右侧边栏「子任务 (Subagents)」原生 Tab + 顶栏快捷按钮 + V2 人工追问面板
+		 * ════════════════════════════════════════════════════════════════════════ */
+
+		const SUBAGENTS_TAB_ID = "mbot-subagents";
+		const SUBAGENTS_TAB_KIND = "subagents";
+		const subagentSelectListeners = new Set();
+		let pendingSubagentSelectThreadId = "";
+
+		function openSubagentRightPanel(ctx, threadId = "") {
+			const tid = String(threadId || "").trim();
+			if (tid) {
+				pendingSubagentSelectThreadId = tid;
+				for (const fn of subagentSelectListeners) {
+					try {
+						fn(tid);
+					} catch {
+						/* ignore */
+					}
+				}
+			}
+			try {
+				const sr = ctx?.reflect?.get?.("sidebarRight", false) ?? ctx?.sidebarRight;
+				if (sr && typeof sr.openTab === "function") {
+					sr.openTab(SUBAGENTS_TAB_KIND, tid ? { params: { threadId: tid } } : undefined);
+					return true;
+				}
+			} catch {
+				/* ignore */
+			}
+			return false;
+		}
+
+		const SUBAGENTS_CSS = `
+.mbot-sub-btn {
+	appearance: none;
+	box-sizing: border-box;
+	height: 26px;
+	padding: 0 8px;
+	border-radius: 7px;
+	border: 0.5px solid transparent;
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font: inherit;
+	font-size: 12px;
+	line-height: 1;
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	cursor: pointer;
+	white-space: nowrap;
+	transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.mbot-sub-btn:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-sub-btn[data-running="true"] {
+	border-color: var(--mbot-ws-border, rgba(16, 185, 129, 0.35));
+	background: var(--mbot-ws-bg, rgba(16, 185, 129, 0.08));
+	color: var(--mbot-ws-fg, var(--dsw-alias-label-primary, inherit));
+}
+.mbot-sub-dot {
+	width: 6px;
+	height: 6px;
+	border-radius: 999px;
+	display: inline-block;
+	flex-shrink: 0;
+	background: var(--dsw-alias-label-tertiary, #8e8e93);
+}
+.mbot-sub-dot[data-status="running"] {
+	background: #10b981;
+	box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5);
+	animation: mbot-sub-pulse 1.6s infinite;
+}
+.mbot-sub-dot[data-status="completed"] { background: #10b981; }
+.mbot-sub-dot[data-status="failed"] { background: var(--dsw-alias-state-error-primary, #dc2626); }
+.mbot-sub-dot[data-status="waiting_input"] { background: #f59e0b; }
+.mbot-sub-dot[data-status="cancelled"] { background: var(--dsw-alias-label-tertiary, #8e8e93); }
+@keyframes mbot-sub-pulse {
+	0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.5); }
+	70% { box-shadow: 0 0 0 4px rgba(16, 185, 129, 0); }
+	100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+}
+.mbot-sub-count {
+	font-size: 10.5px;
+	line-height: 15px;
+	padding: 0 5px;
+	border-radius: 4px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font-variant-numeric: tabular-nums;
+}
+.mbot-sub-btn[data-running="true"] .mbot-sub-count {
+	border-color: currentColor;
+	color: inherit;
+	opacity: 0.85;
+}
+.mbot-sub-pane {
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-height: 0;
+	font-size: 13px;
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-sub-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	min-height: 40px;
+	padding: 6px 12px;
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+	flex-shrink: 0;
+}
+.mbot-sub-bar-left {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-width: 0;
+}
+.mbot-sub-bar-title {
+	font-weight: 500;
+	font-size: 12.5px;
+	color: var(--dsw-alias-label-primary, inherit);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.mbot-sub-bar-actions {
+	display: flex;
+	align-items: center;
+	gap: 4px;
+	flex-shrink: 0;
+}
+.mbot-sub-act {
+	appearance: none;
+	height: 24px;
+	padding: 0 8px;
+	border-radius: 6px;
+	border: 0.5px solid transparent;
+	background: transparent;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font: inherit;
+	font-size: 12px;
+	line-height: 1;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	cursor: pointer;
+	transition: background-color 0.12s ease, color 0.12s ease;
+}
+.mbot-sub-act:hover:not(:disabled) {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-sub-act:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+.mbot-sub-act[data-danger="true"] {
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.mbot-sub-act[data-danger="true"]:hover:not(:disabled) {
+	background: rgba(220, 38, 38, 0.1);
+}
+.mbot-sub-scroll {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	padding: 12px 14px;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+.mbot-sub-empty {
+	padding: 32px 16px;
+	text-align: center;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	line-height: 1.65;
+	font-size: 12.5px;
+}
+.mbot-sub-card {
+	appearance: none;
+	text-align: left;
+	width: 100%;
+	padding: 9px 11px;
+	border-radius: 8px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2));
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.045));
+	color: var(--dsw-alias-label-primary, inherit);
+	font: inherit;
+	cursor: pointer;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.mbot-sub-card:hover {
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+}
+.mbot-sub-card-top {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+.mbot-sub-card-title {
+	font-weight: 500;
+	font-size: 12.5px;
+	flex: 1 1 auto;
+	min-width: 0;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.mbot-sub-pill {
+	font-size: 10.5px;
+	line-height: 16px;
+	padding: 0 5px;
+	border-radius: 4px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+.mbot-sub-pill[data-tone="ro"] {
+	border-color: var(--mbot-ws-border, rgba(128, 128, 128, 0.3));
+	background: var(--mbot-ws-bg, transparent);
+	color: var(--mbot-ws-fg, inherit);
+}
+.mbot-sub-pill[data-tone="running"] {
+	border-color: rgba(16, 185, 129, 0.35);
+	background: rgba(16, 185, 129, 0.08);
+	color: #10b981;
+}
+.mbot-sub-pill[data-tone="failed"] {
+	border-color: rgba(220, 38, 38, 0.35);
+	background: rgba(220, 38, 38, 0.08);
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.mbot-sub-card-sub {
+	font-size: 12px;
+	color: var(--dsw-alias-label-secondary, inherit);
+	opacity: 0.85;
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+	line-height: 1.45;
+}
+.mbot-sub-card-meta {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	font-size: 11px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font-variant-numeric: tabular-nums;
+}
+.mbot-sub-meta-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	padding: 7px 14px;
+	border-bottom: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.16));
+	font-size: 11px;
+	flex-shrink: 0;
+}
+.mbot-sub-notice {
+	padding: 7px 10px;
+	border-radius: 8px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.045));
+	color: var(--dsw-alias-label-secondary, inherit);
+	font-size: 12px;
+	display: flex;
+	align-items: center;
+	gap: 7px;
+}
+.mbot-sub-progress {
+	padding: 8px 10px;
+	border-radius: 8px;
+	border: 0.5px solid rgba(16, 185, 129, 0.3);
+	background: rgba(16, 185, 129, 0.06);
+	font-size: 12px;
+	color: var(--dsw-alias-label-primary, inherit);
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+}
+.mbot-sub-err {
+	padding: 8px 10px;
+	border-radius: 8px;
+	border: 0.5px solid rgba(220, 38, 38, 0.35);
+	background: rgba(220, 38, 38, 0.07);
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+	font-size: 12px;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+.mbot-sub-msg {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-width: 0;
+}
+.mbot-sub-msg[data-role="user"] {
+	align-self: flex-end;
+	max-width: 92%;
+	padding: 8px 12px;
+	border-radius: 12px;
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.1));
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.18));
+}
+.mbot-sub-msg[data-role="assistant"] {
+	padding: 2px 2px 4px;
+}
+.mbot-sub-msg-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	font-size: 11px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+	font-variant-numeric: tabular-nums;
+}
+.mbot-sub-msg-body {
+	font-size: 13px;
+	line-height: 1.58;
+	word-break: break-word;
+	white-space: pre-wrap;
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-sub-msg-md {
+	font-size: 13px;
+	line-height: 1.62;
+	word-break: break-word;
+	color: var(--dsw-alias-label-primary, inherit);
+}
+.mbot-sub-msg-md > :first-child { margin-top: 0; }
+.mbot-sub-msg-md > :last-child { margin-bottom: 0; }
+.mbot-sub-traces {
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.045));
+	border-radius: 8px;
+	padding: 6px 10px;
+	font-size: 12px;
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-sub-traces summary {
+	cursor: pointer;
+	user-select: none;
+	color: var(--dsw-alias-label-secondary, inherit);
+}
+.mbot-sub-trace-list {
+	margin: 7px 0 2px;
+	padding: 0;
+	list-style: none;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.mbot-sub-trace-item {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 11px;
+	line-height: 1.45;
+	padding: 4px 7px;
+	border-radius: 5px;
+	background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.06));
+	color: var(--dsw-alias-label-secondary, inherit);
+	word-break: break-word;
+}
+.mbot-sub-trace-item[data-denied="true"] {
+	background: rgba(220, 38, 38, 0.09);
+	color: var(--dsw-alias-state-error-primary, #dc2626);
+}
+.mbot-sub-composer {
+	padding: 8px 12px 12px;
+	flex-shrink: 0;
+}
+.mbot-sub-composer-box {
+	border-radius: 12px;
+	border: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
+	background: var(--dsw-alias-markdown-code-block, rgba(128, 128, 128, 0.05));
+	padding: 8px 10px 7px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	transition: border-color 0.14s ease;
+}
+.mbot-sub-composer-box:focus-within {
+	border-color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.45));
+}
+.mbot-sub-textarea {
+	width: 100%;
+	box-sizing: border-box;
+	min-height: 44px;
+	max-height: 140px;
+	resize: none;
+	border: none;
+	background: transparent;
+	color: var(--dsw-alias-label-primary, inherit);
+	padding: 0;
+	font: inherit;
+	font-size: 13px;
+	line-height: 1.5;
+}
+.mbot-sub-textarea:focus {
+	outline: none;
+}
+.mbot-sub-textarea::placeholder {
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+}
+.mbot-sub-composer-foot {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+.mbot-sub-hint {
+	font-size: 11px;
+	color: var(--dsw-alias-label-tertiary, #8e8e93);
+}
+.mbot-sub-send {
+	appearance: none;
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	border-radius: 999px;
+	border: none;
+	background: var(--dsw-alias-brand-primary, #4f6ef7);
+	color: #ffffff;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	cursor: pointer;
+	transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.mbot-sub-send:hover:not(:disabled) {
+	opacity: 0.9;
+}
+.mbot-sub-send:disabled {
+	opacity: 0.35;
+	cursor: not-allowed;
+}
+`;
+
+		function ensureSubagentsStyles() {
+			if (typeof document === "undefined") return;
+			if (document.getElementById("lab-subagents-css")) return;
+			const style = document.createElement("style");
+			style.id = "lab-subagents-css";
+			style.textContent = SUBAGENTS_CSS;
+			document.head.appendChild(style);
+		}
+
+		function SubagentGlyph(props) {
+			const size = props?.size || 14;
+			return jsxRuntime.jsxs("svg", {
+				width: size,
+				height: size,
+				viewBox: "0 0 16 16",
+				fill: "none",
+				"aria-hidden": true,
+				className: props?.className,
+				children: [
+					jsxRuntime.jsx("circle", { cx: 4, cy: 3.5, r: 1.8, stroke: "currentColor", strokeWidth: 1.35 }),
+					jsxRuntime.jsx("circle", { cx: 12, cy: 6.5, r: 1.8, stroke: "currentColor", strokeWidth: 1.35 }),
+					jsxRuntime.jsx("circle", { cx: 12, cy: 12.5, r: 1.8, stroke: "currentColor", strokeWidth: 1.35 }),
+					jsxRuntime.jsx("path", {
+						d: "M4 5.3V11C4 11.9 4.7 12.5 5.6 12.5H10.2M4 6.5H10.2",
+						stroke: "currentColor",
+						strokeWidth: 1.3,
+						strokeLinecap: "round",
+					}),
+				],
+			});
+		}
+
+		function formatSubagentStatusLabel(status) {
+			const s = String(status || "").toLowerCase();
+			if (s === "running") return "运行中";
+			if (s === "completed") return "已完成";
+			if (s === "failed") return "失败";
+			if (s === "cancelled") return "已取消";
+			if (s === "waiting_input") return "等待输入";
+			return s || "未知";
+		}
+
+		function formatSubagentShortTime(raw) {
+			if (!raw) return "";
+			const d = new Date(raw);
+			if (Number.isNaN(d.getTime())) return "";
+			const hh = String(d.getHours()).padStart(2, "0");
+			const mm = String(d.getMinutes()).padStart(2, "0");
+			return `${hh}:${mm}`;
+		}
+
+		function groupSubagentEvents(events) {
+			const out = [];
+			let traceBuf = [];
+			const flushTraces = () => {
+				if (traceBuf.length > 0) {
+					out.push({ kind: "trace_group", items: traceBuf, key: `tg-${traceBuf[0].seq}` });
+					traceBuf = [];
+				}
+			};
+			for (const ev of Array.isArray(events) ? events : []) {
+				if (ev?.kind === "tool_trace") {
+					traceBuf.push(ev);
+				} else if (ev?.kind === "user_message" || ev?.kind === "assistant_message") {
+					flushTraces();
+					out.push({ kind: "message", ev, key: `msg-${ev.seq}` });
+				}
+			}
+			flushTraces();
+			return out;
+		}
+
+		function installSubagentsRightPanel(ctx) {
+			ensureSubagentsStyles();
+
+			function SubagentsTabTitle({ useTabInfo }) {
+				const { tab } = useTabInfo();
+				return jsxRuntime.jsxs(react.Fragment || "span", {
+					children: [
+						jsxRuntime.jsx(SubagentGlyph, { size: 14, className: "mbot-sub-tab-icon" }),
+						" ",
+						tab?.title || "子任务",
+					],
+				});
+			}
+
+			function SubagentsPanelBody({ useTabInfo, sessionId }) {
+				const tabInfo = typeof useTabInfo === "function" ? useTabInfo() : null;
+				const navThreadId = String(tabInfo?.navigation?.params?.threadId || "").trim();
+				const [items, setItems] = react.useState([]);
+				const [parentBusy, setParentBusy] = react.useState(false);
+				const [loadingList, setLoadingList] = react.useState(false);
+				const [listError, setListError] = react.useState("");
+				const [selectedTid, setSelectedTid] = react.useState(
+					() => navThreadId || pendingSubagentSelectThreadId || "",
+				);
+				const [detail, setDetail] = react.useState(null);
+				const [loadingDetail, setLoadingDetail] = react.useState(false);
+				const [detailError, setDetailError] = react.useState("");
+				const [draft, setDraft] = react.useState("");
+				const [sending, setSending] = react.useState(false);
+				const [cancelling, setCancelling] = react.useState(false);
+				const [actionErr, setActionErr] = react.useState("");
+
+				const activeSid = react.useMemo(() => {
+					const direct = String(sessionId || "").trim();
+					if (direct) return direct;
+					try {
+						const m = (window.location?.pathname || "").match(/\/(session-[^/?#]+)/);
+						return m ? decodeURIComponent(m[1]) : "";
+					} catch {
+						return "";
+					}
+				}, [sessionId]);
+
+				useEffectSafe(() => {
+					if (navThreadId) {
+						pendingSubagentSelectThreadId = "";
+						setSelectedTid(navThreadId);
+					}
+				}, [navThreadId]);
+
+				useEffectSafe(() => {
+					const onSelect = (tid) => {
+						pendingSubagentSelectThreadId = "";
+						setSelectedTid(tid);
+					};
+					subagentSelectListeners.add(onSelect);
+					return () => subagentSelectListeners.delete(onSelect);
+				}, []);
+
+				const fetchList = react.useCallback(
+					async (silent = false) => {
+						if (!activeSid) {
+							setItems([]);
+							return;
+						}
+						if (!silent) setLoadingList(true);
+						try {
+							const resp = await fetch(
+								`/mbot-auth/subagents/list?sessionId=${encodeURIComponent(activeSid)}`,
+								{ credentials: "same-origin" },
+							);
+							const data = await resp.json();
+							if (data?.ok) {
+								setItems(Array.isArray(data.subagents) ? data.subagents : []);
+								setParentBusy(Boolean(data.parent_busy));
+								setListError("");
+							} else {
+								setListError(String(data?.error || "读取子任务列表失败"));
+							}
+						} catch (err) {
+							setListError(String(err?.message || err));
+						} finally {
+							if (!silent) setLoadingList(false);
+						}
+					},
+					[activeSid],
+				);
+
+				const fetchDetail = react.useCallback(
+					async (tid, silent = false) => {
+						if (!tid) return;
+						if (!silent) setLoadingDetail(true);
+						try {
+							const qs = new URLSearchParams({ threadId: tid });
+							if (activeSid) qs.set("sessionId", activeSid);
+							const resp = await fetch(`/mbot-auth/subagents/detail?${qs.toString()}`, {
+								credentials: "same-origin",
+							});
+							const data = await resp.json();
+							if (data?.ok && data.detail) {
+								setDetail(data.detail);
+								setDetailError("");
+							} else {
+								setDetailError(String(data?.error || "读取子任务详情失败"));
+							}
+						} catch (err) {
+							setDetailError(String(err?.message || err));
+						} finally {
+							if (!silent) setLoadingDetail(false);
+						}
+					},
+					[activeSid],
+				);
+
+				useEffectSafe(() => {
+					setSelectedTid(navThreadId || pendingSubagentSelectThreadId || "");
+					setDetail(null);
+					setActionErr("");
+					void fetchList(false);
+				}, [activeSid]);
+
+				useEffectSafe(() => {
+					if (selectedTid) {
+						setActionErr("");
+						void fetchDetail(selectedTid, false);
+					} else {
+						setDetail(null);
+					}
+				}, [selectedTid, fetchDetail]);
+
+				const anyRunning = items.some((r) => r?.status === "running") || detail?.status === "running";
+				useEffectSafe(() => {
+					const intervalMs = anyRunning ? 2_500 : 8_000;
+					const timer = setInterval(() => {
+						if (typeof document !== "undefined" && document.hidden) return;
+						void fetchList(true);
+						if (selectedTid) void fetchDetail(selectedTid, true);
+					}, intervalMs);
+					return () => clearInterval(timer);
+				}, [anyRunning, selectedTid, fetchList, fetchDetail]);
+
+				const onSendFollowup = async () => {
+					const text = draft.trim();
+					if (!text || !selectedTid || sending) return;
+					setSending(true);
+					setActionErr("");
+					try {
+						const resp = await fetch("/mbot-auth/subagents/followup", {
+							method: "POST",
+							credentials: "same-origin",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({
+								sessionId: activeSid,
+								threadId: selectedTid,
+								content: text,
+							}),
+						});
+						const data = await resp.json();
+						if (!data?.ok) {
+							setActionErr(String(data?.error || "发送追问失败"));
+						} else {
+							setDraft("");
+							void fetchDetail(selectedTid, true);
+							void fetchList(true);
+						}
+					} catch (err) {
+						setActionErr(String(err?.message || err));
+					} finally {
+						setSending(false);
+					}
+				};
+
+				const onCancelSubagent = async () => {
+					if (!selectedTid || cancelling) return;
+					setCancelling(true);
+					setActionErr("");
+					try {
+						const resp = await fetch("/mbot-auth/subagents/cancel", {
+							method: "POST",
+							credentials: "same-origin",
+							headers: { "content-type": "application/json" },
+							body: JSON.stringify({
+								sessionId: activeSid,
+								threadId: selectedTid,
+							}),
+						});
+						const data = await resp.json();
+						if (!data?.ok) {
+							setActionErr(String(data?.error || "停止失败"));
+						} else {
+							void fetchDetail(selectedTid, true);
+							void fetchList(true);
+						}
+					} catch (err) {
+						setActionErr(String(err?.message || err));
+					} finally {
+						setCancelling(false);
+					}
+				};
+
+				const runningCount = items.filter((r) => r?.status === "running").length;
+
+				/* ── Detail View ── */
+				if (selectedTid) {
+					const isRunning = detail?.status === "running";
+					const label = detail?.agent ? `${detail.runner}:${detail.agent}` : detail?.runner || "subagent";
+					const grouped = groupSubagentEvents(detail?.events || []);
+					const progress = detail?.progress || null;
+					const planEntries = Array.isArray(progress?.plan) ? progress.plan : [];
+					const MarkdownText = nativeMarkdownText || null;
+
+					return jsxRuntime.jsxs("div", {
+						className: "mbot-sub-pane",
+						"data-mbot-subagents-pane": "detail",
+						children: [
+							jsxRuntime.jsxs("div", {
+								className: "mbot-sub-bar",
+								children: [
+									jsxRuntime.jsxs("div", {
+										className: "mbot-sub-bar-left",
+										children: [
+											jsxRuntime.jsx("button", {
+												type: "button",
+												className: "mbot-sub-act",
+												onClick: () => setSelectedTid(""),
+												children: "← 列表",
+											}),
+											jsxRuntime.jsx("span", {
+												className: "mbot-sub-dot",
+												"data-status": detail?.status || "running",
+											}),
+											jsxRuntime.jsx("span", {
+												className: "mbot-sub-bar-title",
+												title: detail?.title || selectedTid,
+												children: detail?.title || selectedTid,
+											}),
+										],
+									}),
+									jsxRuntime.jsxs("div", {
+										className: "mbot-sub-bar-actions",
+										children: [
+											isRunning &&
+												jsxRuntime.jsx("button", {
+													type: "button",
+													className: "mbot-sub-act",
+													"data-danger": "true",
+													disabled: cancelling,
+													onClick: onCancelSubagent,
+													children: cancelling ? "停止中…" : "停止",
+												}),
+											jsxRuntime.jsx("button", {
+												type: "button",
+												className: "mbot-sub-act",
+												onClick: () => void fetchDetail(selectedTid, false),
+												children: "刷新",
+											}),
+										],
+									}),
+								],
+							}),
+							detail &&
+								jsxRuntime.jsxs("div", {
+									className: "mbot-sub-meta-row",
+									children: [
+										jsxRuntime.jsx("span", { className: "mbot-sub-pill", children: label }),
+										jsxRuntime.jsx("span", {
+											className: "mbot-sub-pill",
+											"data-tone":
+												detail.status === "running"
+													? "running"
+													: detail.status === "failed"
+														? "failed"
+														: undefined,
+											children: formatSubagentStatusLabel(detail.status),
+										}),
+										detail.access_mode === "read_only" &&
+											jsxRuntime.jsx("span", {
+												className: "mbot-sub-pill",
+												"data-tone": "ro",
+												children: "只读",
+											}),
+										jsxRuntime.jsx("span", {
+											className: "mbot-sub-pill",
+											children: `${detail.turn_count || 1} 轮`,
+										}),
+									],
+								}),
+							jsxRuntime.jsxs("div", {
+								className: "mbot-sub-scroll",
+								children: [
+									detailError && jsxRuntime.jsx("div", { className: "mbot-sub-err", children: detailError }),
+									actionErr && jsxRuntime.jsx("div", { className: "mbot-sub-err", children: actionErr }),
+									loadingDetail && !detail && jsxRuntime.jsx("div", { className: "mbot-sub-empty", children: "正在加载子任务…" }),
+									isRunning &&
+										jsxRuntime.jsxs("div", {
+											className: "mbot-sub-progress",
+											children: [
+												jsxRuntime.jsxs("div", {
+													children: [
+														"正在执行",
+														progress?.step_count ? ` · 第 ${progress.step_count} 步` : "",
+														progress?.current_tool ? ` · ${progress.current_tool}` : "",
+													],
+												}),
+												planEntries.length > 0 &&
+													jsxRuntime.jsx("ul", {
+														className: "mbot-sub-trace-list",
+														children: planEntries.slice(0, 6).map((p, i) =>
+															jsxRuntime.jsx(
+																"li",
+																{
+																	className: "mbot-sub-trace-item",
+																	children: `[${p?.status || "pending"}] ${p?.content || p?.title || ""}`,
+																},
+																i,
+															),
+														),
+													}),
+											],
+										}),
+									detail?.error &&
+										jsxRuntime.jsx("div", {
+											className: "mbot-sub-err",
+											children: `错误：${detail.error}`,
+										}),
+									grouped.length === 0 && !loadingDetail && detail &&
+										jsxRuntime.jsx("div", {
+											className: "mbot-sub-empty",
+											children: isRunning ? "子任务正在处理第一轮，稍后自动刷新…" : "暂无事件记录",
+										}),
+									grouped.map((block) => {
+										if (block.kind === "trace_group") {
+											const deniedCnt = block.items.filter(
+												(t) => t?.payload?.status === "denied",
+											).length;
+											return jsxRuntime.jsxs(
+												"details",
+												{
+													className: "mbot-sub-traces",
+													open: deniedCnt > 0,
+													children: [
+														jsxRuntime.jsx("summary", {
+															children:
+																`工具与权限轨迹（${block.items.length} 条` +
+																(deniedCnt > 0 ? `，${deniedCnt} 条被拒绝` : "") +
+																"）",
+														}),
+														jsxRuntime.jsx("ul", {
+															className: "mbot-sub-trace-list",
+															children: block.items.map((t) =>
+																jsxRuntime.jsx(
+																	"li",
+																	{
+																		className: "mbot-sub-trace-item",
+																		"data-denied": t?.payload?.status === "denied" ? "true" : undefined,
+																		children: t.text || t?.payload?.title || "tool",
+																	},
+																	t.seq,
+																),
+															),
+														}),
+													],
+												},
+												block.key,
+											);
+										}
+										const ev = block.ev;
+										const isUser = ev.kind === "user_message";
+										const bodyText = String(ev.text || ev?.payload?.content || "");
+										return jsxRuntime.jsxs(
+											"div",
+											{
+												className: "mbot-sub-msg",
+												"data-role": isUser ? "user" : "assistant",
+												children: [
+													jsxRuntime.jsxs("div", {
+														className: "mbot-sub-msg-head",
+														children: [
+															jsxRuntime.jsx("span", {
+																children: isUser ? "指令 / 追问" : label,
+															}),
+															jsxRuntime.jsx("span", {
+																children: formatSubagentShortTime(ev.created_at),
+															}),
+														],
+													}),
+													!isUser && MarkdownText
+														? jsxRuntime.jsx("div", {
+																className: "mbot-sub-msg-md",
+																children: jsxRuntime.jsx(MarkdownText, {
+																	text: bodyText,
+																	labels: DIGEST_MARKDOWN_LABELS,
+																}),
+															})
+														: jsxRuntime.jsx("div", {
+																className: "mbot-sub-msg-body",
+																children: bodyText,
+															}),
+												],
+											},
+											block.key,
+										);
+									}),
+								],
+							}),
+							jsxRuntime.jsx("div", {
+								className: "mbot-sub-composer",
+								children: jsxRuntime.jsxs("div", {
+									className: "mbot-sub-composer-box",
+									children: [
+										jsxRuntime.jsx("textarea", {
+											className: "mbot-sub-textarea",
+											value: draft,
+											disabled: isRunning || sending,
+											placeholder: isRunning
+												? "子任务运行中，请等待本轮完成或先停止…"
+												: "向该子任务继续追问…（Ctrl / ⌘ + Enter 发送）",
+											onChange: (e) => setDraft(e.target.value),
+											onKeyDown: (e) => {
+												if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+													e.preventDefault();
+													void onSendFollowup();
+												}
+											},
+										}),
+										jsxRuntime.jsxs("div", {
+											className: "mbot-sub-composer-foot",
+											children: [
+												jsxRuntime.jsx("span", {
+													className: "mbot-sub-hint",
+													children: parentBusy
+														? "主对话正在后台处理结果…"
+														: "追问结果会自动同步到主对话上下文",
+												}),
+												jsxRuntime.jsx("button", {
+													type: "button",
+													className: "mbot-sub-send",
+													disabled: isRunning || sending || !draft.trim(),
+													title: "发送追问 (Ctrl / ⌘ + Enter)",
+													"aria-label": "发送追问",
+													onClick: onSendFollowup,
+													children: jsxRuntime.jsx("svg", {
+														width: 14,
+														height: 14,
+														viewBox: "0 0 16 16",
+														fill: "none",
+														"aria-hidden": true,
+														children: jsxRuntime.jsx("path", {
+															d: "M8 12.5V3.5M8 3.5L4.5 7M8 3.5L11.5 7",
+															stroke: "currentColor",
+															strokeWidth: 1.65,
+															strokeLinecap: "round",
+															strokeLinejoin: "round",
+														}),
+													}),
+												}),
+											],
+										}),
+									],
+								}),
+							}),
+						],
+					});
+				}
+
+				/* ── List View ── */
+				return jsxRuntime.jsxs("div", {
+					className: "mbot-sub-pane",
+					"data-mbot-subagents-pane": "list",
+					children: [
+						jsxRuntime.jsxs("div", {
+							className: "mbot-sub-bar",
+							children: [
+								jsxRuntime.jsxs("div", {
+									className: "mbot-sub-bar-left",
+									children: [
+										jsxRuntime.jsx("span", { className: "mbot-sub-bar-title", children: "附属子任务" }),
+										jsxRuntime.jsx("span", {
+											className: "mbot-sub-count",
+											children: runningCount > 0 ? `${runningCount} 运行中 / ${items.length}` : String(items.length),
+										}),
+									],
+								}),
+								jsxRuntime.jsx("button", {
+									type: "button",
+									className: "mbot-sub-act",
+									onClick: () => void fetchList(false),
+									children: "刷新",
+								}),
+							],
+						}),
+							jsxRuntime.jsxs("div", {
+								className: "mbot-sub-scroll",
+								children: [
+									parentBusy &&
+										jsxRuntime.jsxs("div", {
+											className: "mbot-sub-notice",
+											children: [
+												jsxRuntime.jsx("span", { className: "mbot-sub-dot", "data-status": "running" }),
+												jsxRuntime.jsx("span", { children: "主对话正在后台消化子任务结果，完成后自动同步…" }),
+											],
+										}),
+									listError && jsxRuntime.jsx("div", { className: "mbot-sub-err", children: listError }),
+								loadingList && items.length === 0 &&
+									jsxRuntime.jsx("div", { className: "mbot-sub-empty", children: "正在读取子任务…" }),
+								!loadingList && items.length === 0 &&
+									jsxRuntime.jsx("div", {
+										className: "mbot-sub-empty",
+										children: "当前话题还没有派生的子任务。当主 Agent 调用 create_subagent（如 agy 或内置子 Agent）后，子任务会作为附属 Thread 出现在这里，可实时查看进度与多轮追问。",
+									}),
+								items.map((row) => {
+									const label = row.agent ? `${row.runner}:${row.agent}` : row.runner || "native";
+									const prog = row.progress;
+									const preview =
+										row.status === "running" && prog?.current_tool
+											? `第 ${prog.step_count || 1} 步 · ${prog.current_tool}`
+											: row.error
+												? `失败：${row.error}`
+												: row.result_preview || row.task_description || "";
+									return jsxRuntime.jsxs(
+										"button",
+										{
+											type: "button",
+											className: "mbot-sub-card",
+											onClick: () => setSelectedTid(row.thread_id),
+											children: [
+												jsxRuntime.jsxs("div", {
+													className: "mbot-sub-card-top",
+													children: [
+														jsxRuntime.jsx("span", {
+															className: "mbot-sub-dot",
+															"data-status": row.status,
+														}),
+														jsxRuntime.jsx("span", {
+															className: "mbot-sub-card-title",
+															children: row.title || row.thread_id,
+														}),
+														jsxRuntime.jsx("span", {
+															className: "mbot-sub-pill",
+															children: label,
+														}),
+														row.access_mode === "read_only" &&
+															jsxRuntime.jsx("span", {
+																className: "mbot-sub-pill",
+																"data-tone": "ro",
+																children: "只读",
+															}),
+													],
+												}),
+												preview &&
+													jsxRuntime.jsx("div", {
+														className: "mbot-sub-card-sub",
+														children: preview,
+													}),
+												jsxRuntime.jsxs("div", {
+													className: "mbot-sub-card-meta",
+													children: [
+														jsxRuntime.jsx("span", {
+															children: `${formatSubagentStatusLabel(row.status)} · ${row.turn_count || 1} 轮`,
+														}),
+														jsxRuntime.jsx("span", {
+															children: formatSubagentShortTime(row.updated_at || row.created_at),
+														}),
+													],
+												}),
+											],
+										},
+										row.thread_id,
+									);
+								}),
+							],
+						}),
+					],
+				});
+			}
+
+			/* 1. 注册右侧栏原生 Tab 类型（sidebarRightTabs + body + title） */
+			ctx.inject(["sidebarRightTabs"], (inner) => {
+				try {
+					const tabs = inner.get("sidebarRightTabs");
+					if (!tabs || typeof tabs.register !== "function") return;
+					inner.effect(
+						() =>
+							tabs.register({
+								id: SUBAGENTS_TAB_ID,
+								kind: SUBAGENTS_TAB_KIND,
+								priority: "extension",
+								title: () => "子任务",
+								guide: [
+									{
+										order: 15,
+										title: () => "子任务",
+										description: () => "查看当前话题附属的 Subagent 进度、轨迹并直接追问",
+										icon: SubagentGlyph,
+									},
+								],
+							}),
+						"lab-mbot: right sidebar subagents tab definition",
+					);
+				} catch {
+					/* ignore */
+				}
+			});
+
+			ctx.effect(
+				() =>
+					ctx.slots.inject("sidebar.right.pane.tab", () =>
+						ctx.slots.register(
+							{ name: "sidebar.right.pane.tab", key: SUBAGENTS_TAB_ID },
+							SubagentsPanelBody,
+						),
+					),
+				"lab-mbot: right sidebar subagents tab body",
+			);
+
+			ctx.effect(
+				() =>
+					ctx.slots.inject("sidebar.right.pane.tab.title", () =>
+						ctx.slots.register(
+							{ name: "sidebar.right.pane.tab.title", key: SUBAGENTS_TAB_ID },
+							SubagentsTabTitle,
+						),
+					),
+				"lab-mbot: right sidebar subagents tab title",
+			);
+
+			/* 2. 顶部右上角快捷按钮（与「轨迹」按钮同款无边框样式 + 实时运行中呼吸点与计数） */
+			function MbotSubagentsHeaderButton({ sessionId }) {
+				const [counts, setCounts] = react.useState({ total: 0, running: 0, parentBusy: false });
+				const [fallbackSid, setFallbackSid] = react.useState("");
+				const sid = String(sessionId || "").trim() || fallbackSid;
+
+				useEffectSafe(() => {
+					if (sessionId || typeof window === "undefined") return undefined;
+					const syncPath = () => {
+						const m = (window.location?.pathname || "").match(/\/(session-[^/?#]+)/);
+						const next = m ? decodeURIComponent(m[1]) : "";
+						setFallbackSid((prev) => (prev === next ? prev : next));
+					};
+					syncPath();
+					const timer = setInterval(syncPath, 1_500);
+					return () => clearInterval(timer);
+				}, [sessionId]);
+
+				useEffectSafe(() => {
+					if (!sid) {
+						setCounts({ total: 0, running: 0, parentBusy: false });
+						return undefined;
+					}
+					let cancelled = false;
+					const poll = async () => {
+						if (typeof document !== "undefined" && document.hidden) return;
+						try {
+							const resp = await fetch(
+								`/mbot-auth/subagents/list?sessionId=${encodeURIComponent(sid)}`,
+								{ credentials: "same-origin" },
+							);
+							const data = await resp.json();
+							if (!cancelled && data?.ok && Array.isArray(data.subagents)) {
+								const total = data.subagents.length;
+								const running = data.subagents.filter((r) => r?.status === "running").length;
+								const parentBusy = Boolean(data.parent_busy);
+								setCounts((prev) =>
+									prev.total === total &&
+									prev.running === running &&
+									prev.parentBusy === parentBusy
+										? prev
+										: { total, running, parentBusy },
+								);
+							}
+						} catch {
+							/* ignore */
+						}
+					};
+					void poll();
+					const timer = setInterval(
+						() => void poll(),
+						counts.running > 0 || counts.parentBusy ? 2_500 : 8_000,
+					);
+					return () => {
+						cancelled = true;
+						clearInterval(timer);
+					};
+				}, [sid, counts.running, counts.parentBusy]);
+
+				const isActive = counts.running > 0 || (counts.parentBusy && counts.total > 0);
+				return jsxRuntime.jsxs("button", {
+					type: "button",
+					className: "mbot-sub-btn",
+					"data-running": isActive ? "true" : undefined,
+					title: counts.parentBusy
+						? "主对话正在后台处理子任务结果，点击在右侧查看"
+						: "在右侧边栏查看当前话题的附属子任务",
+					onClick: () => openSubagentRightPanel(ctx),
+					children: [
+						isActive
+							? jsxRuntime.jsx("span", { className: "mbot-sub-dot", "data-status": "running" })
+							: jsxRuntime.jsx(SubagentGlyph, { size: 13 }),
+						jsxRuntime.jsx("span", { children: "子任务" }),
+						counts.total > 0 &&
+							jsxRuntime.jsx("span", {
+								className: "mbot-sub-count",
+								children:
+									counts.running > 0
+										? `${counts.running}/${counts.total}`
+										: String(counts.total),
+							}),
+					],
+				});
+			}
+
+			ctx.effect(
+				() =>
+					ctx.slots.inject("conversation.session.header.utilities", () =>
+						ctx.slots.register(
+							{
+								name: "conversation.session.header.utilities",
+								id: "mbot-subagents-toggle",
+								order: 8,
+							},
+							MbotSubagentsHeaderButton,
+						),
+					),
+				"lab-mbot: header subagents right-sidebar toggle",
+			);
+		}
+
 		const inject = ["slots", "sessions"];
 
 		function apply(ctx) {
@@ -5246,6 +6502,7 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 			);
 			installDefaultSessionNavigation(ctx, wsStore);
 			installTrajectoryToggle(ctx);
+			installSubagentsRightPanel(ctx);
 			installDigestCardView(ctx, wsStore);
 			installWorkspaceTags(ctx, wsStore);
 			ctx.effect(() => {

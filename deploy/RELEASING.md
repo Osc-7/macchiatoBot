@@ -32,7 +32,7 @@ git status --short --branch
 ### 2. 运行验证
 
 ```bash
-uv sync --all-groups
+uv sync --all-groups --all-extras
 uv run pytest tests/ -v --tb=short
 black --check src/ tests/
 isort --check-only src/ tests/

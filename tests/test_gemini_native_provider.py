@@ -23,7 +23,7 @@ from agent_core.llm.providers.gemini_native import (
 def _make_provider(*, stream: bool = True) -> GeminiNativeProvider:
     return GeminiNativeProvider(
         name="custom_gemini_4_carbon",
-        base_url="https://54741234.xyz/antigravity",
+        base_url="https://relay.example/gemini",
         api_key="sk-test",
         model="gemini-4-carbon-high",
         capabilities=Capabilities(
@@ -42,10 +42,10 @@ def _make_provider(*, stream: bool = True) -> GeminiNativeProvider:
 
 def test_api_base_normalization() -> None:
     p1 = _make_provider()
-    assert p1._api_base == "https://54741234.xyz/antigravity/v1beta"
+    assert p1._api_base == "https://relay.example/gemini/v1beta"
     assert (
         p1._model_endpoint("generateContent")
-        == "https://54741234.xyz/antigravity/v1beta/models/gemini-4-carbon-high:generateContent"
+        == "https://relay.example/gemini/v1beta/models/gemini-4-carbon-high:generateContent"
     )
 
     p2 = GeminiNativeProvider(
@@ -296,7 +296,7 @@ def test_ssl_tunnel_error_is_retryable() -> None:
 def test_proxy_vendor_param_stays_out_of_payload() -> None:
     prov = GeminiNativeProvider(
         name="custom_gemini_4_carbon",
-        base_url="https://54741234.xyz/antigravity",
+        base_url="https://relay.example/gemini",
         api_key="sk-test",
         model="gemini-4-carbon-high",
         capabilities=Capabilities(reasoning_content=True),

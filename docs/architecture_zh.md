@@ -13,13 +13,12 @@
 
 | 入口 | 源码 | 作用 |
 |---|---|---|
-| `macchiato` | `src/macchiato_bot_cli/main.py` | CLI IPC 客户端，支持交互与单条命令 |
-| `macchiato-daemon` | `src/macchiato_bot_cli/daemon.py` | 常驻 daemon，管理会话、队列、IPC、调度与前端集成 |
+| `macchiato` | `src/macchiato_bot_cli/main.py` | CLI IPC 客户端（含 `init`、`doctor`、`principal`、`shell`、交互与单条命令） |
+| `macchiato-daemon` | `src/macchiato_bot_cli/daemon.py` | 常驻 daemon，管理会话、Thread、队列、IPC、调度与前端集成 |
 | `macchiato-remote` | `src/macchiato_remote/cli.py` | worker CLI，将一个本机授权目录暴露给 daemon |
-| `uv run main.py` | `main.py` | 仓库内运行 `macchiato` 的兼容入口 |
-| `uv run automation_daemon.py` | `automation_daemon.py` | 仓库内运行 `macchiato-daemon` 的兼容入口 |
-| `uv run mcp_server.py` | `mcp_server.py` | 本地 MCP stdio server |
-| `uv run feishu_ws_gateway.py` | `feishu_ws_gateway.py` | 飞书 websocket 网关 |
+| `macchiato-feishu` | `src/macchiato_bot_cli/feishu.py` | 飞书/Lark WebSocket 长连接网关（需 `macchiato-bot[feishu]`） |
+| `macchiato-mcp` | `src/macchiato_bot_cli/mcp.py` | 本地 MCP stdio server |
+| `uv run main.py` / `automation_daemon.py` / `feishu_ws_gateway.py` / `mcp_server.py` | 根薄入口 | 仓库内运行兼容 shim，委托到 `src/macchiato_bot_cli/` |
 
 ## 请求链路
 

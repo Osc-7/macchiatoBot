@@ -630,8 +630,8 @@ def test_inbox_wake_digest_cards_and_persisted_reply_attachments(
     feishu_att = {
         "type": "file",
         "path": "/tmp/macchiato_remote_media_0/slides-abcdef1234.pptx",
-        "workspace_path": "/Users/osc7/Desktop/致远传承.pptx",
-        "file_name": "致远传承.pptx",
+        "workspace_path": "/Users/alice/Desktop/quarterly-report.pptx",
+        "file_name": "quarterly-report.pptx",
         "content_base64": "AAAA",
     }
     mark_attachment_delivered(feishu_att)
@@ -650,7 +650,7 @@ def test_inbox_wake_digest_cards_and_persisted_reply_attachments(
     att_evs = [ev for ev in events_to_commit if ev.kind == "reply_attachment"]
     assert len(att_evs) == 1
     assert "content_base64" not in att_evs[0].payload
-    assert att_evs[0].payload["workspace_path"] == "/Users/osc7/Desktop/致远传承.pptx"
+    assert att_evs[0].payload["workspace_path"] == "/Users/alice/Desktop/quarterly-report.pptx"
 
     store.commit_turn(
         th.thread_id,
@@ -682,7 +682,7 @@ def test_inbox_wake_digest_cards_and_persisted_reply_attachments(
     ]
     assert visible[0]["title"] == "fc-list : family | grep -i pingfang"
     assert visible[1]["title"] == "autocanvas-下课查签"
-    assert visible[2]["path"] == "/Users/osc7/Desktop/致远传承.pptx"
+    assert visible[2]["path"] == "/Users/alice/Desktop/quarterly-report.pptx"
     assert visible[2]["turn_id"] == t1.turn_id
     assert visible[3]["content"] == "查完字体，已重新生成 PPT。"
 

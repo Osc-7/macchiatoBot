@@ -47,7 +47,7 @@ def test_shuiyuan_users_provision_isolated_principals(
     monkeypatch.setenv("SCHEDULE_AGENT_TEST_DATA_DIR", str(tmp_path))
     auth, ep = _make_endpoint(tmp_path)
     try:
-        # Even if an admin Principal exists, Shuiyuan users (including Osc7) are isolated role='user' Principals.
+        # Even if an admin Principal exists, Shuiyuan users (including bob) are isolated role='user' Principals.
         admin = auth.ensure_principal(
             display_name="admin",
             memory_dir=str(tmp_path / "admin"),
@@ -57,25 +57,25 @@ def test_shuiyuan_users_provision_isolated_principals(
         sess = ep.hello(
             ChannelHello(channel_id="shuiyuan", channel_token="secret-sy-token")
         )
-        ctx_osc7 = ep.authenticate(
-            sess, ExternalIdentity(channel_id="shuiyuan", external_id="Osc7")
+        ctx_bob = ep.authenticate(
+            sess, ExternalIdentity(channel_id="shuiyuan", external_id="bob")
         )
         ctx_alice = ep.authenticate(
             sess, ExternalIdentity(channel_id="shuiyuan", external_id="alice")
         )
 
-        assert ctx_osc7.principal_id != admin.principal_id
-        assert ctx_osc7.principal_id != ctx_alice.principal_id
-        assert ctx_osc7.role == "user"
+        assert ctx_bob.principal_id != admin.principal_id
+        assert ctx_bob.principal_id != ctx_alice.principal_id
+        assert ctx_bob.role == "user"
         assert ctx_alice.role == "user"
-        assert ctx_osc7.os_user != ctx_alice.os_user
-        assert ctx_osc7.memory_dir != ctx_alice.memory_dir
+        assert ctx_bob.os_user != ctx_alice.os_user
+        assert ctx_bob.memory_dir != ctx_alice.memory_dir
 
         # Re-authenticating reuses the exact same Principal and binding.
-        ctx_osc7_again = ep.authenticate(
-            sess, ExternalIdentity(channel_id="shuiyuan", external_id="Osc7")
+        ctx_bob_again = ep.authenticate(
+            sess, ExternalIdentity(channel_id="shuiyuan", external_id="bob")
         )
-        assert ctx_osc7_again.principal_id == ctx_osc7.principal_id
+        assert ctx_bob_again.principal_id == ctx_bob.principal_id
 
         # Invalid username segments are rejected.
         with pytest.raises(AuthError):
@@ -84,7 +84,7 @@ def test_shuiyuan_users_provision_isolated_principals(
             )
 
         # TurnProfile & CoreProfile enforce shuiyuan template, unattended mode, and prompt recipe.
-        tp = build_turn_profile(ctx_osc7)
+        tp = build_turn_profile(ctx_bob)
         assert tp.unattended is True
         assert tp.prompt_recipe == "shuiyuan"
         assert tp.channel_id == "shuiyuan"
@@ -93,7 +93,7 @@ def test_shuiyuan_users_provision_isolated_principals(
             agent=SimpleNamespace(max_context_tokens=500000, session_expired_seconds=3600),
             command_tools=SimpleNamespace(
                 enabled=True,
-                workspace_admin_memory_owners=[ctx_osc7.owner_ref],
+                workspace_admin_memory_owners=[ctx_bob.owner_ref],
                 bash_os_tenant_user_prefix="m_",
                 acl_base_dir=str(tmp_path / "acl"),
                 workspace_base_dir=str(tmp_path / "ws"),
@@ -101,7 +101,7 @@ def test_shuiyuan_users_provision_isolated_principals(
             tools=None,
             permissions=SimpleNamespace(approvals_reviewer="user"),
         )
-        cp = build_thread_core_profile(ctx_osc7, config=cfg, auth_store=auth)
+        cp = build_thread_core_profile(ctx_bob, config=cfg, auth_store=auth)
         assert cp.frontend_id == "shuiyuan"
         assert cp.tool_template == "shuiyuan"
         assert cp.bash_workspace_admin is False
@@ -109,7 +109,7 @@ def test_shuiyuan_users_provision_isolated_principals(
 
         # PermissionBroker recognizes Shuiyuan Principal turn as unattended even though source='principal'.
         assert PermissionBroker._is_unattended_source(
-            {"source": "principal", "user_id": ctx_osc7.owner_ref, "_turn_profile": tp}
+            {"source": "principal", "user_id": ctx_bob.owner_ref, "_turn_profile": tp}
         )
     finally:
         auth.close()

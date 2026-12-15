@@ -1,0 +1,15 @@
+# Anthropic Messages API (protocol: anthropic)
+# Set ANTHROPIC_API_KEY in .env (see .env.example).
+
+claude_sonnet:
+  label: "Claude Sonnet"
+  protocol: "anthropic"
+  base_url: "https://api.anthropic.com/v1"
+  api_key: "${ANTHROPIC_API_KEY}"
+  model: "claude-sonnet-4-6"
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 200000

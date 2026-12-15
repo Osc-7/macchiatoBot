@@ -1,68 +1,84 @@
-# Feishu Integration Guide
+# Feishu / Lark Integration Guide
 
-This document explains how to connect `macchiatoBot` to Feishu via the websocket gateway.
+This guide explains how to connect **macchiatoBot** to Feishu (or Lark International) via the official WebSocket long-connection gateway — no public IP, webhook URL, or tunnel required.
 
-## 1. Prerequisites
+## 1. Install the Optional Feishu Extra
 
-- Project environment is initialized:
-  - `uv sync --all-groups`
-- Config files are prepared:
-  - `config/config.yaml`
-  - `.env`
-- `automation daemon` can start normally.
+```bash
+# From a git checkout:
+uv sync --extra feishu     # or: uv sync --all-extras
 
-## 2. Required configuration
+# Or via PyPI:
+uv tool install 'macchiato-bot[feishu]'
+```
 
-Enable Feishu in `config/config.yaml` (see `config/config.example.yaml`):
+## 2. Configure Credentials
 
-- `feishu.enabled: true`
-- Optional tuning: `feishu.domain`, `feishu.reply_format`, `feishu.assistant_reply_stream`, etc.
+Add the `feishu` section to `config/config.yaml` (or generate it via `macchiato init --enable-feishu`):
+
+```yaml
+feishu:
+  enabled: true
+  app_id: ${FEISHU_APP_ID}
+  app_secret: ${FEISHU_APP_SECRET}
+  verification_token: ${FEISHU_VERIFICATION_TOKEN}
+  encrypt_key: ${FEISHU_ENCRYPT_KEY}
+  base_url: "https://open.feishu.cn"    # Lark International: https://open.larksuite.com
+  automation_activity_enabled: true
+  automation_activity_chat_id: ${FEISHU_AUTOMATION_CHAT_ID}
+  reply_format: markdown_card
+  assistant_reply_stream: true
+  assistant_cardkit_stream: true
+```
 
 Put secrets in `.env`:
 
-- `FEISHU_APP_ID`
-- `FEISHU_APP_SECRET`
-- `FEISHU_VERIFICATION_TOKEN`
-- `FEISHU_ENCRYPT_KEY`
-- Optional: `FEISHU_AUTOMATION_CHAT_ID`
-
-## 3. Startup order
-
-```bash
-# 1) Start daemon
-uv run automation_daemon.py
-
-# 2) Start Feishu gateway
-uv run feishu_ws_gateway.py
+```dotenv
+FEISHU_APP_ID=cli_xxx
+FEISHU_APP_SECRET=xxx
+FEISHU_VERIFICATION_TOKEN=
+FEISHU_ENCRYPT_KEY=
+FEISHU_AUTOMATION_CHAT_ID=oc_xxx
 ```
 
-Run daemon and gateway in separate terminals for clearer logs.
+In the Feishu/Lark Open Platform console:
+1. Enable **Bot** capability and grant message/card permissions (`im:message`, `cardkit:card:write` for CardKit streaming).
+2. Under **Event Subscriptions**, choose **Long Connection (WebSocket)** mode and subscribe to `im.message.receive_v1` and card action callbacks (`card.action.trigger`).
 
-## 4. Common issues
-
-### 4.1 Messages arrive in Feishu but no bot reply
-
-- Check daemon status:
-  - `sudo systemctl status macchiato-automation.service --no-pager`
-  - or verify foreground daemon logs
-- Confirm `feishu.enabled` is `true`
-- Verify Feishu credentials in `.env`
-
-### 4.2 Feishu slash commands are not responding
-
-Feishu slash commands depend on daemon IPC. If daemon is unreachable, slash commands will fail too.
-
-Quick local IPC check:
+Verify before launching:
 
 ```bash
-uv run main.py "ping"
+macchiato doctor
 ```
 
-If you get `pong`, IPC connectivity is fine.
+## 3. Start Daemon and Gateway
 
-## 5. systemd deployment
+```bash
+# Terminal 1: start daemon
+macchiato-daemon               # or: uv run automation_daemon.py
 
-For long-running deployment via systemd (recommended), see:
+# Terminal 2: start Feishu WebSocket gateway
+macchiato-feishu               # or: uv run feishu_ws_gateway.py
+```
 
-- `deploy/README.md`
+## 4. Production Deployment
 
+- **systemd**:
+  ```bash
+  sudo ./deploy/systemd/install.sh --with-feishu
+  sudo systemctl enable --now macchiato-automation.service macchiato-feishu-gateway.service
+  ```
+- **Docker Compose**:
+  ```bash
+  docker compose --profile feishu up -d --build
+  ```
+
+See [deploy/README.md](../deploy/README.md) for full deployment instructions.
+
+## 5. Troubleshooting
+
+- **Messages arrive but no reply**:
+  1. Run `macchiato doctor --require-daemon` to verify config, credentials, and daemon IPC reachability.
+  2. Check `feishu.enabled: true` and confirm the daemon is running.
+- **Interactive approval cards fail with error `200671`**:
+  Ensure `card.action.trigger` callback is subscribed under long-connection mode in your Feishu app settings.

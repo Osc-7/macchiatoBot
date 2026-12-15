@@ -1295,7 +1295,7 @@ async def test_kernel_run_propagates_delegated_tool_name_from_call_tool() -> Non
         spec=["run_loop", "_session_id", "_tool_registry", "_core_profile"]
     )
     agent.run_loop = fake_run_loop
-    agent._session_id = "shuiyuan:Osc7"
+    agent._session_id = "shuiyuan:bob"
     agent._tool_registry = None
     agent._core_profile = None
 

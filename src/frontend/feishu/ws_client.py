@@ -25,7 +25,13 @@ import threading
 import time
 from typing import Any, Deque, Set, Tuple
 
-import lark_oapi as lark
+try:
+    import lark_oapi as lark
+except ImportError as exc:
+    raise ImportError(
+        "Feishu WebSocket gateway requires optional dependency `lark-oapi`. "
+        "Install it with `uv pip install 'macchiato-bot[feishu]'` or `uv sync --extra feishu`."
+    ) from exc
 
 from agent_core.config import get_config
 

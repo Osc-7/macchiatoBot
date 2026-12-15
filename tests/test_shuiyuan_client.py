@@ -71,7 +71,7 @@ def test_get_post_with_read_fallback_topic_posts_when_posts_json_403(monkeypatch
                         {
                             "id": 42,
                             "raw": "hi",
-                            "username": "Osc7",
+                            "username": "alice",
                             "post_number": 2,
                         }
                     ]
@@ -96,9 +96,9 @@ def test_get_post_with_read_fallback_topic_posts_when_posts_json_403(monkeypatch
 
 
 def test_plain_from_discourse_cooked_strips_tags():
-    html = '<p><a class="mention">@Osc7</a> 【玛奇朵】</p>'
+    html = '<p><a class="mention">@alice</a> 【玛奇朵】</p>'
     t = _plain_from_discourse_cooked(html)
-    assert "Osc7" in t
+    assert "alice" in t
     assert "【玛奇朵】" in t
 
 
@@ -568,7 +568,7 @@ def test_probe_user_api_key_health_429_parses_wait(monkeypatch):
     monkeypatch.setattr(
         "frontend.shuiyuan_integration.client.requests.get", lambda *a, **k: R()
     )
-    pr = ShuiyuanClient(user_api_key="k").probe_user_api_key_health("Osc7")
+    pr = ShuiyuanClient(user_api_key="k").probe_user_api_key_health("alice")
     assert pr["ok"] is False
     assert pr["status_code"] == 429
     assert pr["wait_seconds"] == 42

@@ -123,10 +123,9 @@
     cookieMaxAgeDays: 365
     # 0.1.5 在 `--profile` 模式下不解析 `--trusted-host`，只能写在配置里；
     # 否则公网域名访问 /api/remote.mux 会 403，前端表现为一直重连。
+    # 如需通过公网域名/反代访问，请在 ~/.dsh/profiles/<profile>/cordis.patch.yml 中追加你的域名或 IP。
     trustedHosts:
-      - 110.40.171.96
+      - localhost:18766
       - 127.0.0.1:18766
       - 127.0.0.1:18767
-      - lab.drewjin.sh
-      - old.lab.drewjin.sh
       - 127.0.0.1:9443

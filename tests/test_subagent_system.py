@@ -132,13 +132,13 @@ class TestSendMessageToAgentTool:
         mock_scheduler.register_p2p_reply_waiter = MagicMock()
         tool = SendMessageToAgentTool(scheduler=mock_scheduler)
         result = await tool.execute(
-            session_id="shuiyuan:Osc7",
+            session_id="shuiyuan:alice",
             content="Hello from test",
             require_reply=False,
             __execution_context__={"session_id": "cli:root"},
         )
         assert result.success is True
-        assert result.data["target_session"] == "shuiyuan:Osc7"
+        assert result.data["target_session"] == "shuiyuan:alice"
         mock_scheduler.inject_turn.assert_called_once()
         mock_scheduler.register_p2p_reply_waiter.assert_not_called()
 
@@ -195,7 +195,7 @@ class TestReplyToMessageTool:
             correlation_id="msg-001",
             sender_session_id="cli:root",
             content="回复内容",
-            __execution_context__={"session_id": "shuiyuan:Osc7"},
+            __execution_context__={"session_id": "shuiyuan:alice"},
         )
         assert result.success is True
         req = captured[0]

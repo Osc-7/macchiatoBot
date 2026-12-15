@@ -1,0 +1,58 @@
+# Quick start with Docker Compose (requires Docker Compose >= 2.24):
+#   1. Run `macchiato init` (or copy config/config.example.yaml -> config/config.yaml and .env.example -> .env)
+#   2. Create writable host mount directories: `mkdir -p data logs`
+#   3. Fill in your LLM API key in `.env`
+#   4. Start daemon:          docker compose up -d
+#   5. Chat via CLI:          docker compose exec -it daemon macchiato
+#   6. Check health:          docker compose exec daemon macchiato doctor
+#   7. With Feishu gateway:   docker compose --profile feishu up -d --build
+#
+# By default, the remote worker gateway binds to 127.0.0.1:9380 (use SSH tunnel or set
+# MACCHIATO_REMOTE_BIND=0.0.0.0 if exposing directly on a trusted/firewalled interface).
+
+services:
+  daemon:
+    build:
+      context: .
+      args:
+        # Space-separated optional extras to bundle (e.g. "feishu docs" or "all")
+        EXTRAS: "${MACCHIATO_EXTRAS:-}"
+        UID: "${MACCHIATO_UID:-1000}"
+        GID: "${MACCHIATO_GID:-1000}"
+    image: macchiato-bot:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MACCHIATO_REMOTE_HOST: "0.0.0.0"
+      MACCHIATO_REMOTE_PORT: "9380"
+    ports:
+      - "${MACCHIATO_REMOTE_BIND:-127.0.0.1}:${MACCHIATO_REMOTE_PORT:-9380}:9380"
+    volumes:
+      - ./config:/app/config
+      - ./data:/app/data
+      - ./logs:/app/logs
+    command: ["macchiato-daemon"]
+
+  feishu:
+    build:
+      context: .
+      args:
+        EXTRAS: "feishu"
+        UID: "${MACCHIATO_UID:-1000}"
+        GID: "${MACCHIATO_GID:-1000}"
+    image: macchiato-bot:feishu
+    profiles: ["feishu"]
+    restart: unless-stopped
+    depends_on:
+      daemon:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./config:/app/config:ro
+      - ./data:/app/data
+      - ./logs:/app/logs
+    command: ["macchiato-feishu"]

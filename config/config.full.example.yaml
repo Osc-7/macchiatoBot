@@ -1,0 +1,328 @@
+# Full reference configuration for macchiatoBot (all schema sections).
+#
+# For a minimal quick-start config, see `config/config.example.yaml` or run `macchiato init`.
+# Copy what you need to `config/config.yaml` and put secrets in `.env`.
+#
+# Any string value may reference `${ENV_VAR}` (or `${env:ENV_VAR}`); unresolved references
+# are kept verbatim. Unknown keys are rejected (`extra="forbid"`).
+#
+# Model catalog hot-reload:
+# - Daemon watches `config.yaml` and `llm.providers_dir` for changes (`catalog_watch_seconds`).
+# - Runtime `/model add` persists entries to `<providers_dir>/_runtime.yaml`.
+
+llm:
+  active: deepseek_flash            # Provider key from llm/providers.d (or inline providers)
+  vision_provider: null             # For recognize_image; null picks first provider with vision: true
+  summary_model: null               # Light model for summarization; null reuses active provider
+  temperature: 0.7
+  max_tokens: 16384
+  request_timeout_seconds: 300
+  stream: true
+  providers_dir: llm/providers.d
+  catalog_watch_seconds: 30
+  # frontend_providers:
+  #   feishu: deepseek_flash
+
+time:
+  timezone: Asia/Shanghai
+
+agent:
+  max_iterations: 300               # Max LLM tool-calling steps per turn
+  session_expired_seconds: 14400    # Idle core TTL (4h)
+  subagent_max_seconds: 900
+  subagent_max_tokens: 500000       # null = no cumulative token cap
+  subagent_max_context_tokens: null
+  subagent_max_iterations: 100
+  working_set_size: 30
+  turn_timeout_seconds: 3600        # <= 0 disables per-turn timeout
+  frontend_ipc_timeout_seconds: 1800
+
+permissions:
+  approvals_reviewer: user          # user | auto_review (override per-session via /ask /auto /yolo)
+  auto_review_provider: null        # Required when approvals_reviewer=auto_review (pick a fast model)
+  auto_review_timeout_seconds: 8
+  auto_review_max_tokens: 256
+
+file_tools:
+  enabled: true
+  read_only: false
+  base_dir: .
+
+command_tools:
+  enabled: true
+  default_timeout_seconds: 30
+  max_timeout_seconds: 300
+  default_output_limit: 12000
+  max_output_limit: 200000
+  allow_run_for_subagent: true
+  shell_path: /bin/bash
+  init_commands: []
+  snapshot_enabled: false
+  snapshot_dir: ./data/bash_snapshots
+  workspace_base_dir: ./data/workspace
+  workspace_isolation_enabled: true
+  workspace_admin_memory_owners:
+    - cli:root
+    # - feishu:ou_xxx
+  base_dir: .
+  # Optional Linux per-tenant OS user isolation (requires root daemon + util-linux runuser):
+  # bash_os_user_enabled: false
+  # bash_runuser_path: "/sbin/runuser"
+  # bash_os_tenant_user_prefix: "m_"
+  # bash_os_user_home_base_dir: "/home"
+  # bash_os_auto_provision_users: true
+  # bash_extra_write_roots: []
+  # acl_base_dir: "./data/acl"
+  # bash_job_notify_poll_seconds: 3
+  # bash_job_status_min_interval_seconds: 5
+  # bash_job_notify_inject_enabled: true
+  # agent_wake_inject_enabled: true
+
+tools:
+  # Omit this section in your own config.yaml to inherit built-in defaults from ToolsConfig.
+  core_tools:
+    - search_tools
+    - call_tool
+    - bash
+    - request_permission
+    - ask_user
+  pinned_tools:
+    - load_skill
+    - web_search
+    - read_file
+    - write_file
+    - modify_file
+    - extract_web_content
+    - attach_media
+    - attach_image_to_reply
+    - attach_file_to_reply
+    - memory_search
+    - memory_store
+    - memory_update
+    - list_scheduled_jobs
+    - delete_scheduled_job
+    - schedule_wake
+    - list_scheduled_wakes
+    - cancel_scheduled_wake
+    - create_subagent
+    - create_parallel_subagents
+    - list_agents
+    - send_message_to_agent
+    - reply_to_message
+    - get_subagent_status
+    - cancel_subagent
+    - wait_subagent
+    - wait_for_agent_message
+    - goal_create
+    - goal_update
+    - goal_complete
+    - goal_cancel
+    - goal_list
+    - switch_workspace
+  templates:
+    default:
+      exposure: pinned
+      extra: []
+    cron:
+      exposure: empty
+      extra:
+        - parse_time
+        - add_event
+        - add_task
+        - get_events
+        - get_tasks
+        - update_event
+        - update_task
+        - delete_schedule_data
+        - get_free_slots
+        - plan_tasks
+        - sync_sources
+        - get_sync_status
+        - get_digest
+        - list_notifications
+        - ack_notification
+        - configure_automation_policy
+        - get_automation_activity
+        - create_scheduled_job
+        - list_scheduled_jobs
+        - delete_scheduled_job
+        - notify_owner
+
+memory:
+  enabled: true
+  max_working_tokens: 200000
+  context_window_ratio: 0.65
+  max_tool_result_tokens: 15000
+  tool_result_overflow_dir: .tool_results
+  memory_base_dir: ./data/memory
+  memory_md_inject_chars: 0         # 0 = inject full MEMORY.md
+  recall_top_n: 15
+  recall_score_threshold: 0.3
+  force_recall: false
+  recent_topic_max_chapters_per_base: 8
+  recent_topic_merge_batch: 4
+  recent_topic_write_on_compress: true
+  clear_stale_tool_results: true
+  keep_recent_tool_results: 6
+  clear_tool_result_min_tokens: 2000
+  qmd_enabled: false                # Enable only if the `qmd` binary is installed on PATH
+  qmd_command: qmd
+  # Cross-thread shared live state (LIVE_STATE)
+  live_state_enabled: true
+  live_state_provider: ""           # Empty reuses llm.active; set a fast/cheap provider if desired
+  live_state_debounce_seconds: 900
+  live_state_turn_threshold: 12
+  live_state_chat_flush_timeout_seconds: 6.0
+  live_state_cron_flush_timeout_seconds: 15.0
+  live_state_max_items: 25
+  live_state_max_chars: 1800
+  live_state_export_md: true
+  live_state_skip_channels: ["shuiyuan"]
+  # Multi-source recall enrichment
+  recall_cross_thread_enabled: true
+  recall_journal_enabled: true
+  recall_max_chars: 1000
+  # Topic thread <-> main thread auto digest
+  topic_digest_enabled: true
+  topic_digest_idle_seconds: 7200
+  topic_digest_scan_interval_seconds: 300
+  topic_main_seed_max_chars: 1200
+
+skills:
+  enabled: []                       # Empty exposes all discovered skills; non-empty filters by name
+  cli_dir: ~/.agents/skills
+
+# Scheduled background jobs managed by automation daemon.
+automation:
+  jobs: []
+  # Example:
+  # jobs:
+  #   - name: daily_briefing
+  #     description: "Review today's schedule and pending tasks, then output a brief checklist."
+  #     daily_time: "08:30"
+  #     memory_owner: cli:root
+  #     core_mode: full
+  #     enabled: true
+
+# Optional task planning heuristics for the `plan_tasks` tool.
+planning:
+  lookahead_days: 7
+  min_block_minutes: 30
+  break_minutes_after_task: 15
+  prefer_weekday_slots: true
+  working_hours:
+    - weekday: 1
+      start: "09:00"
+      end: "18:00"
+    - weekday: 2
+      start: "09:00"
+      end: "18:00"
+    - weekday: 3
+      start: "09:00"
+      end: "18:00"
+    - weekday: 4
+      start: "09:00"
+      end: "18:00"
+    - weekday: 5
+      start: "09:00"
+      end: "18:00"
+  weights:
+    urgency: 0.4
+    difficulty: 0.3
+    importance: 0.3
+    overdue_bonus: 0.2
+
+# Optional MCP client servers (stdio / streamable_http / sse, local or remote).
+mcp:
+  enabled: false
+  call_timeout_seconds: 30
+  servers: []
+  # Example:
+  # servers:
+  #   - name: local_chrome
+  #     location: remote
+  #     attach_on: remote_use
+  #     enabled: true
+  #     tool_name_prefix: chrome
+
+# Optional Feishu / Lark channel integration (requires `macchiato-bot[feishu]`).
+feishu:
+  enabled: false
+  app_id: ${FEISHU_APP_ID}
+  app_secret: ${FEISHU_APP_SECRET}
+  verification_token: ${FEISHU_VERIFICATION_TOKEN}
+  encrypt_key: ${FEISHU_ENCRYPT_KEY}
+  base_url: "https://open.feishu.cn"  # Lark International: https://open.larksuite.com
+  timeout_seconds: 15
+  automation_activity_enabled: false
+  automation_activity_chat_id: ""
+  tool_trace_cards_enabled: true
+  reply_format: markdown_card
+  assistant_reply_stream: true
+  assistant_cardkit_stream: true
+  remote_login_approver_open_ids: []
+  remote_login_approver_user_ids: []
+
+error_reporting:
+  enabled: true
+  notify_chat_id: null              # Falls back to feishu.automation_activity_chat_id
+  dedupe_seconds: 300
+  public_fallback_enabled: true
+
+logging:
+  session_log_dir: ./logs/sessions
+  enable_detailed_log: false
+  max_system_prompt_log_len: 500
+
+# Optional external multi-agent orchestration (Zed ACP & Linux Foundation A2A).
+multi_agent:
+  acp_agents: {}
+  # Example:
+  # acp_agents:
+  #   claude-code:
+  #     command: ["npx", "-y", "@zed-industries/claude-code-acp"]
+  #     description: "Claude Code coding agent via Zed ACP"
+  #     permission_policy: "broker"   # broker | auto_approve | deny
+  #     idle_timeout_seconds: 300
+  #     timeout_seconds: 600
+  #     allowed_roles: ["admin"]
+  #     enabled: true
+  a2a_agents: {}
+  # Example:
+  # a2a_agents:
+  #   research-bot:
+  #     url: "https://research-agent.example.com"
+  #     description: "Remote research agent via A2A"
+  #     auth_type: "bearer"           # none | bearer | header
+  #     auth_token: "${RESEARCH_AGENT_TOKEN}"
+  #     streaming: true
+  #     timeout_seconds: 600
+  #     allowed_roles: ["admin"]
+  #     enabled: true
+
+# ── Optional community / campus integrations (disabled by default) ────────────
+# See docs/community-integrations.md for setup details.
+
+canvas:
+  enabled: false
+  api_key: null
+  base_url: "https://canvas.example.edu/api/v1"
+  default_days_ahead: 7
+  include_submitted: false
+
+shuiyuan:
+  enabled: false
+  user_api_keys: []
+  site_url: "https://shuiyuan.sjtu.edu.cn"
+  db_base_dir: "./data/shuiyuan"
+  owner_username: ""
+  allowed_topic_ids: []
+  invocation_trigger: ""
+  rate_limit:
+    replies_per_minute: 5
+  memory:
+    thread_posts_count: 20
+    chat_limit_per_user: 50
+
+sjtu_jw:
+  cookies_path: "./data/sjtu_jw_cookies.json"

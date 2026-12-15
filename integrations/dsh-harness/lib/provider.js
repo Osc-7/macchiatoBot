@@ -42,7 +42,7 @@ const PROVIDER_NAMES = {
 /** base_url 主机名 → (provider id, 中文名)。顺序即展示顺序（先匹配聚合网关以免被子串误抢）。 */
 const BACKENDS = [
 	{ match: /opencode\.ai/i, id: "opencode", name: "OpenCode Go" },
-	{ match: /sjtu\.edu\.cn|tokenlab\.drewjin\.sh/i, id: "sjtu", name: "交大 / 校内算力" },
+	{ match: /sjtu\.edu\.cn/i, id: "sjtu", name: "SJTU / Campus" },
 	{ match: /api\.deepseek\.com/i, id: "deepseek", name: "DeepSeek 官方" },
 	{ match: /chatgpt\.com|api\.openai\.com/i, id: "codex", name: "OpenAI / Codex" },
 	{ match: /generativelanguage\.googleapis\.com|googleapis/i, id: "gemini", name: "Google Gemini" },

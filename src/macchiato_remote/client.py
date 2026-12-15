@@ -110,8 +110,8 @@ def worker_hello_payload() -> Dict[str, Any]:
 def normalize_remote_server_url(server: str) -> str:
     """Normalize server URL for remote worker connection.
 
-    Accepts shorthand like ``149.28.149.135:9380`` and rewrites it to
-    ``http://149.28.149.135:9380`` so websocket URL construction is stable.
+    Accepts shorthand like ``203.0.113.20:9380`` and rewrites it to
+    ``http://203.0.113.20:9380`` so websocket URL construction is stable.
     """
     s = (server or "").strip().rstrip("/")
     if not s:

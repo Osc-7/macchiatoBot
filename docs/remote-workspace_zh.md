@@ -49,7 +49,7 @@ macchiato-remote --version
 从仓库开发：
 
 ```bash
-uv sync
+uv sync --all-extras
 uv run macchiato-remote status
 uv tool install -e packages/macchiato-remote
 ```

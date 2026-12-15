@@ -55,7 +55,7 @@ try {
 	assert.equal(extractRemoteLogin(null), "");
 	assert.equal(extractRemoteLogin({ login: "macbook" }), "macbook");
 	assert.equal(extractRemotePath(null), "");
-	assert.equal(extractRemotePath({ resolved_path: "/Users/osc7", requested_path: "~" }), "/Users/osc7");
+	assert.equal(extractRemotePath({ resolved_path: "/Users/alice", requested_path: "~" }), "/Users/alice");
 	assert.equal(extractRemotePath({ requested_path: "/srv/work" }), "/srv/work");
 	assert.equal(extractRemotePath({ path: "/tmp/demo" }), "/tmp/demo");
 
@@ -461,8 +461,8 @@ try {
 				role: "assistant",
 				kind: "reply_attachment",
 				attachment_type: "file",
-				path: "/Users/osc7/Desktop/致远传承.pptx",
-				file_name: "致远传承.pptx",
+				path: "/Users/alice/Desktop/quarterly-report.pptx",
+				file_name: "quarterly-report.pptx",
 				timestamp: "2026-12-08T11:39:07+00:00",
 			},
 			{
@@ -484,7 +484,7 @@ try {
 	assert.ok(presentedEv && closingAssistantEv);
 	assert.ok(presentedEv.seq < closingAssistantEv.seq, "deliverables/presented must precede closing assistant/message");
 	assert.equal(presentedEv.data.turn, closingAssistantEv.data.turn);
-	assert.deepEqual(presentedEv.data.files, [{ path: "/Users/osc7/Desktop/致远传承.pptx" }]);
+	assert.deepEqual(presentedEv.data.files, [{ path: "/Users/alice/Desktop/quarterly-report.pptx" }]);
 
 	/* Attachment-only turn synthesizes a minimal closing assistant message so deliverables card renders */
 	const attachOnly = buildMirrorTurnEvents(
@@ -495,7 +495,7 @@ try {
 				role: "assistant",
 				kind: "reply_attachment",
 				attachment_type: "image",
-				path: "/Users/osc7/.macchiato/scratch/iclr_submissions.png",
+				path: "/Users/alice/.macchiato/scratch/iclr_submissions.png",
 				timestamp: "2026-12-08T11:40:00+00:00",
 			},
 		],

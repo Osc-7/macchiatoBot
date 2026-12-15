@@ -988,7 +988,7 @@ class TestBashToolRemoteBackground:
         state = RemoteWorkspaceState(
             session_id="sid-bg",
             login="personal",
-            requested_path="/home/osc7/proj",
+            requested_path="/home/bob/proj",
             profile="dev",
             status="active",
         )
@@ -1021,7 +1021,7 @@ class TestBashToolRemoteBackground:
         state = RemoteWorkspaceState(
             session_id="sid-bg2",
             login="personal",
-            requested_path="/home/osc7",
+            requested_path="/home/bob",
             profile="dev",
             status="active",
         )
@@ -1051,7 +1051,7 @@ class TestBashToolRemoteRecover:
         state = RemoteWorkspaceState(
             session_id="sid-wait",
             login="g3",
-            requested_path="/home/osc7",
+            requested_path="/home/bob",
             profile="dev",
             status="active",
         )
@@ -1095,7 +1095,7 @@ class TestBashToolRemoteRecover:
         state = RemoteWorkspaceState(
             session_id="sid-sleep",
             login="g3",
-            requested_path="/home/osc7",
+            requested_path="/home/bob",
             profile="dev",
             status="active",
         )
@@ -1135,7 +1135,7 @@ class TestBashToolRemoteRecover:
         state = RemoteWorkspaceState(
             session_id="sid-1",
             login="g3",
-            requested_path="/home/osc7",
+            requested_path="/home/bob",
             profile="dev",
             status="active",
         )
@@ -1185,7 +1185,7 @@ class TestBashToolRemoteRecover:
         state = RemoteWorkspaceState(
             session_id="sid-2",
             login="g3",
-            requested_path="/home/osc7",
+            requested_path="/home/bob",
             profile="dev",
             status="active",
         )
@@ -1228,7 +1228,7 @@ class TestBashToolRemoteWaitWindow:
         state = RemoteWorkspaceState(
             session_id="sid-rbg",
             login="g3",
-            requested_path="/home/osc7",
+            requested_path="/home/bob",
             profile="dev",
             status="active",
         )

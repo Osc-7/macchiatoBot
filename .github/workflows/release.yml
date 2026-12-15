@@ -25,6 +25,19 @@ jobs:
       - name: Build macchiato-remote wheel
         run: uv build --wheel -o dist/ packages/macchiato-remote
 
+      - name: Verify wheel package-data
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          bot_wheels = glob.glob("dist/macchiato_bot-*.whl")
+          assert len(bot_wheels) == 1, f"Expected 1 bot wheel, got {bot_wheels}"
+          with zipfile.ZipFile(bot_wheels[0]) as z:
+              names = set(z.namelist())
+              assert "agent_core/prompts/system/identity.md" in names
+              assert "agent_core/prompts/system/tools_kernel.md" in names
+              assert "agent_core/prompts/system/user.md" not in names
+          PY
+
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:

@@ -664,7 +664,7 @@ async def test_endpoint_rename_strips_badge_locks_and_incremental_history(
     mem_dir = tmp_path / "mem"
     mem_dir.mkdir(parents=True)
     principal = auth_store.ensure_principal(
-        display_name="osc7", role="admin", memory_dir=str(mem_dir)
+        display_name="bob", role="admin", memory_dir=str(mem_dir)
     )
     auth_store.bind_login(
         principal_id=principal.principal_id,
@@ -685,7 +685,7 @@ async def test_endpoint_rename_strips_badge_locks_and_incremental_history(
 
     th = store.create_thread(
         title="dsh-deadbeef0001",
-        meta={"remote_workspace": {"login": "macbook", "resolved_path": "/Users/osc7"}},
+        meta={"remote_workspace": {"login": "macbook", "resolved_path": "/Users/bob"}},
     )
     t1 = store.enqueue_turn(th.thread_id, TurnInput(text="q1"))
     b1 = store.start_turn(th.thread_id, t1.turn_id)

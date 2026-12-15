@@ -83,8 +83,8 @@ class TestConfigModels:
         assert entry.capabilities.parallel_tool_calls is True
         assert entry.capabilities.context_window is None
         assert cfg.temperature == 0.7
-        assert cfg.max_tokens == 4096
-        assert cfg.request_timeout_seconds == 120.0
+        assert cfg.max_tokens == 8192
+        assert cfg.request_timeout_seconds == 300.0
         assert cfg.stream is False
 
     def test_llm_config_requires_non_empty_providers(self):
@@ -146,7 +146,9 @@ class TestConfigModels:
     def test_agent_config_defaults_and_turn_timeout(self):
         cfg = AgentConfig()
         assert cfg.max_iterations == 300
-        assert cfg.working_set_size == 6
+        assert cfg.session_expired_seconds == 14400
+        assert cfg.subagent_max_iterations == 100
+        assert cfg.working_set_size == 30
         assert cfg.turn_timeout_seconds == 3600.0
         with pytest.raises(ValidationError):
             AgentConfig(enable_debug=True)  # type: ignore[call-arg]
@@ -326,8 +328,7 @@ planning:
         monkeypatch.setenv("DEMO_MCP_TOKEN", "secret-tok")
         config_file = tmp_path / "config.yaml"
         config_file.write_text(
-            _MINIMAL_YAML
-            + """
+            _MINIMAL_YAML + """
 canvas:
   enabled: true
   api_key: "file-canvas-key"
@@ -345,16 +346,30 @@ mcp:
         assert cfg.canvas.api_key == "env-canvas-key"
         assert cfg.mcp.servers[0].headers["Authorization"] == "Bearer secret-tok"
 
-    def test_config_example_yaml_strict_schema_sync(self):
+    def test_config_example_yaml_minimal_loads_cleanly(self):
         repo_root = Path(__file__).resolve().parents[1]
         example_path = repo_root / "config" / "config.example.yaml"
+        cfg = load_config(example_path)
+        assert cfg.llm.providers
+        assert cfg.llm.active in cfg.llm.providers
+        assert cfg.feishu.enabled is False
+        assert cfg.shuiyuan.enabled is False
+        assert cfg.canvas.enabled is False
+
+    def test_config_full_example_yaml_strict_schema_sync(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        example_path = repo_root / "config" / "config.full.example.yaml"
         raw = yaml.safe_load(example_path.read_text(encoding="utf-8"))
         assert isinstance(raw, dict)
         expected_sections = set(Config.model_fields.keys())
         missing = expected_sections - set(raw.keys())
         extra = set(raw.keys()) - expected_sections
-        assert not missing, f"config.example.yaml missing top-level sections: {missing}"
-        assert not extra, f"config.example.yaml has unknown top-level sections: {extra}"
+        assert (
+            not missing
+        ), f"config.full.example.yaml missing top-level sections: {missing}"
+        assert (
+            not extra
+        ), f"config.full.example.yaml has unknown top-level sections: {extra}"
         cfg = load_config(example_path)
         assert cfg.llm.providers
 
@@ -482,6 +497,8 @@ class TestGlobalAndFindConfig:
 
         (tmp_path / "config.yaml").write_text(_MINIMAL_YAML, encoding="utf-8")
         monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MACCHIATO_CONFIG", raising=False)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty_xdg"))
         fake_file = str(tmp_path / "fake_location" / "config.py")
         monkeypatch.setattr(config_module, "__file__", fake_file)
 
@@ -494,7 +511,99 @@ class TestGlobalAndFindConfig:
         cfg_file = nested / "config.yaml"
         cfg_file.write_text(_MINIMAL_YAML, encoding="utf-8")
         monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("MACCHIATO_CONFIG", raising=False)
         assert find_config_file() == cfg_file
+
+    def test_find_config_via_env_override_and_xdg(self, tmp_path, monkeypatch):
+        import agent_core.config as config_module
+
+        # 1. MACCHIATO_CONFIG takes highest priority
+        custom = tmp_path / "custom.yaml"
+        custom.write_text(_MINIMAL_YAML, encoding="utf-8")
+        monkeypatch.setenv("MACCHIATO_CONFIG", str(custom))
+        assert find_config_file() == custom
+
+        monkeypatch.setenv("MACCHIATO_CONFIG", str(tmp_path / "missing.yaml"))
+        with pytest.raises(FileNotFoundError, match="MACCHIATO_CONFIG"):
+            find_config_file()
+
+        # 2. Falls back to $XDG_CONFIG_HOME/macchiato/config.yaml
+        monkeypatch.delenv("MACCHIATO_CONFIG", raising=False)
+        xdg_dir = tmp_path / "xdg"
+        xdg_cfg = xdg_dir / "macchiato" / "config.yaml"
+        xdg_cfg.parent.mkdir(parents=True)
+        xdg_cfg.write_text(_MINIMAL_YAML, encoding="utf-8")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(
+            config_module, "__file__", str(tmp_path / "fake_location" / "config.py")
+        )
+        assert find_config_file() == xdg_cfg
+
+    def test_dotenv_precedence_config_adjacent_wins_and_stops_at_first(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.delenv("TEST_PREC_KEY", raising=False)
+        monkeypatch.delenv("TEST_BLEED_KEY", raising=False)
+
+        # Config lives in /srv_dir/config/config.yaml with /srv_dir/.env
+        srv_dir = tmp_path / "srv"
+        (srv_dir / "config").mkdir(parents=True)
+        cfg_file = srv_dir / "config" / "config.yaml"
+        cfg_file.write_text(
+            "llm:\n  active: p\n  providers:\n    p:\n"
+            '      base_url: "https://example.test/v1"\n'
+            '      api_key: "${TEST_PREC_KEY}"\n'
+            '      model: "m"\n',
+            encoding="utf-8",
+        )
+        (srv_dir / ".env").write_text(
+            "TEST_PREC_KEY=from-config-root\n", encoding="utf-8"
+        )
+
+        # Separate cwd with a conflicting .env and an extra key that must not bleed
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        (work_dir / ".env").write_text(
+            "TEST_PREC_KEY=from-cwd\nTEST_BLEED_KEY=should-not-load\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.chdir(work_dir)
+        monkeypatch.setenv("MACCHIATO_CONFIG", str(cfg_file))
+        try:
+            cfg = load_config()
+            assert cfg.llm.providers["p"].api_key == "from-config-root"
+            assert "TEST_BLEED_KEY" not in __import__("os").environ
+        finally:
+            monkeypatch.delenv("TEST_PREC_KEY", raising=False)
+            monkeypatch.delenv("TEST_BLEED_KEY", raising=False)
+
+    def test_dotenv_for_xdg_config_never_loads_parent_xdg_dir_env(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.delenv("XDG_PARENT_LEAK", raising=False)
+        xdg_dir = tmp_path / "xdg"
+        app_dir = xdg_dir / "macchiato"
+        app_dir.mkdir(parents=True)
+        # Put a stray .env in ~/.config/.env (parent of macchiato/)
+        (xdg_dir / ".env").write_text("XDG_PARENT_LEAK=leaked\n", encoding="utf-8")
+        cfg_file = app_dir / "config.yaml"
+        cfg_file.write_text(
+            "llm:\n  active: p\n  providers:\n    p:\n"
+            '      base_url: "https://example.test/v1"\n'
+            '      api_key: "${XDG_PARENT_LEAK}"\n'
+            '      model: "m"\n',
+            encoding="utf-8",
+        )
+        empty_cwd = tmp_path / "empty_cwd"
+        empty_cwd.mkdir()
+        monkeypatch.chdir(empty_cwd)
+        try:
+            cfg = load_config(cfg_file)
+            assert cfg.llm.providers["p"].api_key == "${XDG_PARENT_LEAK}"
+        finally:
+            monkeypatch.delenv("XDG_PARENT_LEAK", raising=False)
 
 
 class TestRuntimeProviderRegistration:

@@ -15,7 +15,7 @@ class _ApiError(Exception):
 
 
 def test_remote_protocol_error_is_stream_drop_not_refusal() -> None:
-    request = httpx.Request("POST", "https://54741234.xyz/antigravity/v1beta")
+    request = httpx.Request("POST", "https://relay.example/gemini/v1beta")
     exc = httpx.RemoteProtocolError(
         "peer closed connection without sending complete message body (incomplete chunked read)",
         request=request,

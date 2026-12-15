@@ -30,20 +30,20 @@ function runBash(script, extraEnv = null) {
 
 /* 1. Path mapping: dummy /home/ubuntu prefix → remote macOS & local Principal home */
 assert.equal(
-	resolveWorkspaceTargetPath({ requestedPath: "", workspaceRoot: "/home/ubuntu", targetRoot: "/Users/osc7" }),
-	"/Users/osc7",
+	resolveWorkspaceTargetPath({ requestedPath: "", workspaceRoot: "/home/ubuntu", targetRoot: "/Users/alice" }),
+	"/Users/alice",
 );
 assert.equal(
-	resolveWorkspaceTargetPath({ requestedPath: "/home/ubuntu", workspaceRoot: "/home/ubuntu", targetRoot: "/Users/osc7" }),
-	"/Users/osc7",
+	resolveWorkspaceTargetPath({ requestedPath: "/home/ubuntu", workspaceRoot: "/home/ubuntu", targetRoot: "/Users/alice" }),
+	"/Users/alice",
 );
 assert.equal(
 	resolveWorkspaceTargetPath({
 		requestedPath: "/home/ubuntu/code/app.py",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7",
+		targetRoot: "/Users/alice",
 	}),
-	"/Users/osc7/code/app.py",
+	"/Users/alice/code/app.py",
 );
 assert.equal(
 	resolveWorkspaceTargetPath({
@@ -55,17 +55,17 @@ assert.equal(
 );
 assert.equal(
 	resolveWorkspaceTargetPath({
-		requestedPath: "/Users/osc7/Desktop/slides.html",
+		requestedPath: "/Users/alice/Desktop/slides.html",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7",
+		targetRoot: "/Users/alice",
 	}),
-	"/Users/osc7/Desktop/slides.html",
+	"/Users/alice/Desktop/slides.html",
 );
 assert.equal(
 	computeListRelativePath({
 		requestedPath: "/home/ubuntu/code/sub",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7",
+		targetRoot: "/Users/alice",
 	}),
 	"code/sub",
 );
@@ -74,9 +74,9 @@ assert.equal(
 		baseFilePath: "/home/ubuntu/docs/readme.md",
 		relativePath: "./img/pic.png",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7",
+		targetRoot: "/Users/alice",
 	}),
-	"/Users/osc7/docs/img/pic.png",
+	"/Users/alice/docs/img/pic.png",
 );
 assert.throws(
 	() =>
@@ -92,32 +92,32 @@ assert.throws(
 		resolveWorkspaceTargetPath({
 			requestedPath: "/home/ubuntu/../../etc/passwd",
 			workspaceRoot: "/home/ubuntu",
-			targetRoot: "/Users/osc7",
+			targetRoot: "/Users/alice",
 		}),
 	(err) => err?.code === "PATH_ESCAPE",
 );
 assert.equal(
 	resolveWorkspaceTargetPath({
-		requestedPath: "~/.macchiato/scratch/intern_horizon_email.md",
+		requestedPath: "~/.macchiato/scratch/draft_notes.md",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7/projects/app",
+		targetRoot: "/Users/alice/projects/app",
 	}),
-	"~/.macchiato/scratch/intern_horizon_email.md",
+	"~/.macchiato/scratch/draft_notes.md",
 );
 assert.equal(
 	resolveWorkspaceTargetPath({
-		requestedPath: "/home/ubuntu/~/.macchiato/scratch/intern_horizon_email.md",
+		requestedPath: "/home/ubuntu/~/.macchiato/scratch/draft_notes.md",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7/projects/app",
+		targetRoot: "/Users/alice/projects/app",
 	}),
-	"~/.macchiato/scratch/intern_horizon_email.md",
+	"~/.macchiato/scratch/draft_notes.md",
 );
 assert.equal(
 	resolveRelatedTargetPath({
 		baseFilePath: "/home/ubuntu/~/.macchiato/docs/readme.md",
 		relativePath: "./img/pic.png",
 		workspaceRoot: "/home/ubuntu",
-		targetRoot: "/Users/osc7/projects/app",
+		targetRoot: "/Users/alice/projects/app",
 	}),
 	"~/.macchiato/docs/img/pic.png",
 );
@@ -126,7 +126,7 @@ assert.throws(
 		resolveWorkspaceTargetPath({
 			requestedPath: "~/../etc/passwd",
 			workspaceRoot: "/home/ubuntu",
-			targetRoot: "/Users/osc7",
+			targetRoot: "/Users/alice",
 		}),
 	(err) => err?.code === "PATH_ESCAPE",
 );
@@ -135,7 +135,7 @@ assert.throws(
 		resolveWorkspaceTargetPath({
 			requestedPath: "/home/ubuntu/~/../etc/passwd",
 			workspaceRoot: "/home/ubuntu",
-			targetRoot: "/Users/osc7",
+			targetRoot: "/Users/alice",
 		}),
 	(err) => err?.code === "PATH_ESCAPE",
 );
@@ -145,7 +145,7 @@ assert.throws(
 			baseFilePath: "~/.macchiato/docs/readme.md",
 			relativePath: "../../../etc/passwd",
 			workspaceRoot: "/home/ubuntu",
-			targetRoot: "/Users/osc7",
+			targetRoot: "/Users/alice",
 		}),
 	(err) => err?.code === "PATH_ESCAPE",
 );
@@ -225,12 +225,12 @@ try {
 		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "", path: "/home/m_principal_bf3212b1" }),
 	);
 	assert.notEqual(
-		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/osc7" }),
-		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/osc7/Codes" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/alice" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/alice/Codes" }),
 	);
 	assert.notEqual(
-		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/osc7" }),
-		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "sii", path: "/Users/osc7" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "macbook", path: "/Users/alice" }),
+		channelSignature({ externalId: "u1", pinnedThreadId: "t1", login: "sii", path: "/Users/alice" }),
 	);
 	let closed = false;
 	let releaseWork;

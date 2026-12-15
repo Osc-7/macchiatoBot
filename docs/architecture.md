@@ -18,13 +18,12 @@ The root README stays intentionally short; details live here.
 
 | Surface | Source | Purpose |
 |---|---|---|
-| `macchiato` | `src/macchiato_bot_cli/main.py` | CLI IPC client for interactive and single-command use |
-| `macchiato-daemon` | `src/macchiato_bot_cli/daemon.py` | Long-running daemon for sessions, queue, IPC, scheduling, and frontend integration |
+| `macchiato` | `src/macchiato_bot_cli/main.py` | CLI IPC client (`init`, `doctor`, `principal`, `shell`, chat, single-command) |
+| `macchiato-daemon` | `src/macchiato_bot_cli/daemon.py` | Long-running daemon for sessions, Threads, queue, IPC, scheduling, and frontend integration |
 | `macchiato-remote` | `src/macchiato_remote/cli.py` | Worker CLI that exposes one authorized local workspace to a daemon |
-| `uv run main.py` | `main.py` | Checkout shim for `macchiato` |
-| `uv run automation_daemon.py` | `automation_daemon.py` | Checkout shim for `macchiato-daemon` |
-| `uv run mcp_server.py` | `mcp_server.py` | Local MCP stdio server |
-| `uv run feishu_ws_gateway.py` | `feishu_ws_gateway.py` | Feishu websocket gateway |
+| `macchiato-feishu` | `src/macchiato_bot_cli/feishu.py` | Feishu/Lark WebSocket gateway (requires `macchiato-bot[feishu]`) |
+| `macchiato-mcp` | `src/macchiato_bot_cli/mcp.py` | Local MCP stdio server |
+| `uv run main.py` / `automation_daemon.py` / `feishu_ws_gateway.py` / `mcp_server.py` | Root shims | Checkout compatibility shims delegating to `src/macchiato_bot_cli/` |
 
 ## Request Path
 
@@ -88,6 +87,10 @@ kernel-controlled surface. The kernel is the authority for:
 
 This keeps the LLM loop simple: it requests tool calls; the kernel decides how to
 execute them safely.
+
+## Thread Persistence Boundary
+
+`src/agent_core/thread/` provides append-only Thread event logs, turn states, derived checkpoints, inbox queues, and tool journals stored per owner in `threads.db`. `ThreadStore` enforces `owner_ref` read boundaries and uses `base_seq` CAS checks inside `commit_turn`. `TurnBuffer` holds uncommitted events during a turn, and `ContextBuilder` reconstructs model messages from checkpoints plus incremental events. `AgentEndpoint` and `ThreadCoordinator` live in `src/system/automation/` and own authentication, active Thread selection, and single-writer per-Thread scheduling. See [Thread & AgentEndpoint (Chinese)](thread_endpoint_zh.md) for the full protocol specification.
 
 ## State And Generated Files
 

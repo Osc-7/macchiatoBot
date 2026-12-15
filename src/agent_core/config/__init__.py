@@ -39,6 +39,7 @@ from .loader import (
     reset_config,
     resolve_llm_providers_dir,
     resolve_runtime_providers_path,
+    user_config_dir,
 )
 from .memory import MemoryConfig
 from .runtime import (
@@ -104,4 +105,5 @@ __all__ = [
     "resolve_runtime_providers_path",
     "persist_runtime_provider",
     "load_llm_catalog_snapshot",
+    "user_config_dir",
 ]

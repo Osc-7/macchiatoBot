@@ -3,7 +3,7 @@
  * smoke-webauth.mjs — 验证 DSH 登录页插件（账号密码 + 6 位验证码 + Cookie 签发 + HTML 登录页拦截）。
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -23,7 +23,7 @@ import {
 enabled: true
 auth_token: "tok-secret-123"
 users:
-  - username: osc7
+  - username: alice
     password: "p@ss#1" # inline comment
   - username: 'admin'
     password: 'pw2'
@@ -32,7 +32,7 @@ users:
 	assert.equal(parsed1.enabled, true);
 	assert.equal(parsed1.authToken, "tok-secret-123");
 	assert.deepEqual(parsed1.users, [
-		{ username: "osc7", password: "p@ss#1" },
+		{ username: "alice", password: "p@ss#1" },
 		{ username: "admin", password: "pw2" },
 	]);
 
@@ -56,11 +56,11 @@ users:
 		const authFile = join(dir, "dashboard_auth.yaml");
 		writeFileSync(
 			authFile,
-			`enabled: true\nusers:\n  - username: osc7\n    password: "my-strong-password"\n`,
+			`enabled: true\nusers:\n  - username: alice\n    password: "my-strong-password"\n`,
 			"utf8",
 		);
-		assert.equal(verifyPasswordLogin("osc7", "my-strong-password", { authPath: authFile }), "osc7");
-		assert.equal(verifyPasswordLogin("osc7", "wrong-password", { authPath: authFile }), null);
+		assert.equal(verifyPasswordLogin("alice", "my-strong-password", { authPath: authFile }), "alice");
+		assert.equal(verifyPasswordLogin("alice", "wrong-password", { authPath: authFile }), null);
 		assert.equal(verifyPasswordLogin("other", "my-strong-password", { authPath: authFile }), null);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -74,7 +74,7 @@ users:
 		const authFile = join(dir, "dashboard_auth.yaml");
 		writeFileSync(
 			authFile,
-			`enabled: true\nusers:\n  - username: osc7\n    password: "correct-horse"\n`,
+			`enabled: true\nusers:\n  - username: alice\n    password: "correct-horse"\n`,
 			"utf8",
 		);
 		process.env.MACCHIATO_DASHBOARD_AUTH_PATH = authFile;
@@ -143,7 +143,7 @@ users:
 		let respHeaders = {};
 		let respBody = "";
 		const allowed = ctx.connection.authorizeIndex(
-			{ method: "GET", url: "/", headers: { host: "110.40.171.96" } },
+			{ method: "GET", url: "/", headers: { host: "203.0.113.10" } },
 			{
 				writeHead(s, h) {
 					statusCode = s;
@@ -162,7 +162,7 @@ users:
 
 		/* POST /mbot-auth/login with valid password -> 200 + Set-Cookie */
 		const loginPayload = Buffer.from(
-			JSON.stringify({ mode: "password", username: "osc7", password: "correct-horse" }),
+			JSON.stringify({ mode: "password", username: "alice", password: "correct-horse" }),
 			"utf8",
 		);
 		let loginStatus = 0;
@@ -173,7 +173,7 @@ users:
 		})();
 		loginReq.method = "POST";
 		loginReq.url = "/mbot-auth/login";
-		loginReq.headers = { host: "110.40.171.96" };
+		loginReq.headers = { host: "203.0.113.10" };
 		await registeredRoute.handler(loginReq, {
 			writeHead(s, h) {
 				loginStatus = s;
@@ -186,12 +186,12 @@ users:
 		assert.equal(loginStatus, 200);
 		assert.equal(JSON.parse(loginBody).ok, true);
 		const setCookie = String(loginHeaders["set-cookie"] || "");
-		assert.match(setCookie, /dsh-auth-test=ok-110\.40\.171\.96/);
+		assert.match(setCookie, /dsh-auth-test=ok-203\.0\.113\.10/);
 
 		/* Authenticated GET / with minted cookie -> returns true so DSH serves SPA index.html */
 		const cookiePair = setCookie.split(";")[0];
 		const allowedAfter = ctx.connection.authorizeIndex(
-			{ method: "GET", url: "/", headers: { host: "110.40.171.96", cookie: cookiePair } },
+			{ method: "GET", url: "/", headers: { host: "203.0.113.10", cookie: cookiePair } },
 			{ writeHead() {}, end() {} },
 		);
 		assert.equal(allowedAfter, true);
@@ -202,7 +202,7 @@ users:
 			{
 				method: "GET",
 				url: `/?token=${launchToken}`,
-				headers: { host: "110.40.171.96", "x-forwarded-prefix": "/bot" },
+				headers: { host: "203.0.113.10", "x-forwarded-prefix": "/bot" },
 			},
 			{
 				writeHead(_s, h) {
@@ -222,7 +222,7 @@ users:
 		/* Unauthenticated request to /mbot-auth/office-vendor/jszip.min.js -> 401 */
 		let unauthStatus = 0;
 		await registeredRoute.handler(
-			{ method: "GET", url: "/mbot-auth/office-vendor/jszip.min.js", headers: { host: "110.40.171.96" } },
+			{ method: "GET", url: "/mbot-auth/office-vendor/jszip.min.js", headers: { host: "203.0.113.10" } },
 			{
 				writeHead(s) {
 					unauthStatus = s;
@@ -238,7 +238,7 @@ users:
 			{
 				method: "GET",
 				url: "/mbot-auth/office-vendor/..%2Fweb-auth.js",
-				headers: { host: "110.40.171.96", cookie: cookiePair },
+				headers: { host: "203.0.113.10", cookie: cookiePair },
 			},
 			{
 				writeHead(s) {
@@ -249,34 +249,37 @@ users:
 		);
 		assert.equal(badAssetStatus, 404);
 
-		/* Authenticated valid asset with gzip -> 200 + valid JS payload */
-		let gzipStatus = 0;
-		let gzipHeaders = {};
-		const gzipOut = new PassThrough();
-		gzipOut.writeHead = (s, h) => {
-			gzipStatus = s;
-			gzipHeaders = h;
-		};
-		const gzipChunks = [];
-		const gzipDone = new Promise((resolve, reject) => {
-			gzipOut.on("data", (c) => gzipChunks.push(c));
-			gzipOut.on("end", resolve);
-			gzipOut.on("error", reject);
-		});
-		await registeredRoute.handler(
-			{
-				method: "GET",
-				url: "/mbot-auth/office-vendor/jszip.min.js?v=1",
-				headers: { host: "110.40.171.96", cookie: cookiePair, "accept-encoding": "gzip, deflate" },
-			},
-			gzipOut,
-		);
-		await gzipDone;
-		assert.equal(gzipStatus, 200);
-		assert.equal(gzipHeaders["content-encoding"], "gzip");
-		assert.match(String(gzipHeaders["content-type"]), /application\/javascript/);
-		const unzipped = gunzipSync(Buffer.concat(gzipChunks)).toString("utf8");
-		assert.ok(unzipped.length > 50_000 && unzipped.includes("JSZip"));
+		/* Authenticated valid asset with gzip -> 200 + valid JS payload (when vendor-office is populated) */
+		const jszipAsset = resolveOfficeVendorAsset("jszip.min.js");
+		if (jszipAsset && existsSync(jszipAsset.filePath)) {
+			let gzipStatus = 0;
+			let gzipHeaders = {};
+			const gzipOut = new PassThrough();
+			gzipOut.writeHead = (s, h) => {
+				gzipStatus = s;
+				gzipHeaders = h;
+			};
+			const gzipChunks = [];
+			const gzipDone = new Promise((resolve, reject) => {
+				gzipOut.on("data", (c) => gzipChunks.push(c));
+				gzipOut.on("end", resolve);
+				gzipOut.on("error", reject);
+			});
+			await registeredRoute.handler(
+				{
+					method: "GET",
+					url: "/mbot-auth/office-vendor/jszip.min.js?v=1",
+					headers: { host: "203.0.113.10", cookie: cookiePair, "accept-encoding": "gzip, deflate" },
+				},
+				gzipOut,
+			);
+			await gzipDone;
+			assert.equal(gzipStatus, 200);
+			assert.equal(gzipHeaders["content-encoding"], "gzip");
+			assert.match(String(gzipHeaders["content-type"]), /application\/javascript/);
+			const unzipped = gunzipSync(Buffer.concat(gzipChunks)).toString("utf8");
+			assert.ok(unzipped.length > 50_000 && unzipped.includes("JSZip"));
+		}
 
 		for (const d of disposers) d();
 	} finally {

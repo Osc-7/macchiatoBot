@@ -161,15 +161,15 @@ class LLMConfig(StrictConfigModel):
         description="用于总结/提炼的轻量模型；为空则复用当前 active provider 的模型",
     )
     temperature: float = Field(default=0.7, ge=0, le=2, description="生成温度")
-    max_tokens: int = Field(default=4096, ge=1, description="最大 token 数")
+    max_tokens: int = Field(default=8192, ge=1, description="最大 token 数")
     request_timeout_seconds: float = Field(
-        default=120.0,
+        default=300.0,
         gt=0,
         description="LLM 请求超时（秒）",
     )
     stream: bool = Field(
         default=False,
-        description="是否使用流式输出（推荐在思考模式下开启）",
+        description="是否使用流式输出（生产配置建议设为 true；示例模板与 macchiato init 默认开启）",
     )
 
     providers: Dict[str, ProviderEntry] = Field(

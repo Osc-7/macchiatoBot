@@ -22,7 +22,7 @@ class AgentConfig(StrictConfigModel):
         description="最大工具调用迭代次数（10 会让多步任务中途被截断）",
     )
     session_expired_seconds: int = Field(
-        default=3600,
+        default=14400,
         ge=60,
         description=(
             "会话空闲 TTL（秒）：Kernel TTL 扫描在 (now - last_active) 超过该值时 evict Core；"
@@ -30,7 +30,7 @@ class AgentConfig(StrictConfigModel):
         ),
     )
     subagent_max_seconds: int = Field(
-        default=600,
+        default=900,
         ge=1,
         description="子 Agent 单次运行最大时长（秒），超时后强制终止",
     )
@@ -40,7 +40,7 @@ class AgentConfig(StrictConfigModel):
         description="子 Agent 单次运行累计 token 上限，超限后强制结束；None 表示不限制",
     )
     subagent_max_iterations: int = Field(
-        default=15,
+        default=100,
         ge=1,
         description="子 Agent 默认最大迭代次数（工具未传 max_iterations 时使用）",
     )
@@ -63,7 +63,7 @@ class AgentConfig(StrictConfigModel):
         description="mode=sub 时是否允许 list_agents(scope=namespace) 查看同命名空间会话；默认仅 my_children/siblings",
     )
     working_set_size: int = Field(
-        default=6,
+        default=30,
         ge=0,
         description="工具工作集大小（search_tools 将命中的工具加入该 LRU 集合）",
     )

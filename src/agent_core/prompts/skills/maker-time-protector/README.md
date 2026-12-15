@@ -10,12 +10,12 @@
 
 ## 安装
 
-本技能位于 `src/agent/prompts/skills/maker-time-protector/`
+本技能位于 `src/agent_core/prompts/skills/maker-time-protector/`
 
 如需安装到全局技能目录：
 
 ```bash
-cp -r src/agent/prompts/skills/maker-time-protector ~/.agents/skills/
+cp -r src/agent_core/prompts/skills/maker-time-protector ~/.agents/skills/
 ```
 
 ## 触发短语
@@ -38,7 +38,7 @@ cp -r src/agent/prompts/skills/maker-time-protector ~/.agents/skills/
 
 ## 默认设置
 
-针对用户习惯（晚睡晚起、计算机系学生）优化：
+示例默认值（偏晚作息，可根据用户画像调整）：
 
 - **下午块**：14:00 - 18:00（4 小时）
 - **晚上块**：20:00 - 24:00（4 小时）
@@ -58,4 +58,4 @@ v1.0.0 - 2026-02-27
 
 ## 作者
 
-刘宇轩 & macchiato
+macchiatoBot contributors

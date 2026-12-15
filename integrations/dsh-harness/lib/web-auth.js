@@ -518,7 +518,7 @@ export function renderLoginPageHtml() {
       <div id="passwordPane">
         <label class="field">
           <span>用户名</span>
-          <input id="username" name="username" type="text" autocomplete="username" placeholder="osc7 / admin" />
+          <input id="username" name="username" type="text" autocomplete="username" placeholder="admin" />
         </label>
         <label class="field">
           <span>密码</span>

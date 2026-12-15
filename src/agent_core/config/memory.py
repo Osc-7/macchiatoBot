@@ -19,7 +19,7 @@ class MemoryConfig(StrictConfigModel):
 
     # 工作记忆
     max_working_tokens: int = Field(
-        default=80000,
+        default=200000,
         ge=1000,
         description="工作记忆最大 token 数，超过阈值触发窗口总结",
     )

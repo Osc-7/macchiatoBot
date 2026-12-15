@@ -148,41 +148,89 @@ def _merge_llm_provider_files(raw_config: dict, config_path: Path) -> None:
     llm["providers"] = merged
 
 
+def user_config_dir() -> Path:
+    """返回用户级 XDG 配置目录（如 ``~/.config/macchiato``）。"""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "macchiato"
+    return Path.home() / ".config" / "macchiato"
+
+
 def find_config_file() -> Path:
-    """查找主配置文件 ``config/config.yaml``（依次检查当前工作目录与项目根目录）。"""
+    """查找主配置文件。
+
+    查找顺序：
+    1. 环境变量 ``MACCHIATO_CONFIG``（显式指定时若文件不存在直接报错）
+    2. ``<cwd>/config/config.yaml``
+    3. ``<repo_root>/config/config.yaml``
+    4. ``~/.config/macchiato/config.yaml``（尊重 ``XDG_CONFIG_HOME``）
+    """
+    env_override = os.environ.get("MACCHIATO_CONFIG", "").strip()
+    if env_override:
+        p = Path(env_override).expanduser()
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"环境变量 MACCHIATO_CONFIG 指向的配置文件不存在: {p}")
+
     candidates = [
         Path.cwd() / "config" / "config.yaml",
         _project_root() / "config" / "config.yaml",
+        user_config_dir() / "config.yaml",
     ]
     for path in candidates:
         if path.is_file():
             return path
 
     raise FileNotFoundError(
-        "未找到主配置文件。请在项目目录创建 config/config.yaml，"
-        "或复制 config/config.example.yaml 为 config/config.yaml 后填写。"
+        "未找到主配置文件。可运行 `macchiato init` 快速生成配置，"
+        "或复制 config/config.example.yaml 为 config/config.yaml 后填写，"
+        "也可通过 MACCHIATO_CONFIG 指定配置文件路径。"
     )
+
+
+def _load_dotenv_candidates(config_path: Optional[Path] = None) -> None:
+    """加载第一个匹配的 `.env` 文件（不覆盖已存在的进程环境变量）。
+
+    查找优先级（始终一致，命中首个即停止，避免跨项目 `.env` 静默串读）：
+    1. 配置文件同目录 `.env`（例如 `~/.config/macchiato/.env`）
+    2. 若配置文件位于 `config/` 子目录，则检查其上级目录 `.env`（例如 `<repo>/.env`）
+    3. 当前工作目录 `.env`
+    4. 仓库根目录 `.env`
+    """
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+
+    bases: list[Path] = []
+    if config_path is not None:
+        resolved = Path(config_path).resolve()
+        bases.append(resolved.parent)
+        if resolved.parent.name == "config":
+            bases.append(resolved.parent.parent)
+    bases.extend([Path.cwd(), _project_root()])
+
+    seen: set[Path] = set()
+    for base in bases:
+        env_file = base / ".env"
+        if env_file in seen:
+            continue
+        seen.add(env_file)
+        if env_file.is_file():
+            load_dotenv(env_file, override=False)
+            break
 
 
 def load_config(config_path: Optional[Path] = None) -> Config:
     """加载并严格校验主配置文件（``extra="forbid"``）。"""
-    try:
-        from dotenv import load_dotenv
-
-        for base in [Path.cwd(), _project_root()]:
-            env_file = base / ".env"
-            if env_file.is_file():
-                load_dotenv(env_file)
-                break
-    except ImportError:
-        pass
-
     if config_path is None:
         config_path = find_config_file()
 
     config_path = Path(config_path)
     if not config_path.exists():
         raise FileNotFoundError(f"配置文件不存在: {config_path}")
+
+    _load_dotenv_candidates(config_path)
 
     with open(config_path, "r", encoding="utf-8") as f:
         raw_config = yaml.safe_load(f)

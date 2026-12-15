@@ -16,9 +16,9 @@
 更新文件时：
 
 1. **先查后写**：先检查工作区是否存在（一级目录没有可以接着往下找）或 `read_file` 确认文件存在位置，不要假定文件在根目录。
-2. **Canonical 路径**：身份与代理规范文件位于 `src/agent/prompts/system/`：
-   - `src/agent/prompts/system/identity.md`
-   - `src/agent/prompts/system/soul.md`
-   - `src/agent/prompts/system/agents.md`
-3. **禁止**：根目录 **AGENTS.md** 是给 Cursor IDE 的 workspace rules，**不得修改**。更新代理行为规范时，只改 `src/agent/prompts/system/agents.md`。
+2. **Canonical 路径**：身份与代理规范文件位于 `src/agent_core/prompts/system/`：
+   - `src/agent_core/prompts/system/identity.md`
+   - `src/agent_core/prompts/system/soul.md`
+   - `src/agent_core/prompts/system/agents.md`
+3. **禁止**：根目录 **AGENTS.md** 是给开发 Agent 的仓库开发规范，**不得修改**。更新代理行为规范时，只改 `src/agent_core/prompts/system/agents.md`。
 4. **回复中引用文件路径**：向用户交付或提及文件时，用反引号行内代码写出带路径的引用（如 `` `~/.macchiato/scratch/xxx.md` ``、工作区相对路径或绝对路径，可附 `:行号`），不要写成 `[名称](file://...)` 或 `[名称](/绝对路径)` 形式的 Markdown 链接。

@@ -93,7 +93,7 @@ AgentCore            # prompt、LLM provider、记忆召回、tool-calling 循�
 source init.sh
 ```
 
-这会：同步依赖（`uv sync --all-groups`）、把 `.venv/bin` 加入 `PATH`、设置 `PYTHONPATH=src`、加载 `.env`。
+这会：同步依赖（`uv sync --all-groups --all-extras`）、把 `.venv/bin` 加入 `PATH`、设置 `PYTHONPATH=src`、加载 `.env`。
 
 **不要跳过这一步。** 确保环境正确后再继续。
 
@@ -325,15 +325,16 @@ async def execute(self, **kwargs) -> ToolResult:
 
 | 操作 | 命令 |
 |------|------|
-| 安装依赖 | `uv sync --all-groups` |
+| 安装依赖（含全部扩展） | `uv sync --all-groups --all-extras` |
+| 初始化配置 / 体检 | `uv run macchiato init` / `uv run macchiato doctor` |
 | 运行测试 | `uv run pytest tests/ -v --tb=short` |
 | 相关单测 | `uv run pytest tests/test_<area>.py -v --tb=short` |
-| 代码格式检查 | `black --check src/ tests/` / `isort --check-only src/ tests/` |
-| 启动 daemon | `uv run automation_daemon.py` |
-| 启动 CLI | `uv run main.py` |
-| 单条命令 | `uv run main.py "你的消息"` |
-| 飞书网关 | `uv run feishu_ws_gateway.py` |
-| MCP stdio | `uv run mcp_server.py` |
+| 代码格式检查 | `uv run black --check src/ tests/` / `uv run isort --check-only src/ tests/` |
+| 启动 daemon | `uv run macchiato-daemon`（或 `uv run automation_daemon.py`） |
+| 启动 CLI | `uv run macchiato`（或 `uv run main.py`） |
+| 单条命令 | `uv run macchiato "你的消息"` |
+| 飞书网关 | `uv run macchiato-feishu`（或 `uv run feishu_ws_gateway.py`） |
+| MCP stdio | `uv run macchiato-mcp`（或 `uv run mcp_server.py`） |
 
 安装包之后也可用 `macchiato-daemon` / `macchiato` / `macchiato-remote`。
 
@@ -341,7 +342,7 @@ async def execute(self, **kwargs) -> ToolResult:
 
 - **Python >= 3.11** + **uv**，虚拟环境在 `.venv/`
 - **PYTHONPATH** 必须包含 `src/`（`uv run` 会自动处理；直接 `python` 时需 `export PYTHONPATH=$(pwd)/src`）
-- **`config/config.yaml` 和 `.env` 必须存在**才能启动 daemon。从 `.env.example` 和 `config/config.example.yaml` 复制。Provider 片段在 `config/llm/providers.d/*.yaml`
+- **`config/config.yaml` 和 `.env` 必须存在**才能启动 daemon。可运行 `uv run macchiato init` 生成最小配置，或从 `config/config.example.yaml`（精简）/ `config/config.full.example.yaml`（全字段参考）复制。Provider 片段在 `config/llm/providers.d/*.yaml`
 - 测试不依赖外部服务或 API key，可直接 `uv run pytest tests/` 跑相关文件
 - daemon 启动后 socket 位于 `data/automation/automation.sock`；CLI 会自动找到它
 - 没有 LLM API key 时 daemon 可正常启动，但 `run_turn` 会报 401；IPC ping、`model_list` 等管理命令不受影响

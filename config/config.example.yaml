@@ -1,383 +1,52 @@
-# Example config: copy to config.yaml beside this file and customize.
-# Put secrets in repo-root .env; use ${ENV_VAR} in values where noted.
-# LLM providers live in llm/providers.d/*.yaml. Set llm.active to one of those keys.
-# CLI /model lists providers; switch using the same label or key shown in the list.
-# Any string value may reference ${ENV_VAR} (or ${env:ENV_VAR}); unresolved references are kept verbatim.
-# Daemon polls config.yaml / providers_dir mtimes and hot-reloads llm.providers.
-# /model add persists to providers_dir/_runtime.yaml. catalog_watch_seconds: 0 disables the watcher.
+# Minimal starter config for macchiatoBot.
+#
+# Quick setup:
+#   1. Run `macchiato init` (recommended), OR copy this file to `config/config.yaml`
+#   2. Copy `.env.example` to `.env` and fill in the API key for your chosen provider
+#   3. Start the daemon: `macchiato-daemon` (or `uv run automation_daemon.py`)
+#
+# Every omitted section uses production-ready defaults from `agent_core.config`.
+# See `config/config.full.example.yaml` for the complete reference of all options.
 
 llm:
-  active: deepseek_flash          # provider key from llm/providers.d
-  vision_provider: gemini_37_flash  # recognize_image; null picks first provider with vision: true
-  summary_model: null               # light summarization; null uses active provider model
-  temperature: 0.7
-  max_tokens: 65536
-  request_timeout_seconds: 300
-  stream: true
+  # Active provider key from `config/llm/providers.d/*.yaml`
+  # Examples: deepseek_flash | gpt_5.6_sol | gemini_37_flash | claude_sonnet | qwen_3.8_max | glm5.3
+  active: deepseek_flash
   providers_dir: llm/providers.d
-  catalog_watch_seconds: 30
-  # frontend_providers:
-  #   shuiyuan: deepseek_flash
-
-# Optional Canvas LMS integration (CANVAS_API_KEY / CANVAS_BASE_URL env vars override).
-canvas:
-  enabled: false
-  api_key: null
-  base_url: "https://oc.sjtu.edu.cn/api/v1"
-  default_days_ahead: 7
-  include_submitted: false
-
-# Optional SJTU 教务课表同步配置.
-sjtu_jw:
-  cookies_path: "./data/sjtu_jw_cookies.json"
-
-# Optional Shuiyuan (Discourse) community integration.
-shuiyuan:
-  enabled: false
-  user_api_keys: []          # e.g. ["${SHUIYUAN_KEY_1}", "${SHUIYUAN_KEY_2}"]; rotates on rate limit
-  site_url: "https://shuiyuan.sjtu.edu.cn"
-  db_base_dir: "./data/shuiyuan"
-  owner_username: ""
-  allowed_topic_ids: []
-  invocation_trigger: ""
-  rate_limit:
-    replies_per_minute: 5
-  memory:
-    thread_posts_count: 20
-    chat_limit_per_user: 50
-
-# Optional MCP client servers (supports ${ENV_VAR} and ${env:ENV_VAR} expansion).
-mcp:
-  enabled: false
-  call_timeout_seconds: 30
-  servers: []
-
-# Declarative jobs; automation_daemon maps them to JobDefinition entries.
-# memory_owner selects whose memory the job runs under: "cli:root" or "feishu:ou_xxx".
-# core_mode: full keeps the normal persona; background is the short cron prompt.
-automation:
-  jobs:
-    - name: daily_memory_sync
-      description: >
-        这是自动化定时任务。请查看反思文件和记忆文件，将尚未同步过的核心、长期的理解存到记忆中，然后仅输出“操作 + 结果”。
-      daily_time: "15:00"
-      memory_owner: cli:root
-      core_mode: full
-      enabled: true
-    - name: morning_update
-      description: >
-        这是自动化定时任务。先查看今日日程和任务，用列表提示用户。推荐活动只允许来自：①任务系统里未完成的正式待办；
-        ②最近 7 天内用户明确提过、且仍有效的事项。硬规则：a) 超过 7 天未获用户回应的软性事项视为过期，不再推荐，
-        也不要从历史摘要里复活；b) 每条推荐必须能指出具体 artifact 路径、实验目录或原始消息出处，指不出就不写；
-        c) 禁止把不同实验、模型名或数字拼成新名词，禁止发明不存在的集合；d) 没有合格推荐就只报日程/任务和一句简短状态，
-        不硬凑建议；e) 正式待办超过 14 天无进展且无明确 deadline，在结尾问用户是否关闭或延期，不要每天复读。
-      daily_time: "07:00"
-      memory_owner: cli:root
-      core_mode: full
-      enabled: true
+  stream: true
+  max_tokens: 16384
 
 time:
   timezone: Asia/Shanghai
 
-# Required for plan_tasks (timezone follows time.timezone). Weekday hours below are a real uneven schedule; edit them.
-planning:
-  lookahead_days: 7
-  min_block_minutes: 30
-  break_minutes_after_task: 15   # minutes between tasks
-  prefer_weekday_slots: true
-  # weekday: 1 = Monday through 7 = Sunday
-  working_hours:
-    - weekday: 1
-      start: "09:30"
-      end: "22:00"
-    - weekday: 2
-      start: "11:00"
-      end: "22:00"
-    - weekday: 3
-      start: "08:00"
-      end: "22:00"
-    - weekday: 4
-      start: "09:30"
-      end: "22:00"
-    - weekday: 5
-      start: "09:00"
-      end: "22:00"
-    - weekday: 6
-      start: "09:00"
-      end: "22:00"
-    - weekday: 7
-      start: "09:00"
-      end: "22:00"
-  weights:
-    urgency: 0.4
-    difficulty: 0.3
-    importance: 0.3
-    overdue_bonus: 0.2
-
-file_tools:
-  enabled: true
-  read_only: false  # true: write_file / modify_file (and Canvas downloads) are refused
-  base_dir: .       # relative paths resolve here; absolute paths bypass the jail root
-
 command_tools:
   enabled: true
-  default_timeout_seconds: 30
-  max_timeout_seconds: 300
-  default_output_limit: 12000
-  max_output_limit: 200000
-  allow_run_for_subagent: true
-  subagent_command_whitelist:
-    - ls
-    - pwd
-    - cat
-    - head
-    - tail
-    - grep
-    - find
-    - echo
-    - which
-    - file
-    - stat
-    - wc
-    - date
-    - whoami
-    - id
-    - env
-    - printenv
-  shell_path: /bin/bash
-  init_commands:
-    - export AGENT_BROWSER_IDLE_TIMEOUT_MS=1200000
-  snapshot_enabled: false
-  snapshot_dir: ./data/bash_snapshots
-  workspace_base_dir: ./data/workspace
-  workspace_isolation_enabled: true   # false: shared cwd, weaker cd guard
+  workspace_isolation_enabled: true
+  # Grant host-level workspace access to your primary local CLI owner:
   workspace_admin_memory_owners:
     - cli:root
-    # - feishu:ou_xxx
-  base_dir: .
-  # Optional Linux per-tenant OS user for bash; needs root and util-linux runuser.
-  # bash_os_user_enabled: false
-  # bash_runuser_path: "/sbin/runuser"
-  # bash_os_tenant_user_prefix: "m_"
-  # bash_os_user_home_base_dir: "/home"
-  # bash_os_auto_provision_users: true
-  # bash_os_admin_manage_sudo_group: false
-  # bash_os_admin_manage_sudo_nopasswd: false
-  # bash_os_admin_sudo_group: "sudo"
-  # bash_os_admin_sudoers_dir: "/etc/sudoers.d"
-  # 后台 bash job 主动通知配置
-  # bash_job_notify_poll_seconds: 3
-  # bash_job_status_min_interval_seconds: 5
-  # bash_job_notify_inject_enabled: true
-  # agent_wake_inject_enabled: true
-  # bash_extra_write_roots: []
-  # acl_base_dir: "./data/acl"
-  # bash_real_home_path_suffixes: [".local/share/pnpm"]
 
-permissions:
-  approvals_reviewer: user   # user | auto_review；会话内可用 /ask /auto /yolo 覆盖
-  auto_review_provider: deepseek_flash
-  auto_review_timeout_seconds: 8
-  auto_review_max_tokens: 256
+# ── Optional integrations (uncomment to enable) ───────────────────────────────
 
-agent:
-  # 一次回合最多多少次模型调用。默认 10 会让任何多步任务中途被截断。
-  max_iterations: 300
-  # 会话空闲多久后被内核淘汰（秒）。14400 = 4 小时；太短会让长任务丢上下文。
-  session_expired_seconds: 14400
-  subagent_max_seconds: 900
-  subagent_max_tokens: null          # null = no cumulative token cap
-  subagent_max_context_tokens: null
-  subagent_max_iterations: 200
-  working_set_size: 30
-  turn_timeout_seconds: 3600          # 单轮 turn 执行上限（秒）；<= 0 不限
-  frontend_ipc_timeout_seconds: 1800  # 飞书/水源 ↔ daemon IPC 单次读超时（秒）
+# feishu:
+#   enabled: true
+#   app_id: ${FEISHU_APP_ID}
+#   app_secret: ${FEISHU_APP_SECRET}
+#   automation_activity_enabled: true
+#   automation_activity_chat_id: ${FEISHU_AUTOMATION_CHAT_ID}
 
-tools:
-  core_tools:
-    - search_tools
-    - call_tool
-    - bash
-    - ask_user
-    - request_permission
-  pinned_tools:
-    - load_skill
-    - web_search
-    - read_file
-    - write_file
-    - modify_file
-    - extract_web_content
-    - attach_media
-    - attach_image_to_reply
-    - attach_file_to_reply
-    - memory_search
-    - memory_store
-    - memory_update
-    - list_scheduled_jobs
-    - delete_scheduled_job
-    - schedule_wake
-    - list_scheduled_wakes
-    - cancel_scheduled_wake
-    - create_subagent
-    - create_parallel_subagents
-    - list_agents
-    - send_message_to_agent
-    - reply_to_message
-    - get_subagent_status
-    - cancel_subagent
-    - wait_subagent
-    - wait_for_agent_message
-    - goal_create
-    - goal_update
-    - goal_complete
-    - goal_cancel
-    - goal_list
-    - switch_workspace
-  templates:
-    default:
-      exposure: pinned
-      extra: []
-    shuiyuan:
-      exposure: empty
-      extra:
-        - shuiyuan_search
-        - shuiyuan_get_topic
-        - shuiyuan_browse_topic
-        - shuiyuan_get_latest
-        - shuiyuan_get_top
-        - shuiyuan_get_categories
-        - shuiyuan_get_category_topics
-        - shuiyuan_post_retort
-        - shuiyuan_post_reply
-        - attach_image_to_reply
-        - notify_owner
-    cron:
-      exposure: empty
-      extra:
-        - parse_time
-        - add_event
-        - add_task
-        - get_events
-        - get_tasks
-        - update_event
-        - update_task
-        - delete_schedule_data
-        - get_free_slots
-        - plan_tasks
-        - sync_sources
-        - get_sync_status
-        - get_digest
-        - list_notifications
-        - ack_notification
-        - configure_automation_policy
-        - get_automation_activity
-        - create_scheduled_job
-        - list_scheduled_jobs
-        - delete_scheduled_job
-        - notify_owner
+# mcp:
+#   enabled: true
+#   servers:
+#     - name: filesystem
+#       command: npx
+#       args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
 
-skills:
-  enabled: []  # empty lists all skills under cli_dir; non-empty filters the index
-  cli_dir: ~/.agents/skills
-
-error_reporting:
-  enabled: true
-  notify_chat_id: null          # 为空时回退到 feishu.automation_activity_chat_id
-  dedupe_seconds: 300
-  public_fallback_enabled: true
-
-feishu:
-  enabled: false
-  app_id: ${FEISHU_APP_ID}          # 引用 .env；同名环境变量也会直接覆盖
-  app_secret: ${FEISHU_APP_SECRET}
-  verification_token: ""  # 可通过环境变量 FEISHU_VERIFICATION_TOKEN 覆盖
-  encrypt_key: ""         # 可通过环境变量 FEISHU_ENCRYPT_KEY 覆盖
-  base_url: "https://open.feishu.cn"  # Lark international: https://open.larksuite.com
-  timeout_seconds: 15
-  automation_activity_enabled: true
-  automation_activity_chat_id: ""  # 可通过环境变量 FEISHU_AUTOMATION_CHAT_ID 覆盖，如 oc_xxx
-  tool_trace_cards_enabled: true
-  reply_format: markdown_card
-  assistant_reply_stream: true
-  assistant_cardkit_stream: true
-  # 远程登录审批白名单（优先级低于环境变量
-  # MACCHIATO_REMOTE_LOGIN_APPROVER_OPEN_IDS / MACCHIATO_REMOTE_LOGIN_APPROVER_USER_IDS）
-  remote_login_approver_open_ids: []   # ou_xxx
-  remote_login_approver_user_ids: []
-
-memory:
-  enabled: true
-  # 工作记忆上限；8000 会在长会话里过早压缩，丢掉关键上下文
-  max_working_tokens: 500000
-  context_window_ratio: 0.65
-  max_tool_result_tokens: 15000
-  tool_result_overflow_dir: .tool_results
-  memory_base_dir: ./data/memory
-  # MEMORY.md 注入上限（字符）；0/不设 = 全量注入
-  memory_md_inject_chars: 0
-  recall_top_n: 15
-  recall_score_threshold: 0.3
-  force_recall: false
-  recent_topic_max_chapters_per_base: 8
-  recent_topic_merge_batch: 4
-  recent_topic_write_on_compress: true
-  # clear_stale_tool_results: true
-  # keep_recent_tool_results: 6
-  # clear_tool_result_min_tokens: 800
-  # topic_digest_enabled: true
-  # topic_digest_idle_seconds: 7200
-  # topic_digest_scan_interval_seconds: 300
-  # topic_main_seed_max_chars: 6000
-  qmd_enabled: true   # requires the qmd binary on PATH; set false if it is not installed
-  qmd_command: qmd
-  # 跨 Thread 共享实时状态 (LIVE_STATE)
-  live_state_enabled: true
-  live_state_provider: ""               # 留空复用 llm.active；可填任意免费/轻量 provider 名
-  live_state_debounce_seconds: 900      # 活跃对话停顿 15 分钟后异步整理
-  live_state_turn_threshold: 12         # 连续未同步满 12 轮时后台触发一次整理
-  live_state_chat_flush_timeout_seconds: 6.0
-  live_state_cron_flush_timeout_seconds: 15.0
-  live_state_max_items: 25
-  live_state_max_chars: 1800
-  live_state_export_md: true
-  live_state_skip_channels: ["shuiyuan"]
-  # Recall 多路增强（随 user 消息按需去重注入，不改动 system_prompt 前缀缓存）
-  recall_cross_thread_enabled: true
-  recall_journal_enabled: true
-  recall_max_chars: 1000
-
-logging:
-  session_log_dir: ./logs/sessions
-  enable_detailed_log: true
-  max_system_prompt_log_len: 500  # max chars stored per system prompt when detailed log is on
-
-# ==============================================================================
-# 多 Agent 编排与外部 ACP / A2A 出站 Agent 配置（可选）
-# ==============================================================================
-multi_agent:
-  # 外部 Zed ACP (Agent Client Protocol) 本地 Coding Agent（JSON-RPC over stdio）
-  acp_agents: {}
-  # 示例：
-  # acp_agents:
-  #   claude-code:
-  #     command: ["npx", "-y", "@zed-industries/claude-code-acp"]
-  #     description: "Claude Code coding agent via Zed ACP"
-  #     permission_policy: "broker"   # broker | auto_approve | deny
-  #     idle_timeout_seconds: 300
-  #     timeout_seconds: 600
-  #     allowed_roles: ["admin"]
-  #     enabled: true
-
-  # 外部 Linux Foundation A2A (Agent2Agent) 远端网络 Agent（AgentCard + HTTP JSON-RPC/SSE）
-  a2a_agents: {}
-  # 示例：
-  # a2a_agents:
-  #   research-bot:
-  #     url: "https://research-agent.example.com"
-  #     description: "Remote research agent via A2A"
-  #     auth_type: "bearer"           # none | bearer | header
-  #     auth_token: "${RESEARCH_AGENT_TOKEN}"
-  #     streaming: true
-  #     timeout_seconds: 600
-  #     allowed_roles: ["admin"]
-  #     enabled: true
+# automation:
+#   jobs:
+#     - name: daily_briefing
+#       description: "Summarize today's schedule and open tasks concisely."
+#       daily_time: "09:00"
+#       memory_owner: cli:root
+#       core_mode: full
+#       enabled: true

@@ -1,31 +1,53 @@
 #!/usr/bin/env bash
-# 将模板 unit 安装到 /etc/systemd/system/ 并 daemon-reload。
-# 用法:
-#   ./deploy/systemd/install.sh /path/to/macchiatoBot [运行用户]
-#   ./deploy/systemd/install.sh /path/to/macchiatoBot ubuntu --with-proxy
-#   ./deploy/systemd/install.sh /path/to/macchiatoBot ubuntu --with-resource-limits
-#   ./deploy/systemd/install.sh /path/to/macchiatoBot ubuntu --with-needrestart-guard
-#   ./deploy/systemd/install.sh --dry-run /path/to/macchiatoBot ubuntu
+# Render and install macchiatoBot systemd units into /etc/systemd/system/.
 #
-# --with-proxy            同时安装 50-macchiato-proxy.conf（本机 Clash 等 HTTP 代理 + NO_PROXY 直连国内域名）
-# --with-resource-limits  仅为 macchiato-automation 安装 50-macchiato-resource-limits.conf（cgroup 内存/CPU 兜底）
-# --with-needrestart-guard 安装 needrestart 规则，避免 apt hook 自动重启 macchiato-* 服务
-# --automation-root       仅 macchiato-automation 以 root 运行（command_tools.bash_os_user_enabled 时使用 runuser/useradd）
+# Usage:
+#   sudo ./deploy/systemd/install.sh [OPTIONS] [MACCHIATO_ROOT] [USER]
 #
-# 安装前请在项目根执行: uv sync（或 source init.sh），确保 .venv 存在。
+# Defaults:
+#   MACCHIATO_ROOT  repository root (auto-detected from this script's location)
+#   USER            ${SUDO_USER:-$USER}
+#
+# Service selection:
+#   (default)       macchiato-automation.service + macchiato.target
+#   --with-feishu   also install macchiato-feishu-gateway.service
+#   --with-shuiyuan also install macchiato-shuiyuan-connector.service (optional community plugin)
+#   --all-services  install automation + feishu + shuiyuan
+#
+# Runtime drop-ins & options:
+#   --dry-run               print rendered unit files without writing to /etc
+#   --with-proxy            install 50-macchiato-proxy.conf HTTP(S) proxy drop-in
+#   --with-resource-limits  install 50-macchiato-resource-limits.conf cgroup cap on automation
+#   --with-needrestart-guard prevent Ubuntu apt/needrestart from auto-restarting macchiato-*
+#   --automation-root       run macchiato-automation as root (for bash_os_user_enabled: true)
+#
+# Prerequisites: run `uv sync --all-extras` (or `uv sync` if automation-only) in the repo root first.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DEFAULT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
 DRY_RUN=0
+WITH_FEISHU=0
+WITH_SHUIYUAN=0
 WITH_PROXY=0
 WITH_RESOURCE_LIMITS=0
 WITH_NEEDRESTART_GUARD=0
 AUTOMATION_ROOT=0
 RAW_ARGS=()
+
+usage() {
+  sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+}
+
 for a in "$@"; do
   case "$a" in
+    -h|--help) usage; exit 0 ;;
     --dry-run) DRY_RUN=1 ;;
+    --with-feishu) WITH_FEISHU=1 ;;
+    --with-shuiyuan) WITH_SHUIYUAN=1 ;;
+    --all-services) WITH_FEISHU=1; WITH_SHUIYUAN=1 ;;
     --with-proxy) WITH_PROXY=1 ;;
     --with-resource-limits) WITH_RESOURCE_LIMITS=1 ;;
     --with-needrestart-guard) WITH_NEEDRESTART_GUARD=1 ;;
@@ -33,9 +55,9 @@ for a in "$@"; do
     *) RAW_ARGS+=("$a") ;;
   esac
 done
-set -- "${RAW_ARGS[@]}"
+set -- ${RAW_ARGS[@]+"${RAW_ARGS[@]}"}
 
-ROOT="${1:?用法: $0 [--dry-run] [--with-proxy] [--with-resource-limits] [--automation-root] <MACCHIATO_ROOT> [USER]}"
+ROOT="${1:-$DEFAULT_ROOT}"
 ROOT="$(cd "$ROOT" && pwd)"
 RUN_USER="${2:-${SUDO_USER:-$USER}}"
 
@@ -47,9 +69,17 @@ else
   AUTOMATION_GROUP="$RUN_USER"
 fi
 
+SERVICES=(macchiato-automation)
+if [[ "$WITH_FEISHU" -eq 1 ]]; then
+  SERVICES+=(macchiato-feishu-gateway)
+fi
+if [[ "$WITH_SHUIYUAN" -eq 1 ]]; then
+  SERVICES+=(macchiato-shuiyuan-connector)
+fi
+
 need() {
   command -v "$1" >/dev/null 2>&1 || {
-    echo "缺少命令: $1" >&2
+    echo "Missing required command: $1" >&2
     exit 1
   }
 }
@@ -60,16 +90,30 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
 fi
 
 if [[ ! -x "$ROOT/.venv/bin/python" ]]; then
-  echo "未找到 $ROOT/.venv/bin/python；请先在项目根执行: uv sync" >&2
+  echo "Not found: $ROOT/.venv/bin/python — run 'uv sync' (or 'uv sync --all-extras') in $ROOT first." >&2
   exit 1
 fi
 
 render() {
   local name="$1"
-  sed -e "s|__MACCHIATO_ROOT__|${ROOT}|g" -e "s|__MACCHIATO_USER__|${RUN_USER}|g" \
+  sed -e "s|__MACCHIATO_ROOT__|${ROOT}|g" \
+    -e "s|__MACCHIATO_USER__|${RUN_USER}|g" \
     -e "s|__MACCHIATO_AUTOMATION_USER__|${AUTOMATION_USER}|g" \
     -e "s|__MACCHIATO_AUTOMATION_GROUP__|${AUTOMATION_GROUP}|g" \
     "$SCRIPT_DIR/${name}.service.in"
+}
+
+render_target() {
+  local wants=""
+  for s in "${SERVICES[@]}"; do
+    wants="${wants:+${wants} }${s}.service"
+  done
+  cat <<EOF
+[Unit]
+Description=macchiatoBot services (${SERVICES[*]})
+Wants=${wants}
+After=network.target
+EOF
 }
 
 install_service() {
@@ -81,21 +125,21 @@ install_service() {
     echo
   else
     render "$name" | sudo tee "$out" >/dev/null
-    echo "已写入 $out"
+    echo "Wrote $out"
   fi
 }
 
-for s in macchiato-automation macchiato-feishu-gateway macchiato-shuiyuan-connector; do
+for s in "${SERVICES[@]}"; do
   install_service "$s"
 done
 
 install_proxy_dropins() {
   local src="$SCRIPT_DIR/50-macchiato-proxy.conf"
   if [[ ! -f "$src" ]]; then
-    echo "缺少 $src" >&2
+    echo "Missing $src" >&2
     exit 1
   fi
-  for s in macchiato-automation macchiato-feishu-gateway macchiato-shuiyuan-connector; do
+  for s in "${SERVICES[@]}"; do
     local dir="/etc/systemd/system/${s}.service.d"
     local dst="${dir}/50-macchiato-proxy.conf"
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -105,7 +149,7 @@ install_proxy_dropins() {
     else
       sudo mkdir -p "$dir"
       sudo cp "$src" "$dst"
-      echo "已写入 $dst"
+      echo "Wrote $dst"
     fi
   done
 }
@@ -117,7 +161,7 @@ fi
 install_automation_resource_limits() {
   local src="$SCRIPT_DIR/50-macchiato-resource-limits.conf"
   if [[ ! -f "$src" ]]; then
-    echo "缺少 $src" >&2
+    echo "Missing $src" >&2
     exit 1
   fi
   local dir="/etc/systemd/system/macchiato-automation.service.d"
@@ -129,7 +173,7 @@ install_automation_resource_limits() {
   else
     sudo mkdir -p "$dir"
     sudo cp "$src" "$dst"
-    echo "已写入 $dst"
+    echo "Wrote $dst"
   fi
 }
 
@@ -140,7 +184,7 @@ fi
 install_needrestart_guard() {
   local src="$SCRIPT_DIR/60-macchiato-needrestart.conf"
   if [[ ! -f "$src" ]]; then
-    echo "缺少 $src" >&2
+    echo "Missing $src" >&2
     exit 1
   fi
   local dir="/etc/needrestart/conf.d"
@@ -152,9 +196,9 @@ install_needrestart_guard() {
   elif [[ -d /etc/needrestart ]]; then
     sudo mkdir -p "$dir"
     sudo cp "$src" "$dst"
-    echo "已写入 $dst"
+    echo "Wrote $dst"
   else
-    echo "未检测到 /etc/needrestart，跳过 needrestart guard"
+    echo "No /etc/needrestart found; skipping needrestart guard."
   fi
 }
 
@@ -163,36 +207,28 @@ if [[ "$WITH_NEEDRESTART_GUARD" -eq 1 ]]; then
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "===== /etc/systemd/system/macchiato.target (copy) ====="
-  cat "$SCRIPT_DIR/macchiato.target"
+  echo "===== /etc/systemd/system/macchiato.target ====="
+  render_target
+  echo
 else
-  sudo cp "$SCRIPT_DIR/macchiato.target" /etc/systemd/system/macchiato.target
-  echo "已写入 /etc/systemd/system/macchiato.target"
+  if [[ "$WITH_FEISHU" -eq 0 && -f /etc/systemd/system/macchiato-feishu-gateway.service ]]; then
+    echo "WARNING: existing /etc/systemd/system/macchiato-feishu-gateway.service detected, but --with-feishu was not passed." >&2
+    echo "         macchiato.target will NOT include feishu-gateway (re-run with --with-feishu or --all-services to keep it)." >&2
+  fi
+  if [[ "$WITH_SHUIYUAN" -eq 0 && -f /etc/systemd/system/macchiato-shuiyuan-connector.service ]]; then
+    echo "WARNING: existing /etc/systemd/system/macchiato-shuiyuan-connector.service detected, but --with-shuiyuan was not passed." >&2
+    echo "         macchiato.target will NOT include shuiyuan-connector (re-run with --with-shuiyuan or --all-services to keep it)." >&2
+  fi
+  render_target | sudo tee /etc/systemd/system/macchiato.target >/dev/null
+  echo "Wrote /etc/systemd/system/macchiato.target"
   sudo systemctl daemon-reload
 fi
 
-echo
-if [[ "$WITH_PROXY" -eq 0 ]]; then
-  echo "提示: 若 systemd 内访问 Gemini/OpenAI 超时而 shell 里正常，多半是未继承本机代理；可重装并加 --with-proxy"
-fi
-if [[ "$WITH_RESOURCE_LIMITS" -eq 0 ]]; then
-  echo "提示: 若担心 automation 子进程拖垮整机内存，可重装并加 --with-resource-limits（见 50-macchiato-resource-limits.conf）"
-fi
-if [[ "$WITH_NEEDRESTART_GUARD" -eq 0 ]]; then
-  echo "提示: 若机器安装了 needrestart，apt 可能在装包后自动重启 macchiato 服务；可重装并加 --with-needrestart-guard"
-fi
-if [[ "$AUTOMATION_ROOT" -eq 1 ]]; then
-  echo "提示: macchiato-automation.service 已设为 User=root（command_tools.bash_os_user_enabled）；飞书/水源单元仍为 ${RUN_USER}。root 进程面较大，请收紧机器与密钥访问。"
-elif [[ "$AUTOMATION_ROOT" -eq 0 ]]; then
-  echo "提示: 若 config 中 bash_os_user_enabled: true，请重装本脚本并加 --automation-root，否则 runuser/useradd 会失败。"
-fi
-echo "安装完成。首次启用示例:"
-echo "  sudo systemctl enable --now macchiato-automation.service"
-echo "  sudo systemctl enable --now macchiato-feishu-gateway.service"
-echo "  sudo systemctl enable --now macchiato-shuiyuan-connector.service"
-echo "或一次性启动（不写入开机）:"
+echo "Done. Enable and start installed units:"
+for s in "${SERVICES[@]}"; do
+  echo "  sudo systemctl enable --now ${s}.service"
+done
+echo "Or start once via target:"
 echo "  sudo systemctl start macchiato.target"
-echo "注意: restart macchiato.target 一般不会重启上述 .service；更新代码后请:"
-echo "  sudo systemctl restart macchiato-automation.service macchiato-feishu-gateway.service macchiato-shuiyuan-connector.service"
-echo "查看日志:"
+echo "Follow logs:"
 echo "  journalctl -u macchiato-automation.service -f"

@@ -1094,13 +1094,9 @@ dependencies = [
     { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx", extra = ["socks"] },
-    { name = "lark-oapi" },
-    { name = "litellm" },
     { name = "markdown-it-py" },
-    { name = "markitdown" },
     { name = "mcp" },
     { name = "openai" },
-    { name = "playwright" },
     { name = "prompt-toolkit" },
     { name = "pydantic" },
     { name = "python-dateutil" },
@@ -1110,6 +1106,26 @@ dependencies = [
     { name = "rich" },
     { name = "uvicorn" },
     { name = "websockets" },
+]
+
+[package.optional-dependencies]
+all = [
+    { name = "lark-oapi" },
+    { name = "litellm" },
+    { name = "markitdown" },
+    { name = "playwright" },
+]
+campus = [
+    { name = "playwright" },
+]
+docs = [
+    { name = "markitdown" },
+]
+feishu = [
+    { name = "lark-oapi" },
+]
+oauth = [
+    { name = "litellm" },
 ]
 
 [package.dev-dependencies]
@@ -1126,13 +1142,17 @@ requires-dist = [
     { name = "cryptography", specifier = ">=42.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.24" },
-    { name = "lark-oapi", specifier = ">=1.0.0" },
-    { name = "litellm", specifier = ">=1.80" },
+    { name = "lark-oapi", marker = "extra == 'all'", specifier = ">=1.0.0" },
+    { name = "lark-oapi", marker = "extra == 'feishu'", specifier = ">=1.0.0" },
+    { name = "litellm", marker = "extra == 'all'", specifier = ">=1.80" },
+    { name = "litellm", marker = "extra == 'oauth'", specifier = ">=1.80" },
     { name = "markdown-it-py", specifier = ">=3.0.0" },
-    { name = "markitdown", specifier = ">=0.1.0" },
+    { name = "markitdown", marker = "extra == 'all'", specifier = ">=0.1.0" },
+    { name = "markitdown", marker = "extra == 'docs'", specifier = ">=0.1.0" },
     { name = "mcp", specifier = ">=1.0" },
     { name = "openai", specifier = ">=1.0" },
-    { name = "playwright", specifier = ">=1.49.0" },
+    { name = "playwright", marker = "extra == 'all'", specifier = ">=1.49.0" },
+    { name = "playwright", marker = "extra == 'campus'", specifier = ">=1.49.0" },
     { name = "prompt-toolkit", specifier = ">=3.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "python-dateutil", specifier = ">=2.8" },
@@ -1143,7 +1163,7 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30.0" },
     { name = "websockets", specifier = ">=12.0" },
 ]
-provides-extras = ["remote"]
+provides-extras = ["feishu", "oauth", "docs", "campus", "remote", "all"]
 
 [package.metadata.requires-dev]
 dev = [

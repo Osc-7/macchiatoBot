@@ -1,161 +1,169 @@
-# 部署说明（systemd）
+# Deployment Guide (Docker Compose & systemd)
 
-本目录提供在 Linux 上使用 **systemd** 常驻运行 macchiatoBot 相关进程的单元文件与安装脚本。
+This directory contains production deployment templates for running **macchiatoBot** as a long-running service on Linux (via **Docker Compose** or **systemd**).
 
-## 目录结构
+---
 
+## Option 1: Docker Compose (Fastest)
 
-| 路径                         | 说明                                        |
-| -------------------------- | ----------------------------------------- |
-| `systemd/*.service.in`     | 服务单元**模板**（含占位符，勿直接复制到 `/etc`）            |
-| `systemd/macchiato.target` | 聚合目标：一键启动/停止三个服务                          |
-| `systemd/install.sh`       | 将模板展开为真实路径与用户，并安装到 `/etc/systemd/system/`（可选 `--automation-root`） |
-| `systemd/50-macchiato-proxy.conf` | 可选 drop-in：HTTP(S) 代理 + `NO_PROXY`（与 `--with-proxy` 配套） |
-| `systemd/50-macchiato-resource-limits.conf` | 可选 drop-in：仅 `macchiato-automation` 的 cgroup 内存/CPU 上限（与 `--with-resource-limits` 配套） |
-| `systemd/60-macchiato-needrestart.conf` | 可选 needrestart 配置：避免 apt hook 自动重启 `macchiato-*` 服务（与 `--with-needrestart-guard` 配套） |
+Best for trying macchiatoBot quickly or running an isolated containerized daemon.
 
-## 版本库
+### 1. Prepare Config, Directories & Secrets
 
-**建议将 `deploy/` 整目录提交到 Git。**
-
-- 提交的是**模板与脚本**，不包含机器上的 `config/config.yaml`、`.env` 或密钥。
-- 安装后生成的文件在 `/etc/systemd/system/`，由本机 `install.sh` 写入，**不要**把 `/etc` 里的内容提交进仓库。
-
-首次纳入版本控制示例：
+Requires **Docker Compose >= 2.24** (for `env_file` `required: false`).
 
 ```bash
-git add deploy/
-git status
-git commit -m "Add systemd deploy units and install script"
+# Either use the interactive wizard:
+uv run macchiato init
+
+# Or copy starter files manually:
+cp config/config.example.yaml config/config.yaml
+cp .env.example .env
+# Edit .env and fill in your LLM API key
+
+# Pre-create writable host directories owned by your user (default UID/GID 1000;
+# override with MACCHIATO_UID / MACCHIATO_GID if your host user differs):
+mkdir -p data logs
 ```
 
-## 前置条件
+### 2. Start Services
 
-1. 已克隆仓库，并在**项目根**完成依赖同步（保证存在 `.venv`）：
-  ```bash
-   cd /path/to/macchiatoBot
-   uv sync --all-groups
-   # 或: source init.sh
-  ```
-2. 按 `config/config.example.yaml` 准备好本机的 `config/config.yaml`（及所需环境变量；应用按现有逻辑读取配置）。
-3. 运行用户（如 `ubuntu`）对项目目录、`data/`、`logs/` 等有读写权限。
+```bash
+# Core daemon only (binds remote worker gateway to 127.0.0.1:9380 by default;
+# set MACCHIATO_REMOTE_BIND=0.0.0.0 in .env if exposing directly)
+docker compose up -d
 
-## 安装 systemd 单元
+# Verify health & open interactive CLI
+docker compose exec daemon macchiato doctor
+docker compose exec -it daemon macchiato
+
+# Optional: also build & start the Feishu/Lark WebSocket gateway
+docker compose --profile feishu up -d --build
+```
+
+To bundle additional Python extras (e.g. `docs`, `oauth`, `all`) into the daemon image:
+
+```bash
+MACCHIATO_EXTRAS="docs oauth" docker compose up -d --build
+```
+
+Persistent state is stored on the host in `./config`, `./data`, and `./logs`.
+
+---
+
+## Option 2: Linux systemd (Bare-Metal / VPS)
+
+Recommended when you want direct host access, per-tenant Linux OS user isolation (`bash_os_user_enabled: true`), or DSH Web UI integration on the same server.
+
+### Directory Contents
+
+| Path | Purpose |
+|---|---|
+| `systemd/*.service.in` | Unit templates with placeholders (do not copy raw to `/etc`) |
+| `systemd/macchiato.target` | Aggregate target (dynamically rendered by `install.sh` for selected services) |
+| `systemd/install.sh` | Renders templates and installs units/drop-ins into `/etc/systemd/system/` |
+| `systemd/50-macchiato-proxy.conf` | Optional HTTP(S) proxy + `NO_PROXY` drop-in (`--with-proxy`) |
+| `systemd/50-macchiato-resource-limits.conf` | Optional cgroup memory/CPU limits for `macchiato-automation` (`--with-resource-limits`) |
+| `systemd/60-macchiato-needrestart.conf` | Optional apt/needrestart guard preventing mid-turn restarts (`--with-needrestart-guard`) |
+
+### 1. Prerequisites
 
 ```bash
 cd /path/to/macchiatoBot
-sudo ./deploy/systemd/install.sh "$(pwd)" 你的系统用户名
+uv sync --all-extras     # or `uv sync` if you only need core automation + CLI
+uv run macchiato init    # or prepare config/config.yaml + .env manually
+uv run macchiato doctor  # verify config & credentials before installing services
 ```
 
-若 `config/config.yaml` 中 `command_tools.bash_os_user_enabled: true`（Linux 下用 `runuser` 隔离 bash），**automation daemon 必须以 root 运行**，安装时追加 **`--automation-root`**（飞书 / 水源连接器仍为普通用户，不变）：
+### 2. Install Units
+
+`install.sh` auto-detects the repository root and defaults to installing **only** `macchiato-automation.service`. Opt into additional services and hardening drop-ins with flags:
 
 ```bash
-sudo ./deploy/systemd/install.sh "$(pwd)" 你的系统用户名 --automation-root
+# Core daemon only:
+sudo ./deploy/systemd/install.sh
+
+# Daemon + Feishu WebSocket gateway + cgroup resource limits + needrestart guard:
+sudo ./deploy/systemd/install.sh --with-feishu --with-resource-limits --with-needrestart-guard
+
+# Preview rendered unit files without writing to /etc:
+./deploy/systemd/install.sh --dry-run --with-feishu
 ```
 
-请安装 `util-linux`（提供 `/sbin/runuser`）。daemon 会为每个逻辑用户创建对应 Linux 用户；`workspace_admin_memory_owners` 中的 owner 会给同一个逻辑用户追加 sudo/admin 能力，不需要再创建共享的 `macchiato_bash_admin`。
+Optional flags:
 
-本机使用 **Clash / 7890** 等 HTTP 代理访问境外 LLM（Gemini、OpenAI）时，**shell 有代理而 systemd 没有**会导致 daemon 内请求超时。安装单元时一并注入代理与直连名单：
+| Flag | Effect |
+|---|---|
+| `--with-feishu` | Also install `macchiato-feishu-gateway.service` |
+| `--with-shuiyuan` | Also install optional community connector `macchiato-shuiyuan-connector.service` |
+| `--all-services` | Equivalent to `--with-feishu --with-shuiyuan` |
+| `--automation-root` | Run `macchiato-automation.service` as `root` (required for `command_tools.bash_os_user_enabled: true` + `util-linux` `runuser`) |
+| `--with-proxy` | Install `50-macchiato-proxy.conf` HTTP(S) proxy drop-in (customize proxy URL / `NO_PROXY` in that file first) |
+| `--with-resource-limits` | Cap `macchiato-automation` cgroup memory/CPU (edit `50-macchiato-resource-limits.conf` to fit your host RAM) |
+| `--with-needrestart-guard` | Write `/etc/needrestart/conf.d/60-macchiato.conf` so Ubuntu `apt upgrade` does not auto-restart active sessions |
 
-```bash
-sudo ./deploy/systemd/install.sh "$(pwd)" 你的系统用户名 --with-proxy
-sudo systemctl daemon-reload
-sudo systemctl restart macchiato-automation.service macchiato-feishu-gateway.service macchiato-shuiyuan-connector.service
-```
+Positional arguments `<MACCHIATO_ROOT> [USER]` remain supported if you want to override the auto-detected path or run user.
 
-代理与 `NO_PROXY` 内容见 `deploy/systemd/50-macchiato-proxy.conf`（端口非 `7890` 时请编辑该文件后重装 `--with-proxy`，或改 `/etc/systemd/system/macchiato-*.service.d/50-macchiato-proxy.conf`）。
+> **Upgrading from an older 3-service deployment?**
+> `install.sh` now installs only `macchiato-automation.service` by default, and optional integrations (`lark-oapi`, `litellm`, `markitdown`, `playwright`) live in optional extras. On existing hosts running Feishu and/or Shuiyuan:
+> - Always sync with `uv sync --all-extras` (running bare `uv sync` removes optional extras from `.venv`).
+> - Pass `--with-feishu` or `--all-services` when re-running `install.sh` so `macchiato.target` keeps all of your active services.
 
-## cgroup 资源兜底（防止 automation 子进程吃满内存）
-
-若出现过 bash / python 子进程或 MCP 把整机内存拖死、SSH 连不上的情况，可为 **`macchiato-automation.service` 单独** 安装限额（飞书 / 水源单元不设此项，通常较轻）：
-
-```bash
-sudo ./deploy/systemd/install.sh "$(pwd)" 你的系统用户名 --with-resource-limits
-# 可与 --with-proxy / --automation-root 同条命令叠加
-sudo systemctl daemon-reload
-sudo systemctl restart macchiato-automation.service
-```
-
-默认上限见 `deploy/systemd/50-macchiato-resource-limits.conf`（当前约 `MemoryHigh=2.5G`、`MemoryMax=3.5G`）。**实机总内存较小时**请编辑该文件后重装本选项，或直接在 `/etc/systemd/system/macchiato-automation.service.d/50-macchiato-resource-limits.conf` 里改数值。
-
-## apt / needrestart 自动重启保护
-
-Ubuntu 服务器若安装了 `needrestart`，`apt install` / `apt upgrade` 结束后可能自动重启仍在使用旧库的 systemd 服务。对飞书入口来说，这会断开正在进行的 `run_turn_stream` IPC 连接。可安装保护规则，让 `needrestart` 不自动重启 `macchiato-*` 服务：
+### 3. Enable, Start & Restart
 
 ```bash
-sudo ./deploy/systemd/install.sh "$(pwd)" 你的系统用户名 --with-needrestart-guard
-```
-
-规则写入 `/etc/needrestart/conf.d/60-macchiato.conf`，只影响 apt hook 的自动重启选择；仍可手动执行 `sudo systemctl restart macchiato-automation.service macchiato-feishu-gateway.service macchiato-shuiyuan-connector.service`。
-
-仅查看生成内容、不写系统目录：
-
-```bash
-./deploy/systemd/install.sh --dry-run "$(pwd)" 你的系统用户名
-./deploy/systemd/install.sh --dry-run "$(pwd)" 你的系统用户名 --automation-root
-```
-
-安装完成后：
-
-```bash
-sudo systemctl daemon-reload
 sudo systemctl enable --now macchiato-automation.service
+# If installed with --with-feishu:
 sudo systemctl enable --now macchiato-feishu-gateway.service
-sudo systemctl enable --now macchiato-shuiyuan-connector.service
-```
 
-若暂时不需要飞书或水源，**不要**对对应 unit 执行 `enable`；不必改模板。
-
-一次性启动三个服务（不写入开机自启）：
-
-```bash
+# Or start all installed units at once (non-persistent):
 sudo systemctl start macchiato.target
 ```
 
-更新代码后请**直接重启需要的服务**，例如三个一起：
+After pulling updates:
 
 ```bash
-sudo systemctl restart macchiato-automation.service macchiato-feishu-gateway.service macchiato-shuiyuan-connector.service
+uv sync --all-extras
+sudo systemctl restart macchiato-automation.service
+# Restart optional gateways if enabled:
+# sudo systemctl restart macchiato-feishu-gateway.service
 ```
 
-## 日志与排障
+### 4. Logs & Troubleshooting
 
 ```bash
 journalctl -u macchiato-automation.service -f
 journalctl -u macchiato-feishu-gateway.service -f
-journalctl -u macchiato-shuiyuan-connector.service -f
+uv run macchiato doctor --require-daemon
 ```
 
-`automation_daemon` 另会将日志写入项目下 `logs/automation_daemon.log`（见仓库内 daemon 实现）。
+`automation_daemon` also writes logs to `logs/automation_daemon.log`.
 
-## 额外环境变量
+### 5. Extra Environment Variables
 
-单元文件**未**绑定 `EnvironmentFile=.env`，以免 `.env` 中使用 `export` 等 shell 语法导致 systemd 解析失败。若需为服务注入环境变量，推荐：
+Unit files intentionally omit `EnvironmentFile=.env` so shell-style `export` lines in `.env` never break systemd parsing (`load_config()` loads `.env` directly via `python-dotenv`). To inject systemd-level environment variables, use:
 
 ```bash
 sudo systemctl edit macchiato-automation.service
 ```
 
-在打开的 override 中于 `[Service]` 下添加 `Environment=KEY=value`，或使用 **仅含 `KEY=value` 行** 的文件并在 override 里 `EnvironmentFile=` 指向该文件。
+and add `Environment=KEY=value` under `[Service]`.
 
-远程工作区 worker token 通常不需要写 systemd 环境变量。在服务器项目根执行：
+### 6. Remote Worker Tokens
+
+Worker tokens do not require systemd environment variables. Generate a token on the daemon host:
 
 ```bash
 uv run macchiato-remote gen-token --login personal
 ```
 
-会将 token 摘要写入 `data/automation/remote_worker_tokens.json`，`automation_daemon`
-在 worker 握手时读取该文件；命令输出第一行明文 token 给本机 worker 的
-`macchiato-remote login --token` 使用。
+Only the SHA-256 digest is saved to `data/automation/remote_worker_tokens.json`; paste the printed plaintext token into `macchiato-remote login` on your local machine. See [docs/remote-workspace.md](../docs/remote-workspace.md).
 
-**HTTP 代理（境外 LLM）**：优先使用仓库内 `50-macchiato-proxy.conf` + `install.sh --with-proxy`（见上文），避免国内 API 误走代理时可编辑该文件中的 `NO_PROXY` 列表。可与 `--automation-root` 同一条命令指定：`install.sh "$(pwd)" ubuntu --automation-root --with-proxy`。
-
-## 卸载（本机）
+### 7. Uninstall (systemd)
 
 ```bash
 sudo systemctl disable --now macchiato-automation.service macchiato-feishu-gateway.service macchiato-shuiyuan-connector.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/macchiato-*.service /etc/systemd/system/macchiato.target
+sudo rm -rf /etc/systemd/system/macchiato-*.service.d
 sudo systemctl daemon-reload
 ```
-
-（若曾使用 `systemctl edit` 生成 drop-in，需自行删除 `/etc/systemd/system/*.d/` 下对应目录。）

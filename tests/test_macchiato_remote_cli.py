@@ -276,9 +276,9 @@ def test_login_device_flow_bootstrap_exchange_writes_config(
 def test_remote_worker_client_normalizes_server_without_scheme() -> None:
     from macchiato_remote.client import RemoteWorkerClient
 
-    c = RemoteWorkerClient(server="149.28.149.135:9380", login="sii", token="tok")
+    c = RemoteWorkerClient(server="203.0.113.20:9380", login="gpu", token="tok")
     ws_url = c._websocket_url()
-    assert ws_url.startswith("ws://149.28.149.135:9380/remote/worker/sii")
+    assert ws_url.startswith("ws://203.0.113.20:9380/remote/worker/gpu")
     assert "token=tok" in ws_url
 
 

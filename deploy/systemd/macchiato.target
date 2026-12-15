@@ -1,4 +1,6 @@
+# Reference template — deploy/systemd/install.sh renders /etc/systemd/system/macchiato.target
+# dynamically with only the services selected during installation.
 [Unit]
-Description=macchiatoBot (automation + Feishu gateway + Shuiyuan connector)
-Wants=macchiato-automation.service macchiato-feishu-gateway.service macchiato-shuiyuan-connector.service
+Description=macchiatoBot core services
+Wants=macchiato-automation.service
 After=network.target

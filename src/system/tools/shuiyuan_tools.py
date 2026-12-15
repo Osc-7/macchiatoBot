@@ -79,7 +79,7 @@ class ShuiyuanSearchTool(BaseTool):
 搜索支持 Discourse 语法，如：
 - 关键词：水源 课表
 - 标签：tags:水源开发者、tags:灌水
-- 用户历史：user:Osc7、user:用户名 关键词
+- 用户历史：user:alice、user:用户名 关键词
 
 工具会返回话题列表，包含标题、链接、摘要等。""",
             parameters=[
@@ -103,7 +103,7 @@ class ShuiyuanSearchTool(BaseTool):
                 },
                 {
                     "description": "搜索某用户历史发言",
-                    "params": {"q": "user:Osc7 玛奇朵"},
+                    "params": {"q": "user:alice 玛奇朵"},
                 },
                 {
                     "description": "搜索灌水相关帖子",

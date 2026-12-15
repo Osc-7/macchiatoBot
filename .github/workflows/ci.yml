@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync dependencies (all groups & extras)
+        run: uv sync --frozen --all-groups --all-extras
+
+      - name: Run core test suite
+        run: |
+          uv run pytest \
+            tests/test_config.py \
+            tests/test_setup_cli.py \
+            tests/test_cli.py \
+            tests/test_workspace_switch.py \
+            tests/test_model_catalog.py \
+            tests/test_auto_review.py \
+            tests/test_codex_oauth_provider.py \
+            tests/test_gemini_native_provider.py \
+            tests/test_error_info.py \
+            tests/test_llm.py \
+            tests/test_bash_tool.py \
+            tests/test_dsh_principal_and_threads.py \
+            tests/test_live_state_and_recall.py \
+            tests/test_remote_workspace_fail_closed.py \
+            tests/test_shuiyuan_client.py \
+            tests/test_shuiyuan_principal.py \
+            tests/test_subagent_system.py \
+            tests/test_macchiato_remote_cli.py \
+            tests/test_macchiato_remote_client.py \
+            tests/test_macchiato_remote_files.py \
+            tests/test_macchiato_remote_jobs.py \
+            tests/test_macchiato_remote_shell.py \
+            tests/test_thread_store.py \
+            tests/test_thread_inbox_wake.py \
+            -v --tb=short
+
+  packaging:
+    name: Build & verify wheels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Build macchiato-bot and macchiato-remote wheels
+        run: |
+          mkdir -p dist
+          uv build --wheel -o dist/
+          uv build --wheel -o dist/ packages/macchiato-remote
+
+      - name: Verify bundled package-data (prompts included, private user.md excluded)
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+
+          bot_wheels = glob.glob("dist/macchiato_bot-*.whl")
+          remote_wheels = glob.glob("dist/macchiato_remote-*.whl")
+          assert len(bot_wheels) == 1, f"Expected 1 bot wheel, got {bot_wheels}"
+          assert len(remote_wheels) == 1, f"Expected 1 remote wheel, got {remote_wheels}"
+
+          with zipfile.ZipFile(bot_wheels[0]) as z:
+              names = set(z.namelist())
+              assert "agent_core/prompts/system/identity.md" in names
+              assert "agent_core/prompts/system/soul.md" in names
+              assert "agent_core/prompts/system/tools_kernel.md" in names
+              assert "agent_core/prompts/system/user.md" not in names
+          print("Wheel integrity check passed.")
+          PY
+
+      - name: Verify bare wheel installs without optional extras
+        run: |
+          uv venv /tmp/bare-venv
+          uv pip install --python /tmp/bare-venv/bin/python dist/macchiato_bot-*.whl
+          /tmp/bare-venv/bin/macchiato --version
+          /tmp/bare-venv/bin/python -c "import agent_core.llm.client, macchiato_bot_cli.daemon, macchiato_bot_cli.main"
+
+  dsh-smoke:
+    name: DSH bridge offline smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run offline DSH bridge smoke checks
+        working-directory: integrations/dsh-harness
+        run: |
+          node scripts/smoke-webauth.mjs
+          node scripts/smoke-workspace-files.mjs
+          node scripts/smoke-thread-sync.mjs
+          node scripts/smoke-approval.mjs
+          node scripts/smoke-fs.mjs
+          node scripts/smoke-model.mjs

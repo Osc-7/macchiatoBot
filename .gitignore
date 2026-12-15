@@ -88,6 +88,7 @@ MagicMock/
 
 # LLM providers.d：仅追踪通用官方 provider 模板，其余本地/中转/禁用/运行时配置默认忽略
 config/llm/providers.d/*
+!config/llm/providers.d/anthropic.yaml
 !config/llm/providers.d/codex_oauth.yaml
 !config/llm/providers.d/deepseek.yaml
 !config/llm/providers.d/gemini.yaml

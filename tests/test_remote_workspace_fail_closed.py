@@ -56,7 +56,7 @@ def test_activate_remote_workspace_defaults_to_no_expiry():
     state = activate_remote_workspace(
         session_id="thread:p_1:t_1",
         login="macbook",
-        requested_path="/Users/osc7",
+        requested_path="/Users/alice",
     )
     assert state.expires_at is None
     assert not state.is_expired()
@@ -64,7 +64,7 @@ def test_activate_remote_workspace_defaults_to_no_expiry():
     bounded = activate_remote_workspace(
         session_id="thread:p_1:t_2",
         login="macbook",
-        requested_path="/Users/osc7",
+        requested_path="/Users/alice",
         ttl_seconds=120,
     )
     assert bounded.expires_at is not None
@@ -86,7 +86,7 @@ async def test_switch_workspace_without_ttl_sets_no_expiry(monkeypatch):
         AsyncMock(
             return_value=SimpleNamespace(
                 success=True,
-                resolved_path="/Users/osc7",
+                resolved_path="/Users/alice",
                 device_label="MacBook-Air.local",
             )
         ),
@@ -107,7 +107,7 @@ async def test_switch_workspace_without_ttl_sets_no_expiry(monkeypatch):
     res = await perform_workspace_switch(
         session_id=sid,
         target="macbook",
-        path="/Users/osc7",
+        path="/Users/alice",
         profile="dev",
         ttl_seconds=None,
         agent=None,
@@ -126,8 +126,8 @@ async def test_persisted_thread_binding_auto_reopens_when_online(
     saved_snap = {
         "session_id": sid,
         "login": "macbook",
-        "requested_path": "/Users/osc7",
-        "resolved_path": "/Users/osc7",
+        "requested_path": "/Users/alice",
+        "resolved_path": "/Users/alice",
         "profile": "dev",
         "expires_at": time.time() - 60,
     }
@@ -145,7 +145,7 @@ async def test_persisted_thread_binding_auto_reopens_when_online(
     open_mock = AsyncMock(
         return_value=SimpleNamespace(
             success=True,
-            resolved_path="/Users/osc7",
+            resolved_path="/Users/alice",
             device_label="MacBook-Air.local",
         )
     )
@@ -156,7 +156,7 @@ async def test_persisted_thread_binding_auto_reopens_when_online(
     tool = WriteFileTool(config=_make_config(tmp_path))
     target = str(tmp_path / "should_not_touch_local.md")
     res = await tool.execute(
-        path="/Users/osc7/.macchiato/scratch/draft.md",
+        path="/Users/alice/.macchiato/scratch/draft.md",
         content="hello mac",
         __execution_context__={"session_id": sid},
     )
@@ -178,7 +178,7 @@ async def test_persisted_thread_binding_fails_closed_when_worker_offline(
     saved_snap = {
         "session_id": sid,
         "login": "macbook",
-        "requested_path": "/Users/osc7",
+        "requested_path": "/Users/alice",
         "profile": "dev",
         "expires_at": time.time() - 10,
     }
@@ -228,7 +228,7 @@ async def test_expired_non_thread_lease_fails_closed_until_explicit_release(
     state = activate_remote_workspace(
         session_id=sid,
         login="macbook",
-        requested_path="/Users/osc7",
+        requested_path="/Users/alice",
         ttl_seconds=1,
     )
     # 模拟租约过期
@@ -278,8 +278,8 @@ async def test_remote_file_write_retries_once_on_session_not_open(
     activate_remote_workspace(
         session_id=sid,
         login="macbook",
-        requested_path="/Users/osc7",
-        resolved_path="/Users/osc7",
+        requested_path="/Users/alice",
+        resolved_path="/Users/alice",
     )
     reg = get_remote_worker_registry()
     write_mock = AsyncMock(
@@ -291,7 +291,7 @@ async def test_remote_file_write_retries_once_on_session_not_open(
     open_mock = AsyncMock(
         return_value=SimpleNamespace(
             success=True,
-            resolved_path="/Users/osc7",
+            resolved_path="/Users/alice",
             device_label="MacBook-Air.local",
         )
     )
@@ -299,7 +299,7 @@ async def test_remote_file_write_retries_once_on_session_not_open(
     monkeypatch.setattr(reg, "open_workspace", open_mock)
 
     res = await WriteFileTool(config=_make_config(tmp_path)).execute(
-        path="/Users/osc7/note.md",
+        path="/Users/alice/note.md",
         content="ok",
         __execution_context__={"session_id": sid},
     )
@@ -328,7 +328,7 @@ async def test_linux_local_write_blocks_creating_nonexistent_root_top_dir(
     )
     cfg = _make_config(tmp_path, isolated=True)
     res = await WriteFileTool(config=cfg).execute(
-        path="/_mbot_nonexistent_macos_users/osc7/draft.md",
+        path="/_mbot_nonexistent_macos_users/alice/draft.md",
         content="nope",
         __execution_context__={"session_id": "cli:local_only"},
     )
@@ -346,8 +346,8 @@ def test_auto_review_includes_execution_environment_and_policy_limit():
         tool_name="write_file",
         kind="file_write",
         summary="写入草稿",
-        details={"path": "/Users/osc7/a.md"},
-        path_grants=[PathGrant(path_prefix="/Users/osc7", access_mode="write")],
+        details={"path": "/Users/alice/a.md"},
+        path_grants=[PathGrant(path_prefix="/Users/alice", access_mode="write")],
         exec_ctx={"session_id": "cli:local"},
     )
     _, user_local = build_review_messages(
@@ -358,21 +358,21 @@ def test_auto_review_includes_execution_environment_and_policy_limit():
     activate_remote_workspace(
         session_id="cli:remote",
         login="macbook",
-        requested_path="/Users/osc7",
-        resolved_path="/Users/osc7",
+        requested_path="/Users/alice",
+        resolved_path="/Users/alice",
     )
     req_remote = PermissionRequest(
         tool_name="write_file",
         kind="file_write",
         summary="写入草稿",
-        details={"path": "/Users/osc7/a.md"},
-        path_grants=[PathGrant(path_prefix="/Users/osc7", access_mode="write")],
+        details={"path": "/Users/alice/a.md"},
+        path_grants=[PathGrant(path_prefix="/Users/alice", access_mode="write")],
         exec_ctx={"session_id": "cli:remote"},
     )
     _, user_remote = build_review_messages(
         req_remote, {"user_message": "写草稿", "recent_tools": []}, "写草稿"
     )
-    assert "执行环境: remote (login=macbook, root=/Users/osc7)" in user_remote
+    assert "执行环境: remote (login=macbook, root=/Users/alice)" in user_remote
 
 
 @pytest.mark.asyncio
@@ -383,7 +383,7 @@ async def test_bash_tool_fails_closed_when_persisted_remote_worker_offline(monke
     saved_snap = {
         "session_id": sid,
         "login": "macbook",
-        "requested_path": "/Users/osc7",
+        "requested_path": "/Users/alice",
         "profile": "dev",
         "expires_at": time.time() - 30,
     }
@@ -413,7 +413,7 @@ async def test_kernel_fails_closed_before_auto_review_or_tool_exec(monkeypatch):
     saved_snap = {
         "session_id": sid,
         "login": "macbook",
-        "requested_path": "/Users/osc7",
+        "requested_path": "/Users/alice",
         "profile": "dev",
     }
     monkeypatch.setattr(
@@ -455,7 +455,7 @@ async def test_kernel_fails_closed_before_auto_review_or_tool_exec(monkeypatch):
             ev = yield ToolCallAction(
                 tool_call_id="tc_1",
                 tool_name="write_file",
-                arguments='{"path": "/Users/osc7/draft.md", "content": "hi", "purpose": "draft"}',
+                arguments='{"path": "/Users/alice/draft.md", "content": "hi", "purpose": "draft"}',
             )
             captured.append(ev.result)
             yield ReturnAction(message="done")

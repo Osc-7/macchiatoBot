@@ -55,7 +55,7 @@ function resolveHomeRelativePath(rawHomePath) {
 /**
  * Map a DSH frontend path (which may be empty, relative, `~/...`, prefixed with
  * the DSH session's dummy local `workspaceRoot` like `/home/ubuntu/...`, or
- * already an explicit absolute target path like `/Users/osc7/...`) to the real
+ * already an explicit absolute target path like `/Users/alice/...`) to the real
  * path on the target workspace (local Principal home or remote worker root).
  *
  * Throws an `Error` with `code = "PATH_ESCAPE"` when a relative, `~/...`, or

@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
@@ -23,7 +23,7 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..");
-const DSH_MODULES = "/home/ubuntu/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai";
+const DSH_MODULES = process.env.DSH_MODULES || join(homedir(), ".npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai");
 
 /* ── 1. Pure helper tests ── */
 {
@@ -458,11 +458,11 @@ for (const order of ["deliv-first", "lab-first"]) {
 	);
 	const mustMatch = [
 		[".macchiato/scratch/bicycle-riding-pelican.svg", ".macchiato/scratch/bicycle-riding-pelican.svg", undefined],
-		["~/.macchiato/scratch/intern_horizon_email.md", "~/.macchiato/scratch/intern_horizon_email.md", undefined],
+		["~/.macchiato/scratch/draft_notes.md", "~/.macchiato/scratch/draft_notes.md", undefined],
 		["~/Documents/report.pdf#L12", "~/Documents/report.pdf", 12],
 		["~/./notes/todo.md:7", "~/notes/todo.md", 7],
 		["/home/m_principal_bf3212b1/.macchiato/scratch/pelican_shot.png", "/home/m_principal_bf3212b1/.macchiato/scratch/pelican_shot.png", undefined],
-		["/Users/osc7/Codes/app/main.py:88:4", "/Users/osc7/Codes/app/main.py", 88],
+		["/Users/alice/Codes/app/main.py:88:4", "/Users/alice/Codes/app/main.py", 88],
 		["src/system/automation/endpoint.py#L120-L140", "src/system/automation/endpoint.py", 120],
 		["./scripts/build.sh", "scripts/build.sh", undefined],
 		["deploy/Dockerfile", "deploy/Dockerfile", undefined],
@@ -854,11 +854,11 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.equal(typeof deriveWs, "function");
 	assert.equal(typeof resolveRow, "function");
 
-	const remoteOnline = deriveWs({ mode: "remote", login: "macbook", root: "/Users/osc7", online: true });
+	const remoteOnline = deriveWs({ mode: "remote", login: "macbook", root: "/Users/alice", online: true });
 	assert.equal(remoteOnline.kind, "remote");
 	assert.equal(remoteOnline.label, "macbook");
 	assert.equal(remoteOnline.offline, false);
-	assert.equal(remoteOnline.title, "远程工作区：macbook:/Users/osc7");
+	assert.equal(remoteOnline.title, "远程工作区：macbook:/Users/alice");
 
 	const remoteOffline = deriveWs({ mode: "remote", login: "sii", root: "/data/sii", online: false });
 	assert.equal(remoteOffline.kind, "remote");
@@ -908,7 +908,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 			ownerRef: "p_owner_1",
 			isMain: true,
 			lastRemoteLogin: "macbook",
-			lastRemotePath: "/Users/osc7",
+			lastRemotePath: "/Users/alice",
 		});
 		setPinnedThread("session-l1", "t_l1", {
 			ownerRef: "p_owner_1",
@@ -922,7 +922,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 		});
 		const now = 1_700_000_000_000;
 		const cache = new Map([
-			["session-r1", { at: now - 1_000, value: { mode: "remote", login: "macbook", root: "/Users/osc7", online: false } }],
+			["session-r1", { at: now - 1_000, value: { mode: "remote", login: "macbook", root: "/Users/alice", online: false } }],
 			["session-other-p", { at: now - 1_000, value: { mode: "remote", login: "secret-box", root: "/root", online: true } }],
 		]);
 		const listed = collectSessionWorkspaces({
@@ -937,7 +937,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 		assert.deepEqual(listed["session-r1"], {
 			mode: "remote",
 			login: "macbook",
-			root: "/Users/osc7",
+			root: "/Users/alice",
 			online: false,
 			isMain: true,
 			threadId: "t_r1",
@@ -995,9 +995,9 @@ for (const order of ["deliv-first", "lab-first"]) {
 						json: async () => ({
 							ok: true,
 							sessions: {
-								"session-mac": { mode: "remote", login: "macbook", root: "/Users/osc7", online: true },
+								"session-mac": { mode: "remote", login: "macbook", root: "/Users/alice", online: true },
 								"session-sii": { mode: "remote", login: "sii", root: "/data/sii", online: false },
-								"session-leg": { mode: "remote", login: "macbook", root: "/Users/osc7", online: true },
+								"session-leg": { mode: "remote", login: "macbook", root: "/Users/alice", online: true },
 								"session-loc": { mode: "local", login: "", root: "/home/m_principal_1", online: true },
 							},
 						}),
@@ -1032,7 +1032,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.equal(macTag.props.className, "mbot-ws-header-tag");
 	assert.equal(macTag.props["data-kind"], "remote");
 	assert.equal(macTag.props["data-offline"], undefined);
-	assert.equal(macTag.props.title, "远程工作区：macbook:/Users/osc7");
+	assert.equal(macTag.props.title, "远程工作区：macbook:/Users/alice");
 	assert.equal(macTag.props.children[1].props.children, "macbook");
 
 	const siiTag = liveHeaderSlot.comp({ sessionId: "session-sii" });
@@ -1331,7 +1331,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 						json: async () => ({
 							ok: true,
 							sessions: {
-								"session-main": { mode: "remote", login: "macbook", root: "/Users/osc7", online: true, isMain: true, threadId: "t_main" },
+								"session-main": { mode: "remote", login: "macbook", root: "/Users/alice", online: true, isMain: true, threadId: "t_main" },
 								"session-topic-1": { mode: "local", login: "", root: "/home/u", online: true, isMain: false, threadId: "t_auth_topic" },
 							},
 						}),
@@ -1691,11 +1691,11 @@ for (const order of ["deliv-first", "lab-first"]) {
 		{
 			type: "file",
 			path: "/tmp/macchiato_remote_media_0/slides-0123456789.pptx",
-			workspace_path: "/Users/osc7/Desktop/致远传承.pptx",
-			file_name: "致远传承.pptx",
+			workspace_path: "/Users/alice/Desktop/quarterly-report.pptx",
+			file_name: "quarterly-report.pptx",
 		},
 	]);
-	assert.deepEqual(res.presented, [{ path: "/Users/osc7/Desktop/致远传承.pptx" }]);
+	assert.deepEqual(res.presented, [{ path: "/Users/alice/Desktop/quarterly-report.pptx" }]);
 	assert.deepEqual(res.fallbackLines, []);
 
 	/* Client plugin registers binary document previewer (PPTX/DOCX/ZIP) and parses wake/job digest categories */
@@ -1741,7 +1741,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 	);
 	assert.ok(officeSlot);
 	const renderedPptx = officeSlot.comp({
-		resourceAddress: "dsh-resource://file/session/session-1/Users/osc7/Desktop/%E8%87%B4%E8%BF%9C%E4%BC%A0%E6%89%BF.pptx",
+		resourceAddress: "dsh-resource://file/session/session-1/Users/alice/Desktop/quarterly-report.pptx",
 		content: { kind: "bytes", data: new Uint8Array(2048) },
 	});
 	assert.equal(renderedPptx.props["data-mbot-office-preview"], "pptx");
@@ -1761,7 +1761,7 @@ for (const order of ["deliv-first", "lab-first"]) {
 	);
 	assert.ok(binSlot);
 	const renderedBin = binSlot.comp({
-		resourceAddress: "dsh-resource://file/session/session-1/Users/osc7/Desktop/archive.zip",
+		resourceAddress: "dsh-resource://file/session/session-1/Users/alice/Desktop/archive.zip",
 		content: { kind: "bytes", data: new Uint8Array(2048) },
 	});
 	assert.equal(renderedBin.props["data-mbot-binary-preview"], true);
@@ -1801,15 +1801,15 @@ for (const order of ["deliv-first", "lab-first"]) {
 	assert.equal(grid.rows[0].cells[1].text, "2026-12-08");
 	assert.equal(grid.rows[1].cells[1].text, "<script>alert(1)</script>");
 
-	const parsedAddr = plugin._parseSessionFileAddress("dsh-resource://file/session/session-1/Users/osc7/Desktop/demo.pptx");
+	const parsedAddr = plugin._parseSessionFileAddress("dsh-resource://file/session/session-1/Users/alice/Desktop/demo.pptx");
 	assert.equal(parsedAddr.sessionId, "session-1");
-	assert.equal(parsedAddr.path, "Users/osc7/Desktop/demo.pptx");
+	assert.equal(parsedAddr.path, "Users/alice/Desktop/demo.pptx");
 	assert.equal(plugin._formatByteSize(512), "512 B");
 	assert.equal(plugin._formatByteSize(2048), "2.0 KB");
 	assert.equal(plugin._formatByteSize(2 * 1024 * 1024), "2.00 MB");
 	assert.equal(
-		plugin._buildFileDownloadUrl("session-1", "/Users/osc7/Desktop/slides.pptx"),
-		"/mbot-auth/file-download?sessionId=session-1&path=%2FUsers%2Fosc7%2FDesktop%2Fslides.pptx",
+		plugin._buildFileDownloadUrl("session-1", "/Users/alice/Desktop/slides.pptx"),
+		"/mbot-auth/file-download?sessionId=session-1&path=%2FUsers%2Falice%2FDesktop%2Fslides.pptx",
 	);
 
 	const wakeDigest = plugin._parseDigestCommandNode({

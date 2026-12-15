@@ -1,6 +1,6 @@
 # DSH Harness integration
 
-Runs macchiatoBot as the agent backend of [DSH](https://github.com/Osc-7/macchiatoBot/…)
+Runs macchiatoBot as the agent backend of [DeepSeek Harness](https://github.com/deepseek-ai) (DSH)
 (a browser agent host), instead of mbot's own frontends.
 
 This directory is a DSH **plugin pair**: a host-side module (the daemon client) and a

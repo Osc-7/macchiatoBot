@@ -32,14 +32,26 @@ from system.oauth.codex_oauth import (
     save_token_state,
     TokenState,
 )
-from litellm.completion_extras.litellm_responses_transformation.transformation import (
-    LiteLLMResponsesTransformationHandler,
-)
-
 logger = logging.getLogger(__name__)
 
-# ── LiteLLM 桥接（Responses API ⇄ Chat Completions 转换） ──
-_litellm_handler = LiteLLMResponsesTransformationHandler()
+# ── LiteLLM 桥接（Responses API ⇄ Chat Completions 转换，按需延迟加载） ──
+_litellm_handler: Any = None
+
+
+def _get_litellm_handler() -> Any:
+    global _litellm_handler
+    if _litellm_handler is None:
+        try:
+            from litellm.completion_extras.litellm_responses_transformation.transformation import (
+                LiteLLMResponsesTransformationHandler,
+            )
+        except ImportError as exc:
+            raise ImportError(
+                "protocol='codex_oauth' requires optional dependency `litellm`. "
+                "Install it with `uv pip install 'macchiato-bot[oauth]'` or `uv sync --extra oauth`."
+            ) from exc
+        _litellm_handler = LiteLLMResponsesTransformationHandler()
+    return _litellm_handler
 
 
 def _convert_tools(
@@ -48,7 +60,7 @@ def _convert_tools(
     """Chat Completions tool 格式 → Responses API tool 格式（由 LiteLLM 处理）。"""
     if not tools:
         return None
-    return _litellm_handler._convert_tools_to_responses_format(tools)
+    return _get_litellm_handler()._convert_tools_to_responses_format(tools)
 
 
 def _convert_messages(
@@ -60,7 +72,11 @@ def _convert_messages(
         (input_items, instructions)
         其中 system 消息被提取为 instructions。
     """
-    input_items, instructions = _litellm_handler.convert_chat_completion_messages_to_responses_api(messages)
+    input_items, instructions = (
+        _get_litellm_handler().convert_chat_completion_messages_to_responses_api(
+            messages
+        )
+    )
 
     # 回放上一轮保存的 Responses reasoning item（含 encrypted_content），
     # 便于 store=false 场景下维持多轮推理态。

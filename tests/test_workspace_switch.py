@@ -233,7 +233,9 @@ async def test_switch_rebuilds_skills_and_remote_mcp_on_new_workspace(monkeypatc
 
     registry.open_workspace = _open  # type: ignore[method-assign]
     registry.close_workspace = _close  # type: ignore[method-assign]
-    agent = SimpleNamespace(_session_id="cli:root", _memory_enabled=False, _context=None)
+    agent = SimpleNamespace(
+        _session_id="cli:root", _memory_enabled=False, _context=None
+    )
 
     result = await perform_workspace_switch(
         session_id="cli:root", target="work", agent=agent
@@ -351,6 +353,8 @@ async def test_switch_pushes_frontend_notice(monkeypatch):
         return SimpleNamespace(resolved_path="/srv/work", device_label="box")
 
     registry.open_workspace = _open  # type: ignore[method-assign]
+    registry.close_workspace = AsyncMock()  # type: ignore[method-assign]
+    registry.mcp_shutdown = AsyncMock()  # type: ignore[method-assign]
     seen: list[str] = []
 
     async def _forward(message: str) -> None:
@@ -394,7 +398,10 @@ async def test_switch_pushes_frontend_notice(monkeypatch):
 
 def test_shuiyuan_and_cron_cannot_switch_workspace():
     shuiyuan = CoreProfile.for_shuiyuan(dialog_window_id="alice")
-    assert may_switch_workspace(shuiyuan, source="shuiyuan", session_id="shuiyuan:alice") is False
+    assert (
+        may_switch_workspace(shuiyuan, source="shuiyuan", session_id="shuiyuan:alice")
+        is False
+    )
     assert shuiyuan.is_tool_allowed("switch_workspace") is False
     cron = CoreProfile.default_background(frontend_id="cli", dialog_window_id="root")
     assert may_switch_workspace(cron, source="cron", session_id="cron:daily") is False
@@ -461,7 +468,18 @@ def test_compute_pinned_tools_includes_switch_workspace_for_main_thread():
     from agent_core.agent.working_set_pins import compute_pinned_tool_names_for_core
     from agent_core.config import Config, LLMConfig
 
-    cfg = Config(llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="test-key", model="test-model")}, active="default"))
+    cfg = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1",
+                    api_key="test-key",
+                    model="test-model",
+                )
+            },
+            active="default",
+        )
+    )
     # Even if an existing config.yaml overrides pinned_tools without switch_workspace,
     # an authorized main thread (exposure=pinned) still gets it pinned by default.
     cfg.tools.pinned_tools = ["read_file", "write_file"]
@@ -501,6 +519,10 @@ def test_compute_pinned_tools_includes_switch_workspace_for_main_thread():
         cfg, cron, "cron"
     )
 
-    example_path = Path(__file__).resolve().parents[1] / "config" / "config.example.yaml"
-    example_raw = yaml.safe_load(example_path.read_text(encoding="utf-8"))
+    assert "switch_workspace" in cfg.tools.pinned_tools
+
+    full_example_path = (
+        Path(__file__).resolve().parents[1] / "config" / "config.full.example.yaml"
+    )
+    example_raw = yaml.safe_load(full_example_path.read_text(encoding="utf-8"))
     assert "switch_workspace" in example_raw["tools"]["pinned_tools"]

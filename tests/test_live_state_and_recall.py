@@ -448,7 +448,7 @@ async def test_workspace_journal_routes_between_local_and_remote_worker_and_comp
     activate_remote_workspace(
         session_id=agent._session_id,
         login="macbook",
-        requested_path="/Users/osc7/proj",
+        requested_path="/Users/alice/proj",
         ttl_seconds=3600,
     )
     try:

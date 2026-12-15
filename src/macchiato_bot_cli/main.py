@@ -24,7 +24,7 @@ def _load_config() -> Config:
         return get_config()
     except FileNotFoundError as e:
         print(f"错误: {str(e)}")
-        print("请确保 config/config.yaml 存在并正确配置（或仓库根目录保留旧版 config.yaml）。")
+        print("可运行 `macchiato init` 快速生成配置，或检查 config/config.yaml。")
         sys.exit(1)
     except Exception as e:
         print(f"加载配置失败: {str(e)}")
@@ -39,11 +39,22 @@ def _parse_args(argv: List[str]) -> tuple[List[str], bool]:
         remaining_args: [script_name, ...] 形式
         use_kernel_shell: 若首参为 shell/terminal 则为 True，表示进入 Kernel 系统控制台
     """
-    parser = argparse.ArgumentParser(description="macchiatoBot CLI")
+    parser = argparse.ArgumentParser(
+        prog="macchiato",
+        description=(
+            "macchiatoBot CLI — connect to automation daemon, chat, or manage setup.\n\n"
+            "Subcommands:\n"
+            "  init        Generate starter config/config.yaml and .env\n"
+            "  doctor      Check config, credentials, dependencies, and daemon IPC\n"
+            "  principal   Offline principal/thread administration\n"
+            "  shell       Open interactive Kernel terminal"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument(
         "command",
         nargs="*",
-        help="shell=系统控制台 | 单条命令（不传则进入对话交互）",
+        help="Subcommand (init|doctor|principal|shell) or single prompt message (omit for interactive chat)",
     )
     parsed, unknown = parser.parse_known_args(argv[1:] if len(argv) > 1 else [])
     rest = getattr(parsed, "command", []) or []
@@ -65,7 +76,9 @@ async def run_single_command(agent: Any, command: str) -> str:
             return None
 
         outputs: List[str] = []
-        if await handle_thread_command(agent, stripped.lstrip("/"), outputs.append, _call):
+        if await handle_thread_command(
+            agent, stripped.lstrip("/"), outputs.append, _call
+        ):
             return "\n".join(outputs)
         handled, reply = await try_handle_slash_command(agent, stripped)
         if handled:
@@ -74,10 +87,13 @@ async def run_single_command(agent: Any, command: str) -> str:
     return result.output_text
 
 
-async def _dispatch(agent: Any, args: List[str], use_kernel_shell: bool = False) -> None:
+async def _dispatch(
+    agent: Any, args: List[str], use_kernel_shell: bool = False
+) -> None:
     """根据命令行参数决定：系统控制台 Shell / 单条命令 / 对话交互。"""
     if use_kernel_shell:
         from system.kernel.shell import run_kernel_shell
+
         await run_kernel_shell(agent)
         return
     if args and len(args) > 1:
@@ -93,6 +109,19 @@ async def main_async(args: Optional[List[str]] = None):
     raw_args = args if args is not None else sys.argv
     if not raw_args:
         raw_args = ["main.py"]
+    if len(raw_args) > 1 and raw_args[1] in ("--version", "-V"):
+        from macchiato_bot_cli.setup_cli import get_package_version
+
+        print(f"macchiato-bot {get_package_version()}")
+        return
+    if len(raw_args) > 1 and raw_args[1] == "init":
+        from macchiato_bot_cli.setup_cli import run_init
+
+        raise SystemExit(run_init(raw_args[2:]))
+    if len(raw_args) > 1 and raw_args[1] == "doctor":
+        from macchiato_bot_cli.setup_cli import run_doctor_async
+
+        raise SystemExit(await run_doctor_async(raw_args[2:]))
     if len(raw_args) > 1 and raw_args[1] == "principal":
         from macchiato_bot_cli.thread_admin import main_thread_admin
 
@@ -114,7 +143,9 @@ async def main_async(args: Optional[List[str]] = None):
     )
     if not await ipc_client.ping():
         print(f"错误: 未连接到 automation daemon ({ipc_socket})")
-        print("请先确认 systemd 服务: sudo systemctl status macchiato-automation.service")
+        print(
+            "请先确认 systemd 服务: sudo systemctl status macchiato-automation.service"
+        )
         print("若使用自定义 socket，请检查环境变量 SCHEDULE_AUTOMATION_SOCKET。")
         print("本地前台运行可用: uv run automation_daemon.py")
         sys.exit(1)

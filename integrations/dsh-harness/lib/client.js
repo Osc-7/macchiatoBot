@@ -2688,8 +2688,8 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 		}
 
 		/**
-		 * 将右侧「工作区文件」顶部路径栏显示替换为当前 Thread 真实工作区（如 `macbook:/Users/osc7`、
-		 * `sii:/...` 或 `/home/m_principal_...`）。仅写 `data-mbot-root` 属性配合 CSS `::before`，
+		 * 将右侧「工作区文件」顶部路径栏显示替换为当前 Thread 真实工作区（如 `macbook:/Users/alice`、
+		 * `gpu:/workspace` 或 `/home/m_principal_...`）。仅写 `data-mbot-root` 属性配合 CSS `::before`，
 		 * 不改任何 React 托管的 DOM 文本节点。
 		 */
 		function installWorkspaceRootLabel(ctx, wsStore) {

@@ -29,6 +29,9 @@ jobs:
       - name: Sync dependencies (all groups & extras)
         run: uv sync --frozen --all-groups --all-extras
 
+      - name: Prepare test configuration (no secrets)
+        run: cp config/config.example.yaml config/config.yaml
+
       - name: Run core test suite
         run: |
           uv run pytest \

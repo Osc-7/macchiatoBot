@@ -501,17 +501,7 @@ def build_bash_workspace_guard_init(
     user_env = render_terminal_like_bootstrap_bash(
         extra_real_home_suffixes=list(extra_real_home_path_suffixes or []),
     )
-    script = f"""
-export MACCHIATO_REAL_HOME={q_real_home}
-export MACCHIATO_WORKSPACE_ROOT={q}
-export MACCHIATO_USER_ROOT="$MACCHIATO_WORKSPACE_ROOT"
-export MACCHIATO_PROJECT_ROOT={q_pr}
-export MACCHIATO_DIR="$MACCHIATO_WORKSPACE_ROOT/.macchiato"
-mkdir -p "$MACCHIATO_WORKSPACE_ROOT" "$MACCHIATO_DIR" "$MACCHIATO_DIR/jobs" "$MACCHIATO_DIR/journal" "$MACCHIATO_DIR/rules" "$MACCHIATO_DIR/skills" "$MACCHIATO_DIR/scratch" || true
-export HOME="$MACCHIATO_WORKSPACE_ROOT"{extra_exports}
-{user_env}
-unset CDPATH
-{(
+    jail_block = (
         """
 cd() {
   builtin cd "$@" || return $?
@@ -556,7 +546,18 @@ popd() {
 """
         if jail_cd
         else ""
-    )}
+    )
+    script = f"""
+export MACCHIATO_REAL_HOME={q_real_home}
+export MACCHIATO_WORKSPACE_ROOT={q}
+export MACCHIATO_USER_ROOT="$MACCHIATO_WORKSPACE_ROOT"
+export MACCHIATO_PROJECT_ROOT={q_pr}
+export MACCHIATO_DIR="$MACCHIATO_WORKSPACE_ROOT/.macchiato"
+mkdir -p "$MACCHIATO_WORKSPACE_ROOT" "$MACCHIATO_DIR" "$MACCHIATO_DIR/jobs" "$MACCHIATO_DIR/journal" "$MACCHIATO_DIR/rules" "$MACCHIATO_DIR/skills" "$MACCHIATO_DIR/scratch" || true
+export HOME="$MACCHIATO_WORKSPACE_ROOT"{extra_exports}
+{user_env}
+unset CDPATH
+{jail_block}
 """.strip()
     return [script]
 

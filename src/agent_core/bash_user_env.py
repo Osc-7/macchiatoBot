@@ -49,6 +49,7 @@ def render_terminal_like_bootstrap_bash(
     extra_lines = "\n".join(
         f'  _macchiato_path_if_dir "$_rh/{s}"' for s in extras
     )
+    extra_real_home_block = ("\n" + extra_lines) if extra_lines else ""
 
     # PATH：多次 prepend，**后**调用的目录在 PATH **更前**（优先命中）。
     # 调用顺序：先宿主 bin，再合成用户 HOME 下 bin，再工作区/项目 node_modules（项目最后 prepend，最优先）。
@@ -80,7 +81,7 @@ if [ -n "${{MACCHIATO_REAL_HOME:-}}" ]; then
   fi
   _macchiato_path_if_dir "$_rh/miniconda3/bin"
   _macchiato_path_if_dir "$_rh/anaconda3/bin"
-  _macchiato_path_if_dir "$_rh/micromamba/bin"{("\n" + extra_lines) if extra_lines else ""}
+  _macchiato_path_if_dir "$_rh/micromamba/bin"{extra_real_home_block}
 fi
 # 合成用户 HOME 下的用户级安装（pip --user / npm prefix 指向 ~ 等），与真终端「~/.local/bin 在 PATH」一致
 _macchiato_path_if_dir "$HOME/.local/bin"

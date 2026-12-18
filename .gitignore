@@ -95,6 +95,7 @@ config/llm/providers.d/*
 !config/llm/providers.d/glm.yaml
 !config/llm/providers.d/mercury.yaml
 !config/llm/providers.d/openai.yaml
+!config/llm/providers.d/opencode.yaml
 !config/llm/providers.d/qwen.yaml
 # Plans & roadmaps (local working docs, not committed)
 plan/

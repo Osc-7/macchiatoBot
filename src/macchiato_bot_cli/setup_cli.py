@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -34,6 +34,7 @@ class ProviderPreset:
     vision: bool = True
     reasoning_content: bool = False
     context_window: int = 128000
+    headers: dict[str, str] = field(default_factory=dict)
 
 
 PROVIDER_PRESETS: dict[str, ProviderPreset] = {
@@ -99,6 +100,18 @@ PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         model="glm-5.3",
         env_var="GLM_API_KEY",
         vision=False,
+        reasoning_content=True,
+        context_window=1000000,
+    ),
+    "opencode": ProviderPreset(
+        key="opencode",
+        catalog_key="oc_deepseek_v41_flash",
+        label="OpenCode Go (opencode.ai, $10/mo subscription)",
+        base_url="https://opencode.ai/inference/openai/v1",
+        model="opencode-go/deepseek-v4.1-flash",
+        env_var="OPENCODE_API_KEY",
+        headers={"x-opencode-session": "macchiato-static-0001"},
+        vision=True,
         reasoning_content=True,
         context_window=1000000,
     ),
@@ -383,6 +396,7 @@ def run_init(
                 "base_url": base_url,
                 "api_key": f"${{{env_var}}}",
                 "model": model,
+                **({"headers": dict(preset.headers)} if preset.headers else {}),
                 **({"protocol": protocol} if protocol != "openai" else {}),
                 "capabilities": {
                     "vision": preset.vision,

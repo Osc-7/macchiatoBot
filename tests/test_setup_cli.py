@@ -65,6 +65,64 @@ class TestMacchiatoInit:
         assert cfg.llm.active == "deepseek"
         assert cfg.llm.providers["deepseek"].api_key == "sk-test-123"
 
+    def test_init_opencode_preset_inline_writes_headers(self, tmp_path: Path):
+        os.environ.pop("OPENCODE_API_KEY", None)
+        rc = run_init(
+            [
+                "-y",
+                "--provider",
+                "opencode",
+                "--api-key",
+                "oc_sk_test",
+                "--dir",
+                str(tmp_path),
+            ]
+        )
+        assert rc == 0
+        cfg = load_config(tmp_path / "config" / "config.yaml")
+        assert cfg.llm.active == "opencode"
+        provider = cfg.llm.providers["opencode"]
+        assert provider.base_url == "https://opencode.ai/inference/openai/v1"
+        assert provider.model == "opencode-go/deepseek-v4.1-flash"
+        assert provider.headers == {"x-opencode-session": "macchiato-static-0001"}
+        assert provider.api_key == "oc_sk_test"
+        assert "OPENCODE_API_KEY=oc_sk_test" in (tmp_path / ".env").read_text(
+            encoding="utf-8"
+        )
+
+    def test_init_opencode_preset_with_providers_dir_uses_catalog_key(
+        self, tmp_path: Path
+    ):
+        (tmp_path / "config" / "llm" / "providers.d").mkdir(parents=True)
+        rc = run_init(
+            [
+                "-y",
+                "--provider",
+                "opencode",
+                "--api-key",
+                "oc_sk_test",
+                "--dir",
+                str(tmp_path),
+            ]
+        )
+        assert rc == 0
+        doc = yaml.safe_load(
+            (tmp_path / "config" / "config.yaml").read_text(encoding="utf-8")
+        )
+        assert doc["llm"]["active"] == "oc_deepseek_v41_flash"
+        assert doc["llm"]["providers_dir"] == "llm/providers.d"
+        assert "providers" not in doc["llm"]
+        template = (
+            Path(__file__).resolve().parents[1]
+            / "config"
+            / "llm"
+            / "providers.d"
+            / "opencode.yaml"
+        )
+        assert "oc_deepseek_v41_flash" in yaml.safe_load(
+            template.read_text(encoding="utf-8")
+        )
+
     def test_init_force_preserves_existing_non_empty_secrets_in_env(
         self, tmp_path: Path
     ):

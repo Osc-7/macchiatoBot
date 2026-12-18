@@ -1,0 +1,201 @@
+# OpenCode Go 订阅（$10/月，按额度折算，不扣 credits）
+#
+# 接入要点：
+# 1. 走 OpenAI 兼容端点；model 名必须带 "opencode-go/" 前缀
+# 2. 必须带 x-opencode-session 头，否则报 MissingSessionID；固定值可复用（实测）
+# 3. 返回 reasoning_content 正规字段，不用靠 thinking 标签过滤
+# 4. 推理型模型（kimi-k3.1-pro / deepseek-v4.1-flash）reasoning 会吃掉大量
+#    completion token，max_tokens 给小了会得到空 content —— 这是"看起来没 vision"
+#    的假象，实测它们其实都能读图
+#
+# 实测 vision（2026-12-03，ZEBRA-7391 像素字识别）：
+#   gpt-6-luna          ✓
+#   claude-haiku-5-5    ✓
+#   gemini-4-argon      ✓
+#   kimi-k3.1-pro       ✓（reasoning 吃 token）
+#   deepseek-v4.1-flash ✓（reasoning 吃 token）
+#   qwen4-max           ✓
+#   glm-5.3             ✗  upstream invalid_request，纯文本正常
+#
+# 部分模型托管在欧美之外（deepseek-v4.1-flash 曾报错），需在
+#   https://opencode.ai/console/<org>/settings/privacy#regions 选 Global
+
+oc_minimax_m4:
+  label: "MiniMax M4 (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/minimax-m4"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1048576
+
+oc_kimi_k31_pro:
+  label: "Kimi K3.1 Pro (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/kimi-k3.1-pro"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1048576
+
+oc_glm53:
+  label: "GLM 5.3 (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/glm-5.3"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: false
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1000000
+
+oc_glm53_flash:
+  label: "GLM 5.3 Flash (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/glm-5.3-flash"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: false
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1000000
+
+oc_deepseek_v41_flash:
+  label: "DeepSeek V4.1 Flash (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/deepseek-v4.1-flash"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1000000
+
+oc_qwen4_max:
+  label: "Qwen4 Max (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/qwen4-max"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1000000
+
+oc_gemini4_argon:
+  label: "Gemini 4 Argon (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/gemini-4-argon"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1048576
+
+oc_gpt6_luna:
+  label: "GPT 6 Luna (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/gpt-6-luna"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1050000
+
+oc_claude_haiku_55:
+  label: "Claude Haiku 5.5 (OpenCode Go)"
+  base_url: "https://opencode.ai/inference/openai/v1"
+  api_key: "${OPENCODE_API_KEY}"
+  model: "opencode-go/claude-haiku-5-5"
+  headers:
+    x-opencode-session: "macchiato-static-0001"
+  pricing:
+    currency: "USD"
+    cny_per_currency_unit: 7.1
+    input_cache_hit_per_million: 0
+    input_cache_miss_per_million: 0
+    output_per_million: 0
+  capabilities:
+    vision: true
+    function_calling: true
+    parallel_tool_calls: true
+    reasoning_content: true
+    context_window: 1000000

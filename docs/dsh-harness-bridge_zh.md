@@ -6,6 +6,8 @@
 > 一句话：**这不是「装个插件」的事**，DSH 与 mbot 的模型差异（回合/步的生命周期、
 > 审批、后台任务、会话过期）必须在两边各补一半，否则会出现「回合跑到一半突然停」
 > 「界面一直转圈」「任务永远不结束」这类现象。
+>
+> 集成插件与安装步骤见 [integrations/dsh-harness/README.md](../integrations/dsh-harness/README.md)（需要 DSH 宿主 + 该插件，无独立 PyPI 包）。
 
 ---
 

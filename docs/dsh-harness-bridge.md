@@ -2,7 +2,9 @@
 
 This document records what it takes to use the macchiatoBot daemon as the agent backend of
 [DeepSeek Harness](https://github.com/deepseek-ai) (DSH), and every pitfall we hit doing it.
-It is written from a working deployment (DSH `0.1.5-rc.1`, macchiatoBot `0.2.3`, Ubuntu 24.04).
+It is written from a working deployment (DSH `0.1.5-rc.1`, macchiatoBot `0.2.3`, Ubuntu 24.04);
+the integration plugin now lives in [integrations/dsh-harness](../integrations/dsh-harness/README.md)
+(install steps and runtime options are in its README). The pitfalls below still apply to current releases.
 
 Nothing here is speculative: each section maps to a failure we observed, and the fix either
 lives in this repository (see the accompanying PR) or in the DSH side of the bridge.

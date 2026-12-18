@@ -74,7 +74,7 @@ Grow your agent's capabilities cleanly without touching core runtime code:
 Switch autonomy level on the fly inside any conversation:
 
 - `/ask` *(default)* — Out-of-bounds paths and dangerous shell actions pause for your explicit approval (CLI prompt, Feishu interactive card, or Web UI dialog).
-- `/auto` — Kernel delegates boundary checks to a dedicated fast review model before executing.
+- `/auto` — Kernel delegates boundary checks to a dedicated fast review model before executing. The reviewer is `permissions.auto_review_provider` (defaults to `llm.active`; thinking is disabled for the review call — a fast non-thinking model is recommended).
 - `/yolo` — Full autonomy without prompts (restricted to admin principals).
 
 ---
@@ -118,6 +118,8 @@ uv tool install macchiato-bot
 # uv tool install 'macchiato-bot[all]'      # Everything
 
 # Generate user-level config in ~/.config/macchiato/ and run from a dedicated data directory
+# (init prompts for provider preset: deepseek default / openai / anthropic / gemini / qwen / glm / opencode / custom,
+#  API key, timezone, optional Feishu)
 mkdir -p ~/macchiato && cd ~/macchiato
 macchiato init --global
 macchiato doctor
@@ -125,6 +127,8 @@ macchiato-daemon
 ```
 
 > Runtime state (`data/`, `logs/`, and IPC socket) lives relative to the directory where `macchiato-daemon` runs. Invoke `macchiato` from that same directory, or set `SCHEDULE_AUTOMATION_SOCKET=/path/to/data/automation/automation.sock`.
+>
+> To keep the daemon running after logout, wrap it in a systemd **user** service (`WorkingDirectory=%h/macchiato`, `ExecStart=%h/.local/bin/macchiato-daemon`, `Restart=on-failure`, `WantedBy=default.target`), then `systemctl --user daemon-reload && systemctl --user enable --now macchiato-automation && loginctl enable-linger "$USER"`. The repo-based `deploy/systemd/install.sh` automates this for git checkouts.
 
 ### Option 3: Docker Compose
 
@@ -141,6 +145,11 @@ docker compose exec -it daemon macchiato
 # Optional: also start the Feishu/Lark gateway
 docker compose --profile feishu up -d --build
 ```
+
+### Optional Frontends
+
+- **Feishu / Lark gateway**: install `uv tool install 'macchiato-bot[feishu]'`, run `macchiato init --enable-feishu` (or add the `feishu:` block), then start `macchiato-feishu` alongside the daemon. App permissions, event subscriptions and troubleshooting: [docs/feishu.md](docs/feishu.md).
+- **DSH Web UI**: runs macchiatoBot as the agent backend of DeepSeek Harness. Requires a DSH host plus the plugin in [integrations/dsh-harness](integrations/dsh-harness/README.md); deployment notes and pitfalls: [docs/dsh-harness-bridge.md](docs/dsh-harness-bridge.md).
 
 ---
 

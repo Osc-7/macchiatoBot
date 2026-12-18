@@ -74,7 +74,7 @@
 在任何对话中随时切换 Agent 的自主权限档位：
 
 - `/ask` *（默认）* —— 越界路径读写或危险命令暂停执行，等你通过 CLI、飞书卡片或 Web 弹窗明确批准。
-- `/auto` —— 由内核调用指定快速模型做安全审查后决定是否放行。
+- `/auto` —— 由内核调用审查模型做安全审查后决定是否放行；审查模型由 `permissions.auto_review_provider` 指定（为空时回退 `llm.active`，审查调用会关闭思考，建议用快速非思考模型）。
 - `/yolo` —— 免确认全自主执行（仅限管理员 Principal）。
 
 ---
@@ -118,6 +118,8 @@ uv tool install macchiato-bot
 # uv tool install 'macchiato-bot[all]'      # 全部扩展
 
 # 在 ~/.config/macchiato/ 生成用户级全局配置，并在固定数据目录下启动
+# （init 会依次询问 provider 预设：默认 deepseek，另有 openai / anthropic / gemini / qwen / glm / opencode / custom，
+#   以及 API key、时区、是否启用飞书）
 mkdir -p ~/macchiato && cd ~/macchiato
 macchiato init --global
 macchiato doctor
@@ -125,6 +127,8 @@ macchiato-daemon
 ```
 
 > 运行时状态（`data/`、`logs/` 与 IPC socket）默认存放在启动 `macchiato-daemon` 的当前目录下。建议在同一目录运行 `macchiato`，或设置环境变量 `SCHEDULE_AUTOMATION_SOCKET=/path/to/data/automation/automation.sock`。
+>
+> 需要退出登录后继续常驻时，可包一层 systemd **用户级**服务（`WorkingDirectory=%h/macchiato`、`ExecStart=%h/.local/bin/macchiato-daemon`、`Restart=on-failure`、`WantedBy=default.target`），再执行 `systemctl --user daemon-reload && systemctl --user enable --now macchiato-automation && loginctl enable-linger "$USER"`；源码 checkout 可直接用仓库的 `deploy/systemd/install.sh`。
 
 ### 方式三：Docker Compose 一键启动
 
@@ -141,6 +145,11 @@ docker compose exec -it daemon macchiato
 # 可选：同时启动飞书长连接网关
 docker compose --profile feishu up -d --build
 ```
+
+### 可选前端
+
+- **飞书 / Lark 网关**：`uv tool install 'macchiato-bot[feishu]'`，`macchiato init --enable-feishu`（或手动加 `feishu:` 配置段），然后与 daemon 一起启动 `macchiato-feishu`。应用权限、事件订阅与排障见 [docs/feishu_zh.md](docs/feishu_zh.md)。
+- **DSH Web UI**：把 macchiatoBot 作为 DeepSeek Harness 的 Agent 后端，需要额外安装 DSH 宿主 + [integrations/dsh-harness](integrations/dsh-harness/README.md) 插件；部署说明与已知坑见 [docs/dsh-harness-bridge.md](docs/dsh-harness-bridge.md)。
 
 ---
 

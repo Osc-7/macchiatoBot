@@ -55,6 +55,8 @@ Persistent state is stored on the host in `./config`, `./data`, and `./logs`.
 
 Recommended when you want direct host access, per-tenant Linux OS user isolation (`bash_os_user_enabled: true`), or DSH Web UI integration on the same server.
 
+> `install.sh` below expects a git checkout (`<repo>/.venv`). For `uv tool install` / PyPI installs, use a systemd **user** unit instead (see "Option 2: Global Install via PyPI" in the root README).
+
 ### Directory Contents
 
 | Path | Purpose |

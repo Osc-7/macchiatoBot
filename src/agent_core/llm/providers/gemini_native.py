@@ -377,10 +377,14 @@ class GeminiNativeProvider(BaseProvider):
         self._vendor_params = dict(vendor_params or {})
 
         raw_base = (base_url or "https://generativelanguage.googleapis.com").rstrip("/")
-        if raw_base.endswith("/v1beta/openai"):
-            raw_base = raw_base[: -len("/openai")]
-        elif not raw_base.endswith("/v1beta"):
-            raw_base = f"{raw_base}/v1beta"
+        # Vertex AI 的发布者路径（…/publishers/google/models）已是完整前缀：
+        # 端点形如 {prefix}/{model}:generateContent，不再追加 /v1beta 与 /models。
+        self._vertex_publisher = "/publishers/google/models" in raw_base
+        if not self._vertex_publisher:
+            if raw_base.endswith("/v1beta/openai"):
+                raw_base = raw_base[: -len("/openai")]
+            elif not raw_base.endswith("/v1beta"):
+                raw_base = f"{raw_base}/v1beta"
         self._api_base = raw_base
         self._api_key = api_key
 
@@ -443,6 +447,8 @@ class GeminiNativeProvider(BaseProvider):
         m = (model_override or self._model).strip()
         if m.startswith("models/"):
             m = m[len("models/") :]
+        if getattr(self, "_vertex_publisher", False):
+            return f"{self._api_base}/{m}:{action}"
         return f"{self._api_base}/models/{m}:{action}"
 
     async def _fetch_image_inline_data(self, url: str) -> Optional[Dict[str, Any]]:

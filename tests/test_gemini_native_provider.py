@@ -62,6 +62,26 @@ def test_api_base_normalization() -> None:
     )
 
 
+def test_vertex_publisher_base_url() -> None:
+    """Vertex AI 的 …/publishers/google/models 前缀不再补 /v1beta 与 /models。"""
+    p = GeminiNativeProvider(
+        name="vertex_gemini_4_carbon",
+        base_url="https://aiplatform.googleapis.com/v1/publishers/google/models",
+        api_key="k",
+        model="gemini-4-carbon",
+        capabilities=Capabilities(),
+    )
+    assert p._api_base == "https://aiplatform.googleapis.com/v1/publishers/google/models"
+    assert (
+        p._model_endpoint("generateContent")
+        == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-carbon:generateContent"
+    )
+    assert (
+        p._model_endpoint("streamGenerateContent")
+        == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-4-carbon:streamGenerateContent"
+    )
+
+
 def test_clean_json_schema_for_gemini() -> None:
     raw = {
         "$schema": "http://json-schema.org/draft-07/schema#",

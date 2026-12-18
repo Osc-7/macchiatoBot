@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "macchiato-bot"
-version = "0.2.3"
+version = "0.4.0"
 description = "macchiatoBot — extensible Personal Agent with flexible execution workspaces across cloud, laptop, and remote machines"
 readme = "README.md"
 requires-python = ">=3.11"

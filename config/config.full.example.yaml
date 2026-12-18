@@ -39,7 +39,7 @@ agent:
 
 permissions:
   approvals_reviewer: user          # user | auto_review (override per-session via /ask /auto /yolo)
-  auto_review_provider: null        # Required when approvals_reviewer=auto_review (pick a fast model)
+  auto_review_provider: null        # Optional when approvals_reviewer=auto_review; defaults to llm.active (a fast non-thinking model is recommended)
   auto_review_timeout_seconds: 8
   auto_review_max_tokens: 256
 

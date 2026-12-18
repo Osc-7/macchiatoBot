@@ -82,7 +82,7 @@ def _request(tmp_path: Path, **kwargs) -> PermissionRequest:
     return PermissionRequest(**defaults)
 
 
-def test_review_provider_must_be_an_explicit_fast_model() -> None:
+def test_review_provider_falls_back_to_active_and_prefers_explicit() -> None:
     stripped = strip_thinking_params(
         {
             "thinking": {"type": "enabled"},
@@ -94,12 +94,44 @@ def test_review_provider_must_be_an_explicit_fast_model() -> None:
     assert stripped["thinking"] == {"type": "disabled"}
     assert stripped["enable_thinking"] is False
     assert stripped["trust_env"] is False
-    missing = Config(
-        llm=LLMConfig(providers={"default": ProviderEntry(base_url="https://api.openai.com/v1", api_key="k", model="slow-thinker")}, active="default"),
+
+    # No auto_review_provider configured -> falls back to llm.active.
+    unset = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1",
+                    api_key="k",
+                    model="slow-thinker",
+                    vendor_params={"thinking": {"type": "enabled"}},
+                )
+            },
+            active="default",
+        ),
         permissions=PermissionsConfig(approvals_reviewer="auto_review"),
     )
-    with pytest.raises(RuntimeError, match="auto_review_provider"):
-        review_provider(missing)
+    fallback = review_provider(unset)
+    assert fallback.model == "slow-thinker"
+    assert fallback._vendor_params["thinking"] == {"type": "disabled"}
+
+    # An explicit but unknown provider name still fails loudly.
+    unknown = Config(
+        llm=LLMConfig(
+            providers={
+                "default": ProviderEntry(
+                    base_url="https://api.openai.com/v1",
+                    api_key="k",
+                    model="slow-thinker",
+                )
+            },
+            active="default",
+        ),
+        permissions=PermissionsConfig(
+            approvals_reviewer="auto_review", auto_review_provider="missing"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="未知审查"):
+        review_provider(unknown)
 
     configured = Config(
         llm=LLMConfig(

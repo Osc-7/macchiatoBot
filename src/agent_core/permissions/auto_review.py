@@ -323,13 +323,17 @@ def bind_review_chat(agent: Any, config: Any) -> ReviewChat:
 def review_provider(config: Any) -> Any:
     """按配置名构造一个不流式、不思考的审查 provider，并按名字缓存。"""
     perms = getattr(config, "permissions", None)
+    llm_cfg = getattr(config, "llm", None)
     provider_name = str(getattr(perms, "auto_review_provider", "") or "").strip()
     if not provider_name:
+        # 未显式指定时回退到 llm.active（本次审查仍会强制关闭思考）。
+        provider_name = str(getattr(llm_cfg, "active", "") or "").strip()
+    if not provider_name:
         raise RuntimeError(
-            "未配置 permissions.auto_review_provider。"
-            "审查必须单独指定一个不开启思考的快速模型，不能使用当前会话模型。"
+            "未配置 permissions.auto_review_provider，且 llm.active 为空。"
+            "审查需要一个可用的 LLM provider。"
         )
-    providers = getattr(getattr(config, "llm", None), "providers", None) or {}
+    providers = getattr(llm_cfg, "providers", None) or {}
     entry = providers.get(provider_name)
     if entry is None:
         raise RuntimeError(f"未知审查 provider: {provider_name}")

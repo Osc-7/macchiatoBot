@@ -162,8 +162,8 @@ class PermissionsConfig(StrictConfigModel):
     auto_review_provider: Optional[str] = Field(
         default=None,
         description=(
-            "审查专用 provider 名，必须是不开启思考的快速模型。"
-            "开启 auto_review 时必填；不会回退到当前会话模型"
+            "审查专用 provider 名；为空时回退到 llm.active（审查调用会关闭思考）。"
+            "建议使用不开启思考的快速模型"
         ),
     )
 

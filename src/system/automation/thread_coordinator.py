@@ -192,11 +192,14 @@ class ThreadCoordinator:
         appends a failure inbox note while the runner is still executing.
         """
         key = (thread_id, turn_id)
+        already_cancelling = (
+            key in self._cancelled_turns or key in self._timed_out_turns
+        )
         self._timed_out_turns.add(key)
         running = self._running_tasks.get(thread_id)
         if running is not None and running[0] == turn_id:
             runner_task = running[1]
-            if not runner_task.done():
+            if not already_cancelling and not runner_task.done():
                 runner_task.cancel()
             try:
                 await asyncio.wait_for(asyncio.shield(runner_task), timeout=5.0)
@@ -223,8 +226,12 @@ class ThreadCoordinator:
             return False
         turn_id, runner_task = running
         done_event = self._running_done_events.get(tid)
-        self._cancelled_turns.add((tid, turn_id))
-        if not runner_task.done():
+        key = (tid, turn_id)
+        already_cancelling = (
+            key in self._cancelled_turns or key in self._timed_out_turns
+        )
+        self._cancelled_turns.add(key)
+        if not already_cancelling and not runner_task.done():
             runner_task.cancel()
         try:
             if done_event is not None:

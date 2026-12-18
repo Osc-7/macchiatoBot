@@ -18,6 +18,7 @@ AgentKernel — 纯 IO 调度器（工具执行 + 生命周期管理）。
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging

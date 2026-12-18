@@ -468,3 +468,210 @@ def test_scheduler_capture_interrupted_thread_commit_helper(tmp_path: Path) -> N
         assert core._consumed_inbox_ids == []
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_kernel_run_propagates_cancelled_error_during_tool_execute() -> None:
+    from agent_core.kernel_interface import ReturnAction, ToolCallAction
+    from system.kernel.kernel import AgentKernel
+
+    started = asyncio.Event()
+    release_forever = asyncio.Event()
+    recorded: list[dict] = []
+    resumed_with_tool_result: list[object] = []
+
+    class _FakeRegistry:
+        def get(self, _name: str):
+            return None
+
+        async def execute(self, _name: str, **kwargs):
+            started.set()
+            try:
+                await release_forever.wait()
+            except asyncio.CancelledError:
+                kwargs["__execution_context__"]["_interrupt_info"] = {
+                    "command": "sleep 30",
+                    "process_stopped": True,
+                }
+                raise
+
+    class _FakeAgent:
+        _session_id = "thread:p_1:t_1"
+        _parent_session_id = ""
+        _source = "dsh"
+        _user_id = "p_1"
+        _owner_ref = "p_1"
+        _os_user = ""
+        _memory_owner_dir = ""
+        _core_profile = None
+        _turn_profile = None
+        _config = None
+        _context = None
+        _current_visible_tools: set[str] = set()
+
+        def record_tool_interrupt_info(self, info: dict) -> None:
+            recorded.append(info)
+
+        async def run_loop(self, turn_id: int = 0, hooks=None):
+            ev = yield ToolCallAction(
+                tool_call_id="tc_1",
+                tool_name="sleep_probe",
+                arguments={"purpose": "test cancel"},
+            )
+            resumed_with_tool_result.append(ev)
+            yield ReturnAction(message="should not reach", status="completed")
+
+    kernel = AgentKernel(_FakeRegistry())  # type: ignore[arg-type]
+    task = asyncio.create_task(kernel.run(_FakeAgent(), turn_id=1))  # type: ignore[arg-type]
+    await asyncio.wait_for(started.wait(), timeout=5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert recorded == [{"command": "sleep 30", "process_stopped": True}]
+    assert resumed_with_tool_result == []
+
+
+@pytest.mark.asyncio
+async def test_coordinator_concurrent_double_cancel_does_not_interrupt_cleanup(
+    tmp_path: Path,
+) -> None:
+    store = ThreadStore(tmp_path / "threads.db", owner_ref="p_1")
+    coord = ThreadCoordinator()
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_release = asyncio.Event()
+    cleanup_completed = 0
+    cleanup_interrupted = False
+    try:
+        thread = store.create_thread(title="主对话", kind="chat")
+
+        async def runner(record, _base_seq):
+            nonlocal cleanup_completed, cleanup_interrupted
+            started.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cleanup_started.set()
+                try:
+                    await cleanup_release.wait()
+                except asyncio.CancelledError:
+                    cleanup_interrupted = True
+                    raise
+                cleanup_completed += 1
+                return CommitPayload(
+                    events=[
+                        NewEvent(
+                            kind="user_input",
+                            role="user",
+                            text="长时间任务",
+                            payload={"text": "长时间任务"},
+                        ),
+                        NewEvent(
+                            kind="turn_interrupted",
+                            role="system",
+                            text="本轮已被用户中断",
+                            payload={"turn_id": record.turn_id},
+                        ),
+                    ],
+                    checkpoint=ThreadCheckpoint(
+                        thread_id=thread.thread_id,
+                        recent_messages=[{"role": "user", "content": "长时间任务"}],
+                    ),
+                    status="interrupted",
+                    error="turn cancelled",
+                )
+            raise AssertionError("unreachable")
+
+        submit_task = asyncio.create_task(
+            coord.submit(store, thread.thread_id, TurnInput(text="长时间任务"), runner)
+        )
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        c1 = asyncio.create_task(coord.cancel_running_turn(thread.thread_id))
+        await asyncio.wait_for(cleanup_started.wait(), timeout=5.0)
+        c2 = asyncio.create_task(coord.cancel_running_turn(thread.thread_id))
+
+        await asyncio.sleep(0.05)
+        assert cleanup_interrupted is False
+        assert not c1.done()
+        assert not c2.done()
+
+        cleanup_release.set()
+        assert await c1 is True
+        assert await c2 is True
+        assert cleanup_completed == 1
+        assert cleanup_interrupted is False
+        with pytest.raises(asyncio.CancelledError):
+            await submit_task
+
+        assert store.get_thread(thread.thread_id).head_seq == 2
+        row = store._conn.execute(
+            "SELECT status, error FROM turns WHERE thread_id=? ORDER BY turn_id DESC LIMIT 1",
+            (thread.thread_id,),
+        ).fetchone()
+        assert row["status"] == "interrupted"
+        assert row["error"] == "turn cancelled"
+    finally:
+        await coord.shutdown()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_core_gateway_cancel_shields_cancel_session_tasks_from_double_cancel() -> None:
+    from agent_core.interfaces import AgentRunInput
+    from system.automation.core_gateway import AutomationCoreGateway
+
+    wait_started = asyncio.Event()
+    cancel_started = asyncio.Event()
+    cancel_release = asyncio.Event()
+    cancel_finished = False
+    cancel_calls = 0
+
+    class _FakeScheduler:
+        async def submit(self, req):
+            return req.request_id
+
+        async def wait_result(self, _handle):
+            wait_started.set()
+            await asyncio.Event().wait()
+
+        async def cancel_session_tasks(self, _sid: str) -> bool:
+            nonlocal cancel_finished, cancel_calls
+            cancel_calls += 1
+            cancel_started.set()
+            await cancel_release.wait()
+            cancel_finished = True
+            return True
+
+    gw = object.__new__(AutomationCoreGateway)
+    gw._source = "dsh"
+    gw._owner_id = "p_1"
+    gw._active_session_id = "thread:p_1:t_1"
+    gw._pending_submits = set()
+    gw._ensure_subscribed = lambda _sid: None
+    gw.mark_activity = AsyncMock()
+    gw._kernel_scheduler = _FakeScheduler()
+
+    task = asyncio.create_task(
+        gw._run_turn_via_scheduler(
+            "thread:p_1:t_1",
+            AgentRunInput(text="hi", metadata={"_principal_os_user": "ubuntu"}),
+        )
+    )
+    await asyncio.wait_for(wait_started.wait(), timeout=5.0)
+
+    task.cancel()
+    await asyncio.wait_for(cancel_started.wait(), timeout=5.0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+
+    assert not task.done()
+    assert cancel_finished is False
+
+    cancel_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cancel_finished is True
+    assert cancel_calls == 1

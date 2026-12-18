@@ -873,14 +873,20 @@ class AutomationCoreGateway:
             if cur_task is not None and cur_task.cancelling() > 0:
                 cancel_fn = getattr(self._kernel_scheduler, "cancel_session_tasks", None)
                 if callable(cancel_fn):
-                    try:
-                        await cancel_fn(session_id)
-                    except Exception:
-                        logger.debug(
-                            "cancel_session_tasks failed on wait cancel session=%s",
-                            session_id,
-                            exc_info=True,
-                        )
+                    cancel_task = asyncio.ensure_future(cancel_fn(session_id))
+                    while not cancel_task.done():
+                        try:
+                            await asyncio.shield(cancel_task)
+                        except asyncio.CancelledError:
+                            # 清理期间忽略外部重复 cancel，等调度器真正完成部分提交并释放 session_lock
+                            continue
+                        except Exception:
+                            logger.debug(
+                                "cancel_session_tasks failed on wait cancel session=%s",
+                                session_id,
+                                exc_info=True,
+                            )
+                            break
             raise
         finally:
             self._pending_submits.discard(request.request_id)

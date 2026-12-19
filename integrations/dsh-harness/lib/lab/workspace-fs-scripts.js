@@ -290,6 +290,87 @@ export function buildStatScript(targetPath) {
 	return wrapPython(code, [targetPath]);
 }
 
+/**
+ * Suffix search inside a workspace: find files whose absolute path ends with `suffix`
+ * (e.g. `serving/dynamic/coordinator/offload_controller.py`).
+ *
+ * Fast paths: `fd` (parallel, honours .gitignore) → `git ls-files` of nearby repos →
+ * pruned os.walk. Hard time budget; returns absolute paths (`matches`).
+ */
+export function buildFindScript(searchRoot, suffix, maxDepth = 8, budgetMs = 5000, maxMatches = 20) {
+	const depth = Math.max(1, Math.min(32, Math.floor(Number(maxDepth) || 8)));
+	const budget = Math.max(50, Math.floor(Number(budgetMs) || 5000));
+	const cap = Math.max(1, Math.min(100, Math.floor(Number(maxMatches) || 20)));
+	const code =
+		"import json, os, shutil, subprocess, sys, time\n" +
+		"root = os.path.abspath(os.path.expanduser(sys.argv[1]))\n" +
+		"suffix = sys.argv[2].replace('\\\\', '/').strip('/')\n" +
+		"max_depth = int(sys.argv[3]); budget = float(sys.argv[4]) / 1000.0; cap = int(sys.argv[5])\n" +
+		"deadline = time.monotonic() + budget\n" +
+		"matches = []; seen = set()\n" +
+		"def accept(path):\n" +
+		"    ap = os.path.abspath(path).replace('\\\\', '/')\n" +
+		"    if ap in seen or not (ap == suffix or ap.endswith('/' + suffix)): return False\n" +
+		"    seen.add(ap); matches.append(ap)\n" +
+		"    return len(matches) >= cap\n" +
+		"if not os.path.exists(root):\n" +
+		"    print(json.dumps({'ok': False, 'code': 'not_found', 'root': root})); sys.exit(0)\n" +
+		"if not os.path.isdir(root):\n" +
+		"    print(json.dumps({'ok': False, 'code': 'not_dir', 'root': root})); sys.exit(0)\n" +
+		"base = suffix.rsplit('/', 1)[-1]\n" +
+		"timed_out = False\n" +
+		"fd = shutil.which('fd') or shutil.which('fdfind')\n" +
+		"if fd and base:\n" +
+		"    try:\n" +
+		"        out = subprocess.run([fd, '-t', 'f', '-d', str(max_depth), '-0', '-F', '--color', 'never', base, root], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=max(0.2, deadline - time.monotonic())).stdout\n" +
+		"        for raw in out.split(b'\\x00'):\n" +
+		"            if raw and accept(raw.decode('utf-8', 'replace')): break\n" +
+		"    except subprocess.TimeoutExpired:\n" +
+		"        timed_out = True\n" +
+		"    except Exception:\n" +
+		"        pass\n" +
+		"if not matches and time.monotonic() < deadline:\n" +
+		"    git = shutil.which('git')\n" +
+		"    if git:\n" +
+		"        repos = []\n" +
+		"        for dirpath, dirnames, filenames in os.walk(root):\n" +
+		"            rel = os.path.relpath(dirpath, root)\n" +
+		"            depth_now = 0 if rel == '.' else rel.count(os.sep) + 1\n" +
+		"            if '.git' in dirnames or '.git' in filenames: repos.append(dirpath)\n" +
+		"            if depth_now >= 3:\n" +
+		"                dirnames[:] = []\n" +
+		"            else:\n" +
+		"                dirnames[:] = [d for d in dirnames if d not in ('.git', '.hg', '.svn', '.venv', 'venv', 'node_modules', '__pycache__')]\n" +
+		"            if time.monotonic() >= deadline:\n" +
+		"                timed_out = True; break\n" +
+		"        for repo in repos:\n" +
+		"            if time.monotonic() >= deadline or len(matches) >= cap:\n" +
+		"                if time.monotonic() >= deadline: timed_out = True\n" +
+		"                break\n" +
+		"            try:\n" +
+		"                out = subprocess.run([git, '-C', repo, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=max(0.2, deadline - time.monotonic())).stdout\n" +
+		"            except Exception:\n" +
+		"                continue\n" +
+		"            for raw in out.split(b'\\x00'):\n" +
+		"                if raw and accept(os.path.join(repo, raw.decode('utf-8', 'replace'))): break\n" +
+		"if not matches and time.monotonic() < deadline:\n" +
+		"    skip = {'.git', '.hg', '.svn', '.venv', 'venv', 'node_modules', '__pycache__', '.cache', '.mypy_cache', '.pytest_cache', '.ruff_cache'}\n" +
+		"    for dirpath, dirnames, filenames in os.walk(root):\n" +
+		"        if time.monotonic() >= deadline:\n" +
+		"            timed_out = True; break\n" +
+		"        rel = os.path.relpath(dirpath, root)\n" +
+		"        depth_now = 0 if rel == '.' else rel.count(os.sep) + 1\n" +
+		"        if depth_now >= max_depth:\n" +
+		"            dirnames[:] = []\n" +
+		"        else:\n" +
+		"            dirnames[:] = [d for d in dirnames if d not in skip]\n" +
+		"        for name in filenames:\n" +
+		"            if accept(os.path.join(dirpath, name)): break\n" +
+		"        if len(matches) >= cap: break\n" +
+		"print(json.dumps({'ok': True, 'root': root, 'matches': matches, 'truncated': len(matches) >= cap, 'timed_out': timed_out}, ensure_ascii=False))\n";
+	return wrapPython(code, [searchRoot, String(suffix), String(depth), String(budget), String(cap)]);
+}
+
 /** Parse the last valid JSON object printed on stdout (tolerant of stray shell preamble lines). */
 export function parseJsonResult(stdout) {
 	const lines = String(stdout ?? "")

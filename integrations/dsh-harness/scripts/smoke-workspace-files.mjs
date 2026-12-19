@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	buildFindScript,
 	buildListScript,
 	buildProbeRootScript,
 	buildReadAllScript,
@@ -214,6 +215,40 @@ try {
 	assert.equal(homeRead.ok, true);
 	assert.equal(homeRead.absolutePath, join(root, ".macchiato", "scratch", "note.md"));
 	assert.equal(Buffer.from(homeRead.textB64, "base64").toString("utf8"), "hello from home");
+
+	/* Suffix search fallback (buildFindScript): unique / ambiguous / depth / missing root */
+	const deepDir = join(root, "wfpp", "cwp_rt", "serving", "dynamic", "coordinator");
+	mkdirSync(deepDir, { recursive: true });
+	const suffixTarget = join(deepDir, "offload_controller.py");
+	writeFileSync(suffixTarget, "x = 1\n", "utf8");
+	const suffixFound = parseJsonResult(
+		runBash(buildFindScript(root, "serving/dynamic/coordinator/offload_controller.py", 8, 3000)),
+	);
+	assert.equal(suffixFound.ok, true);
+	assert.deepEqual(suffixFound.matches, [suffixTarget]);
+	assert.equal(suffixFound.truncated, false);
+
+	const tooDeep = join(root, "deep-a", "deep-b", "deep-c", "deep-d", "deep-e", "deep-f", "deep-g", "too_deep_unique.py");
+	mkdirSync(join(root, "deep-a", "deep-b", "deep-c", "deep-d", "deep-e", "deep-f", "deep-g"), { recursive: true });
+	writeFileSync(tooDeep, "deep\n", "utf8");
+	const deepMiss = parseJsonResult(runBash(buildFindScript(root, "deep-d/deep-e/deep-f/deep-g/too_deep_unique.py", 6, 3000)));
+	assert.equal(deepMiss.ok, true);
+	assert.deepEqual(deepMiss.matches, []);
+
+	const dupA = join(root, "tree-a", "mod", "dup_name_unique.py");
+	const dupB = join(root, "tree-b", "mod", "dup_name_unique.py");
+	mkdirSync(join(root, "tree-a", "mod"), { recursive: true });
+	mkdirSync(join(root, "tree-b", "mod"), { recursive: true });
+	writeFileSync(dupA, "a\n", "utf8");
+	writeFileSync(dupB, "b\n", "utf8");
+	const ambiguous = parseJsonResult(runBash(buildFindScript(root, "mod/dup_name_unique.py", 8, 3000)));
+	assert.equal(ambiguous.ok, true);
+	assert.equal(ambiguous.matches.length, 2);
+	assert.deepEqual([...ambiguous.matches].sort(), [dupA, dupB].sort());
+
+	const missingRoot = parseJsonResult(runBash(buildFindScript(join(root, "no-such-root"), "a/b.py", 8, 1000)));
+	assert.equal(missingRoot.ok, false);
+	assert.equal(missingRoot.code, "not_found");
 
 	/* Preamble noise tolerance */
 	assert.deepEqual(parseJsonResult("Welcome banner\n{\"ok\":true,\"x\":1}\n"), { ok: true, x: 1 });

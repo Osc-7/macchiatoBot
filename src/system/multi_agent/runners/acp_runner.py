@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -255,7 +256,11 @@ class _ACPSession:
         self.child_session_id = child_session_id
         self.agent_name = agent_name
         self.agent_cfg = agent_cfg
-        self.cwd = cwd.resolve()
+        self.remote_login: Optional[str] = (
+            str(getattr(agent_cfg, "remote_login", None) or "").strip() or None
+        )
+        # 远程模式下 cwd 是远端机器路径，不能在 daemon 上 resolve（本机可能不存在）。
+        self.cwd = cwd if self.remote_login else cwd.resolve()
         self.parent_session_id = parent_session_id
         self.approval_bypass = approval_bypass
         self.approvals_reviewer = (
@@ -278,6 +283,14 @@ class _ACPSession:
         self._write_lock = asyncio.Lock()
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[Any]] = {}
+
+        # 远程 ACP（protocol v6，remote worker 托管子进程）
+        self._acp_id: str = f"acp-{child_thread_id[-8:]}-{uuid.uuid4().hex[:8]}"
+        self._remote_alive: bool = False
+        self._remote_conn: Any = None
+        self._remote_queue: Optional[asyncio.Queue[tuple[str, Any]]] = None
+        self._remote_reader_task: Optional[asyncio.Task[None]] = None
+        self._remote_push_handlers: list[tuple[str, Any]] = []
 
         self.session_id: Optional[str] = None
         self.agent_capabilities: dict[str, Any] = {}
@@ -358,11 +371,11 @@ class _ACPSession:
             pass
 
     def is_alive(self) -> bool:
-        return (
-            not self.closed
-            and self._proc is not None
-            and self._proc.returncode is None
-        )
+        if self.closed:
+            return False
+        if self.remote_login:
+            return self._remote_alive
+        return self._proc is not None and self._proc.returncode is None
 
     def _cancel_idle_timer(self) -> None:
         if self._idle_timer is not None:
@@ -381,45 +394,10 @@ class _ACPSession:
         cmd = [str(part) for part in (self.agent_cfg.command or []) if str(part)]
         if not cmd:
             raise ValueError(f"ACP Agent {self.agent_name!r} 未配置 command")
-        self.cwd.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
-        cfg_env = dict(self.agent_cfg.env or {})
-        if "HOME" not in cfg_env and self.os_user:
-            # Daemon runs with HOME=/root while CLI/bash logins for a Principal live in
-            # that Principal's OS home (e.g. /home/m_principal_xxx/.claude, .codex, .gemini, agy).
-            resolved_home: Optional[str] = None
-            try:
-                import pwd
-
-                pw_dir = pwd.getpwnam(self.os_user).pw_dir
-                if pw_dir and Path(pw_dir).is_dir():
-                    resolved_home = pw_dir
-            except (ImportError, KeyError, OSError):
-                cand = Path(f"/home/{self.os_user}")
-                if cand.is_dir():
-                    resolved_home = str(cand)
-            if resolved_home:
-                env["HOME"] = resolved_home
-        for k, v in cfg_env.items():
-            env[str(k)] = _expand_env_value(str(v))
-
-        self._proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(self.cwd),
-            env=env,
-            limit=_STREAM_LIMIT,
-        )
-        self._reader_task = asyncio.create_task(
-            self._read_stdout_loop(),
-            name=f"acp-stdout-{self.agent_name}-{self.child_thread_id[:8]}",
-        )
-        self._stderr_task = asyncio.create_task(
-            self._drain_stderr_loop(),
-            name=f"acp-stderr-{self.agent_name}-{self.child_thread_id[:8]}",
-        )
+        if self.remote_login:
+            await self._start_remote(cmd)
+        else:
+            await self._start_local(cmd)
 
         init_res = await self.request(
             "initialize",
@@ -508,8 +486,199 @@ class _ACPSession:
             self.session_id = str(new_res["sessionId"])
             self.resumed_session = False
 
+    async def _start_local(self, cmd: list[str]) -> None:
+        self.cwd.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        cfg_env = dict(self.agent_cfg.env or {})
+        if "HOME" not in cfg_env and self.os_user:
+            # Daemon runs with HOME=/root while CLI/bash logins for a Principal live in
+            # that Principal's OS home (e.g. /home/m_principal_xxx/.claude, .codex, .gemini, agy).
+            resolved_home: Optional[str] = None
+            try:
+                import pwd
+
+                pw_dir = pwd.getpwnam(self.os_user).pw_dir
+                if pw_dir and Path(pw_dir).is_dir():
+                    resolved_home = pw_dir
+            except (ImportError, KeyError, OSError):
+                cand = Path(f"/home/{self.os_user}")
+                if cand.is_dir():
+                    resolved_home = str(cand)
+            if resolved_home:
+                env["HOME"] = resolved_home
+        for k, v in cfg_env.items():
+            env[str(k)] = _expand_env_value(str(v))
+
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(self.cwd),
+            env=env,
+            limit=_STREAM_LIMIT,
+        )
+        self._reader_task = asyncio.create_task(
+            self._read_stdout_loop(),
+            name=f"acp-stdout-{self.agent_name}-{self.child_thread_id[:8]}",
+        )
+        self._stderr_task = asyncio.create_task(
+            self._drain_stderr_loop(),
+            name=f"acp-stderr-{self.agent_name}-{self.child_thread_id[:8]}",
+        )
+
+    async def _start_remote(self, cmd: list[str]) -> None:
+        """Spawn the ACP child on a connected macchiato-remote worker (protocol v6)."""
+        from agent_core.remote.worker_registry import (
+            PUSH_CONNECTION_LOST,
+            get_remote_worker_registry,
+        )
+        from macchiato_remote.protocol import ACP_PUSH_EXIT, ACP_PUSH_FRAME
+
+        login = self.remote_login or ""
+        registry = get_remote_worker_registry()
+        conn = await registry.get(login)
+        if conn is None:
+            raise RuntimeError(
+                f"远程 ACP 宿主 {login!r} 未连接：请先在目标机器启动 macchiato-remote"
+            )
+        if not registry.worker_supports_acp(login):
+            raise RuntimeError(
+                f"远程 worker {login!r} 版本过旧（需要 protocol>=6，含 acp_spawn 能力）"
+            )
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        acp_id = self._acp_id
+
+        def _on_frame(payload: dict[str, Any]) -> None:
+            if str(payload.get("acp_id") or "") != acp_id:
+                return
+            msg = payload.get("message")
+            if isinstance(msg, dict):
+                loop.call_soon_threadsafe(queue.put_nowait, ("frame", msg))
+
+        def _on_exit(payload: dict[str, Any]) -> None:
+            if str(payload.get("acp_id") or "") != acp_id:
+                return
+            loop.call_soon_threadsafe(
+                queue.put_nowait, ("exit", payload.get("returncode"))
+            )
+
+        def _on_lost(payload: dict[str, Any]) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, ("lost", None))
+
+        handlers = [
+            (ACP_PUSH_FRAME, _on_frame),
+            (ACP_PUSH_EXIT, _on_exit),
+            (PUSH_CONNECTION_LOST, _on_lost),
+        ]
+        for msg_type, cb in handlers:
+            conn.add_push_listener(msg_type, cb)
+        self._remote_conn = conn
+        self._remote_queue = queue
+        self._remote_push_handlers = handlers
+
+        env = {
+            str(k): _expand_env_value(str(v))
+            for k, v in (self.agent_cfg.env or {}).items()
+        }
+        try:
+            result = await registry.acp_spawn(
+                login=login,
+                acp_id=acp_id,
+                command=cmd,
+                cwd=str(self.cwd),
+                env=env,
+            )
+        except Exception:
+            self._detach_remote_listeners()
+            raise
+        if not result.success:
+            self._detach_remote_listeners()
+            raise RuntimeError(
+                f"远程 ACP spawn 失败 ({login}): {result.error or 'unknown'}"
+            )
+        self._remote_alive = True
+        self._remote_reader_task = asyncio.create_task(
+            self._read_remote_loop(),
+            name=f"acp-remote-{self.agent_name}-{self.child_thread_id[:8]}",
+        )
+
+    def _detach_remote_listeners(self) -> None:
+        conn = self._remote_conn
+        for msg_type, cb in list(self._remote_push_handlers or []):
+            try:
+                if conn is not None:
+                    conn.remove_push_listener(msg_type, cb)
+            except Exception:
+                pass
+        self._remote_push_handlers = []
+        self._remote_conn = None
+
+    async def _read_remote_loop(self) -> None:
+        queue = self._remote_queue
+        if queue is None:
+            return
+        try:
+            while True:
+                kind, payload = await queue.get()
+                if kind == "frame":
+                    if isinstance(payload, dict):
+                        await self._dispatch_stdout_message(payload)
+                    continue
+                if kind == "exit":
+                    logger.info(
+                        "ACP[%s] remote child exited rc=%s (child=%s)",
+                        self.agent_name,
+                        payload,
+                        self.child_thread_id[:8],
+                    )
+                    self._remote_alive = False
+                    self._detach_remote_listeners()
+                    self._fail_pending(
+                        RuntimeError(f"ACP 子进程 ({self.agent_name}) 已提前退出")
+                    )
+                    return
+                if kind == "lost":
+                    self._remote_alive = False
+                    self._fail_pending(RuntimeError("远程 worker 连接断开"))
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "ACP[%s] remote reader crashed: %s",
+                self.agent_name,
+                exc,
+                exc_info=True,
+            )
+            self._fail_pending(RuntimeError(f"ACP 远程读取失败: {exc}"))
+
+    def _fail_pending(self, exc: BaseException) -> None:
+        for fut in list(self._pending.values()):
+            if not fut.done():
+                fut.set_exception(exc)
+
     async def _send_json(self, payload: dict[str, Any]) -> None:
-        if self._proc is None or self._proc.stdin is None or self.closed:
+        if self.closed:
+            raise RuntimeError("ACP 子进程未运行")
+        if self.remote_login:
+            if not self._remote_alive:
+                raise RuntimeError("ACP 远程子进程未运行")
+            from agent_core.remote.worker_registry import get_remote_worker_registry
+
+            registry = get_remote_worker_registry()
+            async with self._write_lock:
+                res = await registry.acp_write(
+                    login=self.remote_login,
+                    acp_id=self._acp_id,
+                    message=payload,
+                )
+            if not res.success:
+                raise RuntimeError(f"ACP 远程写入失败: {res.error or 'unknown'}")
+            return
+        if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("ACP 子进程未运行")
         line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         async with self._write_lock:
@@ -620,36 +789,7 @@ class _ACPSession:
                     continue
                 if not isinstance(msg, dict):
                     continue
-                # 1. Response to one of our outbound requests
-                if "id" in msg and "method" not in msg:
-                    req_id = msg.get("id")
-                    fut = self._pending.get(req_id) if isinstance(req_id, int) else None
-                    if fut is not None and not fut.done():
-                        if "error" in msg and msg["error"] is not None:
-                            err = msg["error"]
-                            err_msg = (
-                                f"ACP RPC error ({err.get('code')}): {err.get('message')}"
-                                if isinstance(err, dict)
-                                else str(err)
-                            )
-                            fut.set_exception(RuntimeError(err_msg))
-                        else:
-                            fut.set_result(msg.get("result"))
-                    continue
-
-                method = str(msg.get("method") or "")
-                params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-
-                # 2. Agent -> Client notification (no id)
-                if "id" not in msg:
-                    self._handle_notification(method, params)
-                    continue
-
-                # 3. Agent -> Client request (has both id and method)
-                req_id = msg.get("id")
-                asyncio.create_task(
-                    self._handle_incoming_request(req_id, method, params)
-                )
+                await self._dispatch_stdout_message(msg)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -658,11 +798,42 @@ class _ACPSession:
             )
         finally:
             # Fail any still-pending RPC futures when subprocess exits
-            for fut in list(self._pending.values()):
-                if not fut.done():
-                    fut.set_exception(
-                        RuntimeError(f"ACP 子进程 ({self.agent_name}) 已提前退出")
+            self._fail_pending(
+                RuntimeError(f"ACP 子进程 ({self.agent_name}) 已提前退出")
+            )
+
+    async def _dispatch_stdout_message(self, msg: dict[str, Any]) -> None:
+        """Route one parsed ACP JSON-RPC message (local stdio or remote push)."""
+        # 1. Response to one of our outbound requests
+        if "id" in msg and "method" not in msg:
+            req_id = msg.get("id")
+            fut = self._pending.get(req_id) if isinstance(req_id, int) else None
+            if fut is not None and not fut.done():
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    err_msg = (
+                        f"ACP RPC error ({err.get('code')}): {err.get('message')}"
+                        if isinstance(err, dict)
+                        else str(err)
                     )
+                    fut.set_exception(RuntimeError(err_msg))
+                else:
+                    fut.set_result(msg.get("result"))
+            return
+
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # 2. Agent -> Client notification (no id)
+        if "id" not in msg:
+            self._handle_notification(method, params)
+            return
+
+        # 3. Agent -> Client request (has both id and method)
+        req_id = msg.get("id")
+        asyncio.create_task(
+            self._handle_incoming_request(req_id, method, params)
+        )
 
     async def _drain_stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -721,12 +892,12 @@ class _ACPSession:
                     {"jsonrpc": "2.0", "id": req_id, "result": result}
                 )
             elif method == "fs/read_text_file":
-                result = self._handle_fs_read(params)
+                result = await self._handle_fs_read(params)
                 await self._send_json(
                     {"jsonrpc": "2.0", "id": req_id, "result": result}
                 )
             elif method == "fs/write_text_file":
-                result = self._handle_fs_write(params)
+                result = await self._handle_fs_write(params)
                 await self._send_json(
                     {"jsonrpc": "2.0", "id": req_id, "result": result}
                 )
@@ -985,11 +1156,30 @@ class _ACPSession:
             )
         return resolved
 
-    def _handle_fs_read(self, params: dict[str, Any]) -> dict[str, Any]:
-        target = self._resolve_jailed_path(str(params.get("path") or ""))
-        content = target.read_text(encoding="utf-8", errors="replace")
+    async def _handle_fs_read(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(params.get("path") or "")
         line = params.get("line")
         limit = params.get("limit")
+        if self.remote_login:
+            from agent_core.remote.worker_registry import get_remote_worker_registry
+
+            registry = get_remote_worker_registry()
+            res = await registry.acp_fs_read(
+                login=self.remote_login,
+                acp_id=self._acp_id,
+                path=raw_path,
+                line=int(line) if line is not None else None,
+                limit=int(limit) if limit is not None else None,
+            )
+            if res.error:
+                raise (
+                    PermissionError(res.error)
+                    if "越界" in res.error
+                    else RuntimeError(res.error)
+                )
+            return {"content": res.content}
+        target = self._resolve_jailed_path(raw_path)
+        content = target.read_text(encoding="utf-8", errors="replace")
         if line is not None or limit is not None:
             lines = content.splitlines(keepends=True)
             start_idx = max(0, int(line) - 1) if line is not None else 0
@@ -1001,11 +1191,28 @@ class _ACPSession:
             content = "".join(lines[start_idx:end_idx])
         return {"content": content}
 
-    def _handle_fs_write(self, params: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_fs_write(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.access_mode == "read_only":
             raise PermissionError("ACP 只读模式 (access_mode=read_only) 禁止写入文件")
-        target = self._resolve_jailed_path(str(params.get("path") or ""))
+        raw_path = str(params.get("path") or "")
         content = str(params.get("content") or "")
+        if self.remote_login:
+            from agent_core.remote.worker_registry import get_remote_worker_registry
+
+            registry = get_remote_worker_registry()
+            res = await registry.acp_fs_write(
+                login=self.remote_login,
+                acp_id=self._acp_id,
+                path=raw_path,
+                content=content,
+            )
+            if not res.success:
+                err = res.error or "remote fs write failed"
+                raise (
+                    PermissionError(err) if "越界" in err else RuntimeError(err)
+                )
+            return {}
+        target = self._resolve_jailed_path(raw_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return {}
@@ -1013,6 +1220,9 @@ class _ACPSession:
     async def close(self) -> None:
         self.closed = True
         self._cancel_idle_timer()
+        if self.remote_login:
+            await self._close_remote()
+            return
         if self._proc is not None and self._proc.returncode is None:
             try:
                 self._proc.terminate()
@@ -1029,6 +1239,23 @@ class _ACPSession:
             if task is not None and not task.done():
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+    async def _close_remote(self) -> None:
+        self._remote_alive = False
+        task = self._remote_reader_task
+        self._remote_reader_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        try:
+            from agent_core.remote.worker_registry import get_remote_worker_registry
+
+            registry = get_remote_worker_registry()
+            if self.remote_login:
+                await registry.acp_kill(login=self.remote_login, acp_id=self._acp_id)
+        except Exception:
+            logger.debug("ACP remote kill failed", exc_info=True)
+        self._detach_remote_listeners()
 
 
 class ACPRunner:
@@ -1051,6 +1278,20 @@ class ACPRunner:
         self, ctx: RunnerContext, agent_cfg: ACPAgentConfig
     ) -> Path:
         raw = (ctx.spec.cwd or "").strip() or (agent_cfg.default_cwd or "").strip()
+        remote_login = str(getattr(agent_cfg, "remote_login", None) or "").strip()
+        if remote_login:
+            # 远程 ACP：cwd 是远端机器路径，不能在 daemon 上 expanduser/resolve。
+            if raw:
+                return Path(raw)
+            try:
+                from agent_core.remote.worker_registry import (
+                    get_remote_worker_registry,
+                )
+
+                ws = get_remote_worker_registry().default_workspace_for(remote_login)
+            except Exception:
+                ws = None
+            return Path(ws or "/")
         if raw:
             return Path(raw).expanduser().resolve()
         if ctx.caller_memory_dir:
@@ -1414,11 +1655,20 @@ class ACPRunner:
                     description=acp_cfg.description or f"ACP agent ({cmd_preview})",
                     enabled=acp_cfg.enabled,
                     allowed_roles=list(acp_cfg.allowed_roles),
-                    endpoint=f"stdio:{cmd_preview}",
+                    endpoint=(
+                        f"remote:{acp_cfg.remote_login}:{cmd_preview}"
+                        if getattr(acp_cfg, "remote_login", None)
+                        else f"stdio:{cmd_preview}"
+                    ),
                     capabilities={
                         "protocol": "zed-acp",
                         "permission_policy": acp_cfg.permission_policy,
                         "multi_turn": True,
+                        **(
+                            {"remote_login": acp_cfg.remote_login}
+                            if getattr(acp_cfg, "remote_login", None)
+                            else {}
+                        ),
                     },
                 )
             )

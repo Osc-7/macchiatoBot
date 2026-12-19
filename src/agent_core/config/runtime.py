@@ -183,6 +183,13 @@ class ACPAgentConfig(StrictConfigModel):
         default=None,
         description="默认工作目录；为空时沿用调用方 Owner 的工作区目录",
     )
+    remote_login: Optional[str] = Field(
+        default=None,
+        description=(
+            "非空时通过该 login 的 macchiato-remote worker 托管 ACP 子进程"
+            "（command / default_cwd 均为远端机器上的路径；worker 需 protocol>=6）"
+        ),
+    )
     env: Dict[str, str] = Field(
         default_factory=dict,
         description="传给子进程的额外环境变量，支持 ${ENV_VAR} 占位符展开",

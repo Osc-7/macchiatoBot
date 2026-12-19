@@ -56,7 +56,7 @@ def test_normalize_pads_and_looks_like_blob_chunk():
 
 def test_worker_hello_advertises_v5_blob_stream():
     payload = worker_hello_payload()
-    assert payload["protocol_version"] == REMOTE_PROTOCOL_VERSION == 5
+    assert payload["protocol_version"] == REMOTE_PROTOCOL_VERSION >= 5
     assert "blob_stream" in payload["capabilities"]
     assert REMOTE_BLOB_STREAM_MAX_BYTES >= 1024 * 1024 * 1024
 

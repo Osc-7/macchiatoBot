@@ -77,6 +77,19 @@ from macchiato_remote.runtime.files import (
     write_workspace_blob,
     write_workspace_text,
 )
+from macchiato_remote.protocol import (
+    RemoteAcpFsReadRequest,
+    RemoteAcpFsReadResult,
+    RemoteAcpFsWriteRequest,
+    RemoteAcpFsWriteResult,
+    RemoteAcpKillRequest,
+    RemoteAcpKillResult,
+    RemoteAcpSpawnRequest,
+    RemoteAcpSpawnResult,
+    RemoteAcpWriteRequest,
+    RemoteAcpWriteResult,
+)
+from macchiato_remote.runtime.acp_host import RemoteAcpHost
 from macchiato_remote.runtime.jobs import RemoteJobRegistry
 from macchiato_remote.runtime.mcp_host import RemoteMcpHost
 from macchiato_remote.runtime.shell import LocalShellConfig, LocalShellSession
@@ -253,6 +266,7 @@ class RemoteWorkerClient:
         self._sessions: Dict[str, LocalShellSession] = {}
         self._jobs = RemoteJobRegistry()
         self._mcp_host = RemoteMcpHost()
+        self._acp_host = RemoteAcpHost(emit=self._emit)
         self._send_json: Optional[SendJson] = None
         self._send_bytes: Optional[SendBytes] = None
         self._push_sessions: Dict[str, _IncomingPush] = {}
@@ -318,6 +332,7 @@ class RemoteWorkerClient:
                         async for raw in ws:
                             await self._dispatch_incoming(raw)
                     finally:
+                        await self._acp_host.shutdown_all()
                         self._send_json = None
                         self._send_bytes = None
                         self._abort_push_sessions()
@@ -356,6 +371,7 @@ class RemoteWorkerClient:
 
     async def close(self) -> None:
         self._abort_push_sessions()
+        await self._acp_host.shutdown_all()
         await self._mcp_host.shutdown_all()
         for session in list(self._sessions.values()):
             await session.close()
@@ -561,6 +577,26 @@ class RemoteWorkerClient:
             req = RemoteMcpShutdownRequest.model_validate(payload)
             result = await self._mcp_shutdown(req)
             return {"type": "mcp_shutdown_result", "result": result.model_dump()}
+        if msg_type == "acp_spawn":
+            req = RemoteAcpSpawnRequest.model_validate(payload)
+            result = await self._acp_host.spawn(req)
+            return {"type": "acp_spawn_result", "result": result.model_dump()}
+        if msg_type == "acp_write":
+            req = RemoteAcpWriteRequest.model_validate(payload)
+            result = await self._acp_host.write(req)
+            return {"type": "acp_write_result", "result": result.model_dump()}
+        if msg_type == "acp_kill":
+            req = RemoteAcpKillRequest.model_validate(payload)
+            result = await self._acp_host.kill(req)
+            return {"type": "acp_kill_result", "result": result.model_dump()}
+        if msg_type == "acp_fs_read":
+            req = RemoteAcpFsReadRequest.model_validate(payload)
+            result = await self._acp_host.fs_read(req)
+            return {"type": "acp_fs_read_result", "result": result.model_dump()}
+        if msg_type == "acp_fs_write":
+            req = RemoteAcpFsWriteRequest.model_validate(payload)
+            result = await self._acp_host.fs_write(req)
+            return {"type": "acp_fs_write_result", "result": result.model_dump()}
         return None
 
     async def _open_workspace(

@@ -32,7 +32,7 @@ from macchiato_remote.runtime.macchiato_dir import INBOX_REL, ensure_macchiato_l
 def test_protocol_v5_declares_blob_stream():
     from macchiato_remote.protocol import REMOTE_WORKER_CAPABILITIES
 
-    assert REMOTE_PROTOCOL_VERSION == 5
+    assert REMOTE_PROTOCOL_VERSION >= 5
     assert "file_blob_write" in REMOTE_WORKER_CAPABILITIES
     assert "blob_stream" in REMOTE_WORKER_CAPABILITIES
 

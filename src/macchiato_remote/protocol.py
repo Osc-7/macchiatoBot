@@ -15,7 +15,8 @@ from pydantic import BaseModel, Field, field_validator
 REMOTE_WORKSPACE_MOUNT = "/workspace"
 
 # 与 daemon 协商能力；worker 包主版本 bump 时递增
-REMOTE_PROTOCOL_VERSION = 5
+# v6: 新增远程 ACP 子进程托管（acp_spawn / acp_write / acp_kill + acp_frame/acp_exit 推送）
+REMOTE_PROTOCOL_VERSION = 6
 # 单文件经 WS base64 整包传输上限（protocol ≤4 / 无 blob_stream 回退路径）。
 # 再大应拒绝并返回 FILE_TOO_LARGE，切勿截断后仍发 payload。
 REMOTE_BLOB_MAX_BYTES = 100 * 1024 * 1024
@@ -47,6 +48,9 @@ REMOTE_WORKER_CAPABILITIES = (
     "mcp_list_tools",
     "mcp_call_tool",
     "mcp_shutdown",
+    "acp_spawn",
+    "acp_write",
+    "acp_kill",
 )
 
 
@@ -541,4 +545,82 @@ class RemoteBlobPushResult(BaseModel):
     request_id: str
     path: str
     bytes_written: int = 0
+    error: Optional[str] = None
+
+
+# ── ACP agent hosting (protocol v6) ────────────────────────
+#
+# daemon 通过 acp_spawn / acp_write / acp_kill 让 remote worker 托管一个
+# ACP（Zed Agent Client Protocol）stdio 子进程；worker 用不请自来的推送
+# acp_frame（子进程 stdout 的每一行 JSON-RPC 消息）和 acp_exit 回传。
+
+ACP_PUSH_FRAME = "acp_frame"
+ACP_PUSH_EXIT = "acp_exit"
+
+
+class RemoteAcpSpawnRequest(BaseModel):
+    request_id: str
+    acp_id: str
+    command: list[str] = Field(default_factory=list)
+    cwd: str = ""
+    env: Dict[str, str] = Field(default_factory=dict)
+
+
+class RemoteAcpSpawnResult(BaseModel):
+    request_id: str
+    acp_id: str = ""
+    success: bool = False
+    pid: Optional[int] = None
+    error: Optional[str] = None
+
+
+class RemoteAcpWriteRequest(BaseModel):
+    request_id: str
+    acp_id: str
+    message: Dict[str, Any] = Field(default_factory=dict)
+
+
+class RemoteAcpWriteResult(BaseModel):
+    request_id: str
+    acp_id: str = ""
+    success: bool = False
+    error: Optional[str] = None
+
+
+class RemoteAcpKillRequest(BaseModel):
+    request_id: str
+    acp_id: str
+
+
+class RemoteAcpKillResult(BaseModel):
+    request_id: str
+    acp_id: str = ""
+    success: bool = False
+    error: Optional[str] = None
+
+
+class RemoteAcpFsReadRequest(BaseModel):
+    request_id: str
+    acp_id: str
+    path: str
+    line: Optional[int] = None
+    limit: Optional[int] = None
+
+
+class RemoteAcpFsReadResult(BaseModel):
+    request_id: str
+    content: str = ""
+    error: Optional[str] = None
+
+
+class RemoteAcpFsWriteRequest(BaseModel):
+    request_id: str
+    acp_id: str
+    path: str
+    content: str = ""
+
+
+class RemoteAcpFsWriteResult(BaseModel):
+    request_id: str
+    success: bool = False
     error: Optional[str] = None

@@ -47,6 +47,11 @@ from macchiato_remote.protocol import (
 SendJson = Callable[[Dict[str, Any]], Awaitable[None]]
 SendBytes = Callable[[bytes], Awaitable[None]]
 
+# worker -> daemon 主动推送（不请自来的事件，不是 request/response）：
+# acp_frame / acp_exit 见 macchiato_remote.protocol；连接断开时用下方向所有 listener 广播。
+PUSH_CONNECTION_LOST = "_connection_lost"
+PushListener = Callable[[Dict[str, Any]], None]
+
 
 @dataclass
 class BlobPullOutcome:
@@ -209,6 +214,8 @@ class RemoteWorkerConnection:
     pending: Dict[str, asyncio.Future[Dict[str, Any]]] = field(default_factory=dict)
     stream_sessions: Dict[str, _PullSession] = field(default_factory=dict)
     hello_meta: Dict[str, Any] = field(default_factory=dict)
+    # 无 request_id 的 worker 推送（acp_frame / acp_exit 等）按 type 分派给 listener。
+    push_listeners: Dict[str, list[PushListener]] = field(default_factory=dict)
 
     async def request(
         self,
@@ -236,6 +243,8 @@ class RemoteWorkerConnection:
             message.get("request_id") or payload.get("request_id") or ""
         ).strip()
         if not request_id:
+            # worker 主动推送（acp_frame / acp_exit 等）：没有 pending future，走 listener。
+            self._dispatch_push(str(message.get("type") or ""), payload)
             return
         padded = normalize_blob_request_id(request_id)
         session = self.stream_sessions.get(request_id) or self.stream_sessions.get(
@@ -264,6 +273,30 @@ class RemoteWorkerConnection:
             return
         session.on_chunk(seq, payload)
 
+    def add_push_listener(self, msg_type: str, callback: PushListener) -> None:
+        bucket = self.push_listeners.setdefault(str(msg_type or ""), [])
+        if callback not in bucket:
+            bucket.append(callback)
+
+    def remove_push_listener(self, msg_type: str, callback: PushListener) -> None:
+        bucket = self.push_listeners.get(str(msg_type or ""))
+        if bucket and callback in bucket:
+            bucket.remove(callback)
+            if not bucket:
+                self.push_listeners.pop(str(msg_type or ""), None)
+
+    def _dispatch_push(self, msg_type: str, payload: Dict[str, Any]) -> None:
+        for callback in list(self.push_listeners.get(str(msg_type or ""), [])):
+            try:
+                callback(payload)
+            except Exception:
+                logger.warning(
+                    "remote worker push listener failed login=%s type=%s",
+                    self.login,
+                    msg_type,
+                    exc_info=True,
+                )
+
     def fail_pending(self, exc: BaseException) -> None:
         for fut in list(self.pending.values()):
             if not fut.done():
@@ -272,6 +305,10 @@ class RemoteWorkerConnection:
         for session in list(self.stream_sessions.values()):
             session.fail(exc)
         self.stream_sessions.clear()
+        # 通知订阅方（例如远程 ACP 会话）连接已断，避免它们等帧等到超时。
+        self._dispatch_push(
+            PUSH_CONNECTION_LOST, {"login": self.login, "error": str(exc)}
+        )
 
 
 class RemoteWorkerRegistry:
@@ -313,6 +350,14 @@ class RemoteWorkerRegistry:
         """同步查询 login 是否有在线 WS 连接（供 status 之类的同步路径使用）。"""
         key = (login or "").strip()
         return bool(key) and key in self._connections
+
+    def default_workspace_for(self, login: str) -> Optional[str]:
+        """同步取已连接 worker 的启动目录（hello_meta.default_workspace）。"""
+        conn = self._connections.get((login or "").strip())
+        if conn is None:
+            return None
+        ws = str(conn.hello_meta.get("default_workspace") or "").strip()
+        return ws or None
 
     def connected_snapshots(self) -> list[dict[str, str]]:
         """在线 worker 的 login / 设备 / 启动目录快照。不含 token。"""
@@ -1073,6 +1118,164 @@ class RemoteWorkerRegistry:
             timeout_seconds=timeout_seconds,
         )
         return RemoteMcpShutdownResult.model_validate(payload)
+
+    # ── Remote ACP hosting (protocol v6) ────────────────────
+
+    def worker_supports_acp(self, login: str) -> bool:
+        """True when the connected worker advertised ACP hosting (protocol >= 6)."""
+        key = (login or "").strip()
+        conn = self._connections.get(key)
+        if conn is None:
+            return False
+        caps = set(conn.hello_meta.get("capabilities") or [])
+        return "acp_spawn" in caps
+
+    async def acp_spawn(
+        self,
+        *,
+        login: str,
+        acp_id: str,
+        command: list[str],
+        cwd: str = "",
+        env: Optional[Dict[str, str]] = None,
+        timeout_seconds: float = 30.0,
+    ):
+        from macchiato_remote.protocol import (
+            RemoteAcpSpawnRequest,
+            RemoteAcpSpawnResult,
+        )
+
+        conn = await self.require(login)
+        if not self.worker_supports_acp(login):
+            return RemoteAcpSpawnResult(
+                request_id=uuid.uuid4().hex,
+                acp_id=acp_id,
+                error="CAPABILITY_MISSING:acp_spawn",
+            )
+        req = RemoteAcpSpawnRequest(
+            request_id=uuid.uuid4().hex,
+            acp_id=acp_id,
+            command=list(command or []),
+            cwd=cwd or "",
+            env=dict(env or {}),
+        )
+        payload = await conn.request(
+            "acp_spawn",
+            req.model_dump(),
+            timeout_seconds=timeout_seconds,
+        )
+        return RemoteAcpSpawnResult.model_validate(payload)
+
+    async def acp_write(
+        self,
+        *,
+        login: str,
+        acp_id: str,
+        message: Dict[str, Any],
+        timeout_seconds: float = 30.0,
+    ):
+        from macchiato_remote.protocol import (
+            RemoteAcpWriteRequest,
+            RemoteAcpWriteResult,
+        )
+
+        conn = await self.require(login)
+        if not self.worker_supports_acp(login):
+            return RemoteAcpWriteResult(
+                request_id=uuid.uuid4().hex,
+                acp_id=acp_id,
+                error="CAPABILITY_MISSING:acp_write",
+            )
+        req = RemoteAcpWriteRequest(
+            request_id=uuid.uuid4().hex,
+            acp_id=acp_id,
+            message=dict(message or {}),
+        )
+        payload = await conn.request(
+            "acp_write",
+            req.model_dump(),
+            timeout_seconds=timeout_seconds,
+        )
+        return RemoteAcpWriteResult.model_validate(payload)
+
+    async def acp_kill(
+        self,
+        *,
+        login: str,
+        acp_id: str,
+        timeout_seconds: float = 20.0,
+    ):
+        from macchiato_remote.protocol import (
+            RemoteAcpKillRequest,
+            RemoteAcpKillResult,
+        )
+
+        conn = await self.require(login)
+        req = RemoteAcpKillRequest(request_id=uuid.uuid4().hex, acp_id=acp_id)
+        payload = await conn.request(
+            "acp_kill",
+            req.model_dump(),
+            timeout_seconds=timeout_seconds,
+        )
+        return RemoteAcpKillResult.model_validate(payload)
+
+    async def acp_fs_read(
+        self,
+        *,
+        login: str,
+        acp_id: str,
+        path: str,
+        line: Optional[int] = None,
+        limit: Optional[int] = None,
+        timeout_seconds: float = 30.0,
+    ):
+        from macchiato_remote.protocol import (
+            RemoteAcpFsReadRequest,
+            RemoteAcpFsReadResult,
+        )
+
+        conn = await self.require(login)
+        req = RemoteAcpFsReadRequest(
+            request_id=uuid.uuid4().hex,
+            acp_id=acp_id,
+            path=path,
+            line=line,
+            limit=limit,
+        )
+        payload = await conn.request(
+            "acp_fs_read",
+            req.model_dump(),
+            timeout_seconds=timeout_seconds,
+        )
+        return RemoteAcpFsReadResult.model_validate(payload)
+
+    async def acp_fs_write(
+        self,
+        *,
+        login: str,
+        acp_id: str,
+        path: str,
+        content: str,
+        timeout_seconds: float = 30.0,
+    ):
+        from macchiato_remote.protocol import (
+            RemoteAcpFsWriteRequest,
+            RemoteAcpFsWriteResult,
+        )
+
+        conn = await self.require(login)
+        req = RemoteAcpFsWriteRequest(
+            request_id=uuid.uuid4().hex,
+            acp_id=acp_id,
+            path=path,
+            content=content,
+        )
+        payload = await conn.request(
+            "acp_fs_write",
+            req.model_dump(),
+            timeout_seconds=timeout_seconds,
+        )
+        return RemoteAcpFsWriteResult.model_validate(payload)
 
 
 _REGISTRY = RemoteWorkerRegistry()

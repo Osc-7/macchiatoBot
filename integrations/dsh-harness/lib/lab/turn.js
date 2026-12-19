@@ -7,11 +7,11 @@
  */
 import { stageDshAttachments } from "./attachments.js";
 import { getPinnedThreadEntry, labConfig, mbotIdentity, updatePinnedThreadMeta } from "./config.js";
-import { extractBackgroundJob, trackJob } from "./job-watch.js";
+import { extractBackgroundJob, noteUserInput, trackJob } from "./job-watch.js";
 import { cannedEvents, toLabEvents } from "./events.js";
 import { clearDshTurnActive, markDshTurnActive, triggerThreadSync } from "./sync-bus.js";
 import { isPlaceholderTitle } from "./title-format.js";
-import { messageText, turnText } from "./text.js";
+import { isUserInput, messageText, turnText } from "./text.js";
 import { MbotError, MbotLink, abortError, authenticateDsh } from "./wire.js";
 import { getBinding, resolveSessionWorkspace } from "./workspace-model.js";
 
@@ -123,6 +123,8 @@ export class LabTurn {
 			sessionId: dshSessionId,
 			log: (message) => this.#log(message),
 		});
+		/* 有真用户输入（非插件通知）→ 清零后台任务通知的 wake 预算 */
+		if (this.decision.messages.some(isUserInput)) noteUserInput(this.agent);
 		let text = turnText(this.decision.messages);
 		if (!text.trim() && contentItems.length > 0) {
 			text = `请查看我上传的附件：${labels.join("、")}`;

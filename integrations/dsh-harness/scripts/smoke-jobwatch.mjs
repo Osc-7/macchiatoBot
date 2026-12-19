@@ -71,16 +71,23 @@ process.env.LAB_MBOT_SOCK = socketPath;
 
 __resetForTest();
 const followed = [];
-const agent = { session: { id: "s1" }, followup: (message) => followed.push(message) };
+const injected = [];
+const agent = {
+	session: { id: "s1" },
+	status: "idle",
+	followup: (message) => followed.push(message),
+	inject: (message) => injected.push(message),
+};
 const started = trackJob({ agent, jobId: "job_test1", command: "sleep 300", clientId: "c1", log: () => {} });
 check("trackJob 返回 true", started === true);
 check("同一 job 不重复跟踪", trackJob({ agent, jobId: "job_test1" }) === false);
 
 await new Promise((resolve) => setTimeout(resolve, 23_000));
 
-check("轮询到终态并汇报一次", followed.length === 1, `followed=${followed.length} polls=${polls}`);
+check("轮询到终态并 wakeup 汇报一次", followed.length === 1 && injected.length === 0, `followed=${followed.length} injected=${injected.length} polls=${polls}`);
 check("消息带唯一 id（收件箱按 id 去重）", typeof followed[0]?.id === "string" && followed[0].id.startsWith("lab-job-job_test1"), String(followed[0]?.id));
 check("汇报内容含 job id 与状态", JSON.stringify(followed[0] ?? {}).includes("job_test1"), JSON.stringify(followed[0] ?? {}).slice(0, 120));
+check("source 是 plugin notice（不再冒充用户消息）", followed[0]?.source?.kind === "plugin" && followed[0]?.source?.form === "notice" && typeof followed[0]?.source?.summary === "string" && followed[0].source.summary.includes("job_test1"), JSON.stringify(followed[0]?.source ?? {}));
 
 server.close();
 rmSync(dir, { recursive: true, force: true });

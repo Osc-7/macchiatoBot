@@ -31,6 +31,19 @@ export function isUserInput(message) {
 }
 
 /**
+ * 是否是插件注入的 notice（如后台任务完成通知）。
+ *
+ * 这类消息 source = {kind:"plugin", form:"notice"}，不是用户说的话（前端按上下文行渲染），
+ * 但内容属于本轮该给 mbot 看的输入——turnText 要把它算上，否则和用户消息一起到达时会被滤掉。
+ */
+export function isPluginNotice(message) {
+	if (!message || message.role !== "user") return false;
+	const source = message.source;
+	if (!source || typeof source !== "object") return false;
+	return source.kind === "plugin" && source.form === "notice";
+}
+
+/**
  * 去掉 DSH 注入给模型的包装块（技能目录等）。这些内容属于 DSH 的 prompt 组装，
  * 不该当成用户的话转给 mbot。
  */
@@ -44,9 +57,11 @@ export function stripInjectedBlocks(text) {
 
 /** 从一批决策消息里拼出这一回合该发给 mbot 的文本。 */
 export function turnText(messages) {
-	const inputs = messages.filter(isUserInput).map((message) => stripInjectedBlocks(messageText(message)));
-	const clean = inputs.filter((text) => text.length > 0);
-	if (clean.length > 0) return clean.join("\n\n");
+	const picked = messages
+		.filter((message) => isUserInput(message) || isPluginNotice(message))
+		.map((message) => stripInjectedBlocks(messageText(message)))
+		.filter((text) => text.length > 0);
+	if (picked.length > 0) return picked.join("\n\n");
 	const fallback = messages.map((message) => stripInjectedBlocks(messageText(message))).filter((text) => text.length > 0);
 	return fallback.join("\n\n");
 }

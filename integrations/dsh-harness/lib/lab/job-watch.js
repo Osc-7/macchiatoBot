@@ -8,7 +8,10 @@
  * 链路：
  *   工具结果里出现 `backgrounded: true` / `job_id`
  *     → trackJob() 起一个 watcher（10s 轮询 daemon 的 bash job_status）
- *     → 终态时 `agent.followup(...)`：DSH 的空闲 agent 会被唤醒，自动开一轮把结果讲出来
+ *     → 终态时以 plugin notice（source.kind = "plugin", form = "notice"）投递：
+ *       agent 空闲且没超 wake 预算 → `agent.followup(...)` 唤醒新一轮；
+ *       否则 → `agent.inject(...)` 只进收件箱，等下一轮顺带领取
+ *       （用户真说了话之后 wake 预算清零）
  *
  * 护栏：同一 job 只汇报一次、最多同时跟 8 个、超过 6 小时放弃、轮询失败不打断。
  */
@@ -22,8 +25,17 @@ const MAX_WATCHERS = 8;
 const POLL_MS = 10_000;
 const MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const TERMINAL = new Set(["finished", "failed", "timed_out", "cancelled"]);
+/** 连续被后台任务完成通知唤醒的轮数上限，超过就只 inject 不唤醒。 */
+const MAX_CONSECUTIVE_WAKES = 3;
 
 let activeWatchers = 0;
+/** 每个 agent 自上次真用户输入以来被通知唤醒的轮数。 */
+let wakeSpent = new WeakMap();
+
+/** 用户真的说了话（有 user 输入）→ 清零通知唤醒预算。 */
+export function noteUserInput(agent) {
+	if (agent) wakeSpent.delete(agent);
+}
 
 /**
  * 从工具结果文本里认出「后台化」。
@@ -121,16 +133,38 @@ export function trackJob({ agent, jobId, command = "", clientId, log = () => {} 
 			const text = lines.join("\n");
 			/*
 			 * 收件箱按 message.id 去重（重复会抛 "already pending"），
-			 * 所以这里必须给一个唯一 id；形状对齐 session 日志里的 user/message。
+			 * 所以这里必须给一个唯一 id。
+			 *
+			 * source.kind 用 "plugin" 而不是 "user"：这是插件注入的上下文通知，
+			 * 不是用户说的话——前端会把它渲染成可折叠的 context notice 行
+			 * （不会变成可编辑的用户气泡），也不计入 user 输入。
+			 * DSH 自己的 dsh-tool-jobs 也用它（plugin: "tool-jobs", form: "notice"）。
 			 */
+			const summary = `后台任务 ${jobId} ${status}（退出码 ${exitCode}）`;
 			const message = {
 				id: `lab-job-${jobId}-${Date.now().toString(36)}`,
 				role: "user",
 				content: [{ type: "text", text }],
-				source: { kind: "user", rpcId: `lab-job-${jobId}` },
+				source: {
+					kind: "plugin",
+					plugin: "lab-mbot",
+					form: "notice",
+					summary,
+				},
 			};
-			agent?.followup?.(message);
-			log(`job-watch: ${jobId} 已汇报给会话`);
+			const spent = wakeSpent.get(agent) ?? 0;
+			if (agent?.status === "idle" && spent < MAX_CONSECUTIVE_WAKES) {
+				wakeSpent.set(agent, spent + 1);
+				agent.followup(message);
+				log(`job-watch: ${jobId} 已汇报给会话（wakeup ${spent + 1}/${MAX_CONSECUTIVE_WAKES}）`);
+			} else if (typeof agent?.inject === "function") {
+				agent.inject(message);
+				log(`job-watch: ${jobId} 已汇报给会话（quiet，不唤醒）`);
+			} else {
+				/* 旧接口兜底（没有 inject）：只能直接 followup */
+				agent?.followup?.(message);
+				log(`job-watch: ${jobId} 已汇报给会话（followup 兜底）`);
+			}
 		} catch (error) {
 			/* 轮询失败不放弃：daemon 可能正在重启，下一轮再试 */
 			if (Date.now() - startedAt > MAX_AGE_MS) {
@@ -152,4 +186,5 @@ export function trackJob({ agent, jobId, command = "", clientId, log = () => {} 
 export function __resetForTest() {
 	TRACKED.clear();
 	activeWatchers = 0;
+	wakeSpent = new WeakMap();
 }

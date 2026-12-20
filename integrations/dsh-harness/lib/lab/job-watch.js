@@ -25,6 +25,13 @@ const MAX_WATCHERS = 8;
 const POLL_MS = 10_000;
 const MAX_AGE_MS = 6 * 60 * 60 * 1000;
 const TERMINAL = new Set(["finished", "failed", "timed_out", "cancelled"]);
+/** 给用户看的状态名（全中文，不混英文状态码）。 */
+const STATUS_LABELS = {
+	finished: "已完成",
+	failed: "失败",
+	timed_out: "超时",
+	cancelled: "已取消",
+};
 /** 连续被后台任务完成通知唤醒的轮数上限，超过就只 inject 不唤醒。 */
 const MAX_CONSECUTIVE_WAKES = 3;
 
@@ -124,9 +131,12 @@ export function trackJob({ agent, jobId, command = "", clientId, log = () => {} 
 				return;
 			}
 			finish(`状态 ${status}`);
-			const exitCode = data.exit_code ?? "?";
+			const statusLabel = STATUS_LABELS[status] ?? status;
+			/* 退出码没有就不写（cancelled 之类没有 exit code）。 */
+			const exitPart =
+				data.exit_code === undefined || data.exit_code === null ? "" : `（退出码 ${data.exit_code}）`;
 			const lines = [
-				`后台任务 ${jobId} 已完成（状态 ${status}，退出码 ${exitCode}）。`,
+				`后台任务 ${jobId} ${statusLabel}${exitPart}`,
 				command ? `命令：${command.slice(0, 200)}` : "",
 				data.log_path ? `日志：${data.log_path}` : "",
 			].filter(Boolean);
@@ -139,8 +149,10 @@ export function trackJob({ agent, jobId, command = "", clientId, log = () => {} 
 			 * 不是用户说的话——前端会把它渲染成可折叠的 context notice 行
 			 * （不会变成可编辑的用户气泡），也不计入 user 输入。
 			 * DSH 自己的 dsh-tool-jobs 也用它（plugin: "tool-jobs", form: "notice"）。
+			 * 前缀的 "lab-mbot" 标签在前端由 CSS 隐藏（见 client.js BRAND_CSS），
+			 * summary 用全中文，不混英文状态码。
 			 */
-			const summary = `后台任务 ${jobId} ${status}（退出码 ${exitCode}）`;
+			const summary = `后台任务 ${jobId} ${statusLabel}${exitPart}`;
 			const message = {
 				id: `lab-job-${jobId}-${Date.now().toString(36)}`,
 				role: "user",

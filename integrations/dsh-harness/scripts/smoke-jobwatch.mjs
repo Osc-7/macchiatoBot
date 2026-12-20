@@ -88,6 +88,7 @@ check("轮询到终态并 wakeup 汇报一次", followed.length === 1 && injecte
 check("消息带唯一 id（收件箱按 id 去重）", typeof followed[0]?.id === "string" && followed[0].id.startsWith("lab-job-job_test1"), String(followed[0]?.id));
 check("汇报内容含 job id 与状态", JSON.stringify(followed[0] ?? {}).includes("job_test1"), JSON.stringify(followed[0] ?? {}).slice(0, 120));
 check("source 是 plugin notice（不再冒充用户消息）", followed[0]?.source?.kind === "plugin" && followed[0]?.source?.form === "notice" && typeof followed[0]?.source?.summary === "string" && followed[0].source.summary.includes("job_test1"), JSON.stringify(followed[0]?.source ?? {}));
+check("summary 全中文（不混英文状态码）", followed[0]?.source?.summary === "后台任务 job_test1 已完成（退出码 0）", String(followed[0]?.source?.summary));
 
 server.close();
 rmSync(dir, { recursive: true, force: true });

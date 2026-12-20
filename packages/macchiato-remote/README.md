@@ -12,7 +12,7 @@ macchiato-remote --version
 指定版本：
 
 ```bash
-uv tool install macchiato-remote==0.3.2
+uv tool install macchiato-remote==0.3.3
 ```
 
 PyPI: https://pypi.org/project/macchiato-remote/

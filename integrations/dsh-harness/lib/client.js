@@ -1382,11 +1382,6 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 	color: var(--mbot-logo-crema, #b46d34);
 }
 .mbot-tool-more:hover { text-decoration: underline; }
-/* lab-mbot 注入的上下文通知（后台任务完成等）：不显示小圆点，也不露插件名 lab-mbot；摘要行自己说清是什么。
-   data-mbot-notice 由 installContextNoticeTagging 给行打上（源的 data-context-source 恒为 true，文字才是插件名）。 */
-[data-disclosure-row][data-mbot-notice="1"] > [aria-hidden="true"] { display: none !important; }
-[data-disclosure-row][data-mbot-notice="1"] > [data-context-source] { display: none !important; }
-[data-disclosure-row][data-mbot-notice="1"] > [data-context-summary] { margin-left: 8px; }
 `;
 
 		function ensureBrandStyles() {
@@ -3403,44 +3398,6 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 			);
 		}
 
-		/**
-		 * 给 lab-mbot 注入的 context 通知行打上 `data-mbot-notice="1"`，供 BRAND_CSS 去掉小圆点和
-		 * 「lab-mbot」插件名标签。`data-context-source` 的属性值恒为 "true"（插件名是文字），
-		 * CSS 选不到，所以用 observer 标一个属性。
-		 */
-		function installContextNoticeTagging(ctx) {
-			if (typeof document === "undefined" || typeof MutationObserver !== "function") return;
-			const tag = () => {
-				let rows;
-				try {
-					rows = document.querySelectorAll("[data-disclosure-row]:not([data-mbot-notice])");
-				} catch {
-					return;
-				}
-				for (const row of rows) {
-					let src = null;
-					for (const child of row.children) {
-						if (child.getAttribute && child.getAttribute("data-context-source") !== null) {
-							src = child;
-							break;
-						}
-					}
-					if (src && (src.textContent || "").trim() === "lab-mbot") row.setAttribute("data-mbot-notice", "1");
-				}
-			};
-			tag();
-			let queued = false;
-			const observer = new MutationObserver(() => {
-				if (queued) return;
-				queued = true;
-				requestAnimationFrame(() => {
-					queued = false;
-					tag();
-				});
-			});
-			observer.observe(document.body, { childList: true, subtree: true });
-			ctx.effect(() => () => observer.disconnect(), "lab-mbot: tag context notices");
-		}
 
 		/* ================================================================
 		 * 精简工具调用卡片（接管 `conversation.chat.node` key="tool-call"）：
@@ -6531,7 +6488,6 @@ html.dark .mbot-xlsx-table tbody th.mbot-xlsx-rownum {
 			setupMobileDrawer();
 			installLocaleOverrides(ctx);
 			installCommandViewCleanup(ctx);
-			installContextNoticeTagging(ctx);
 			installCompactToolCalls(ctx);
 			installChatFileMentions(ctx);
 			installOfficeDocumentPreview(ctx);

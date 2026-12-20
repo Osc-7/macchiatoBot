@@ -7,11 +7,10 @@
  */
 import { stageDshAttachments } from "./attachments.js";
 import { getPinnedThreadEntry, labConfig, mbotIdentity, updatePinnedThreadMeta } from "./config.js";
-import { extractBackgroundJob, noteUserInput, trackJob } from "./job-watch.js";
 import { cannedEvents, toLabEvents } from "./events.js";
 import { clearDshTurnActive, markDshTurnActive, triggerThreadSync } from "./sync-bus.js";
 import { isPlaceholderTitle } from "./title-format.js";
-import { isUserInput, messageText, turnText } from "./text.js";
+import { messageText, turnText } from "./text.js";
 import { MbotError, MbotLink, abortError, authenticateDsh } from "./wire.js";
 import { getBinding, resolveSessionWorkspace } from "./workspace-model.js";
 
@@ -123,8 +122,6 @@ export class LabTurn {
 			sessionId: dshSessionId,
 			log: (message) => this.#log(message),
 		});
-		/* 有真用户输入（非插件通知）→ 清零后台任务通知的 wake 预算 */
-		if (this.decision.messages.some(isUserInput)) noteUserInput(this.agent);
 		let text = turnText(this.decision.messages);
 		if (!text.trim() && contentItems.length > 0) {
 			text = `请查看我上传的附件：${labels.join("、")}`;
@@ -322,16 +319,7 @@ export class LabTurn {
 		if (event.type === "tool-call") this.pendingTools += 1;
 		if (event.type === "tool-result") {
 			this.pendingTools = Math.max(0, this.pendingTools - 1);
-			/* 后台化命令：插件继续盯，跑完主动汇报（见 job-watch.js） */
-			const background = extractBackgroundJob(event.text);
-			if (background) {
-				trackJob({
-					agent: this.agent,
-					jobId: background.jobId,
-					command: background.command,
-					log: (message) => this.#log(message),
-				});
-			}
+			/* 后台化命令的完成通知由 daemon 侧 bash_job_notify 统一投递（digest 卡），这里不再自己轮询。 */
 		}
 		if (this.config.verbose) this.#log(`← ${event.type}${event.text ? ` ${JSON.stringify(event.text.slice(0, 40))}` : ""}`);
 		if (event.type === "final") {

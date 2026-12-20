@@ -293,7 +293,7 @@ sudo systemctl edit dsh-lab
 
 # 5) nginx：Host 透传（含端口）+ /pty /fs 反代
 # 6) 自检
-node scripts/smoke-{model,fs,stall,approval,jobwatch}.mjs
+node scripts/smoke-{model,fs,stall,approval}.mjs
 ```
 
 > `install.mjs` 刻意**不走 pnpm**：插件依赖的 `@deepseek-ai/*` 必须和正在运行的 DSH 是
